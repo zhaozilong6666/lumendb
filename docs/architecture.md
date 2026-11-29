@@ -173,10 +173,14 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 1000 个版本（`Database(catalog_history_limit=...)` / CLI `--catalog-history-limit` 可调）：`Catalog.history()` 沿 `previous_root` 回溯历史表定义。新版本
 目录 JSON 记录 `history_floor_version`；写入后若超出窗口，把窗口底部之前
 的版本根页整链登记 `txn.freed_pages`，提交后进入空闲页表，`history()` /
-`table_at()` 读到水位即停。因此 20 次 `ALTER` 不再留下 20 条永久目录链，
-更老的历史 schema 不可查（窗口内仍可回溯）。普通 DML 产生的中间目录根不
-属于这条历史链，提交后直接进入空闲页表复用；`TRUNCATE` / `REINDEX` 同样
-只换堆/索引根页，不推进 `catalog_version`，避免重复 TRUNCATE 累积历史目录页。
+`table_at()` 读到水位即停。`Catalog` 在内存里按版本从新到旧缓存
+`_window_roots`，稳态每个 DDL 只弹出最老根并对它的页链 `chain_page_ids`，
+不再从当前版本扫完整窗口；缓存只在重开库或回滚后第一次裁剪时按当前链重建，
+非 schema 的 TRUNCATE/REINDEX 换根时同步替换窗口头。因此 20 次 `ALTER` 不再
+留下 20 条永久目录链，更老的历史 schema 不可查（窗口内仍可回溯）。普通 DML
+产生的中间目录根不属于这条历史链，提交后直接进入空闲页表复用；
+`TRUNCATE` / `REINDEX` 同样只换堆/索引根页，不推进 `catalog_version`，避免
+重复 TRUNCATE 累积历史目录页。
 这正是"目录只在 DDL 时变 schema、却在每次翻页时新建整链"不会把文件无界
 撑大的原因。
 `Catalog.table_at(version, name)` 读出当时的列；`Catalog.view_at(version, name)` 读出当时的视图 token/依赖；每个版本还记录
@@ -184,7 +188,7 @@ UTC 微秒级 `created_at`，`Catalog.version_at_or_before(ts)` 可定位某时�
 `SHOW CATALOG VERSIONS` 暴露版本、表名、视图名、对象数和创建时间，
 `SHOW COLUMNS FROM t AT CATALOG VERSION n` 或 `AT TIME '…'` 直接读出历史列定义；
 时间会先经 `version_at_or_before` 解析到目录版本，再取该版本的 `TableDef`。回滚的 DDL 通过
-`txn.undo_log` 把版本号和上一版根页恢复，不留下从未提交的版本。
+`txn.undo_log` 把版本号和上一版根页恢复，并清空内存窗口缓存，不留下从未提交的版本。
 这仍是**目录历史**，不是并发 DDL：当前只有一个可写根指针，DDL 依旧由目录锁
 串行化；历史链用于目录回溯。数据页的历史读走 `AS OF SYSTEM TIME LSN`，但它
 只覆盖最近 DDL / VACUUM / checkpoint 之后的窗口，不复用目录版本链做历史

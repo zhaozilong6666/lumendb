@@ -121,6 +121,9 @@ class Catalog:
         self._version_count = 0
         #: 保留链最老的 catalog 版本号；更老版本的目录页已回收。
         self._history_floor_version = 1
+        #: 保留窗口内各 schema 版本的根页，索引 0 是最新版本；空表示缓存待重建。
+        #: 只在内存里用，避免每次 DDL 都从当前版本向下扫完整窗口才能找到水位。
+        self._window_roots: list[int] = []
         #: 视图名 -> ``AS`` 之后的词法 token 列表；只读、不落数据页。
         self.views: dict[str, list[tuple[str, str]]] = {}
         #: 视图名 -> 显式列名（可选）；空列表表示沿用查询输出的列名。
@@ -217,6 +220,8 @@ class Catalog:
                     for table, column in vdata.get("column_dependencies", [])
                 }
         self._loaded = True
+        # 重载后历史链可能来自别的进程/副本，内存窗口必须按新链重建。
+        self._window_roots.clear()
         # 副本收到主库的目录页后会重载：旧计划引用的表/列对象已经过期。
         self.schema_version += 1
         # schema_version 是进程内计划缓存代际，不是持久值；重开库后从当前
@@ -226,6 +231,13 @@ class Catalog:
     @_locked
     def persist(self, txn: Transaction) -> None:
         txn.wrote = True
+
+        def clear_window() -> None:
+            # 回滚会把根指针指回旧链；内存窗口里可能已经有被放弃的新根，
+            # 下一次裁剪时按当前链重建即可。提交时 undo_log 不执行。
+            self._window_roots.clear()
+
+        txn.undo_log.append(clear_window)
         previous_root = self._store.current_root()
         schema_changed = self._shape_version != self._last_shape_version
         if schema_changed:
@@ -281,12 +293,57 @@ class Catalog:
             separators=(",", ":"),
         ).encode("utf-8")
         self._store.save(txn, payload, retain_old=schema_changed)
-        if schema_changed:
-            self._previous_root = previous_root
-            self._last_shape_version = self._shape_version
-            if self._version_count > self._history_limit:
-                self._prune_history(txn, prune_tail=before_floor <= 1)
+        current_root = self._store.current_root()
+        if not schema_changed:
+            if self._window_roots:
+                # 普通 DML 只换当前版本的中间根页，不产生新版本；把窗口头
+                # 换成新根，它下面的上一 schema 版本仍然有效。
+                self._window_roots[0] = current_root
+            self.dirty = False
+            return
+        self._previous_root = previous_root
+        self._last_shape_version = self._shape_version
+        if self._window_roots:
+            # 新版本插到窗口头部；超出窗口的尾部由 _prune_history 弹掉。
+            self._window_roots.insert(0, current_root)
+        if self._version_count > self._history_limit:
+            self._prune_history(txn, prune_tail=before_floor <= 1)
+            self._version_count = min(self._version_count, self._history_limit)
         self.dirty = False
+
+    def _rebuild_window_roots(self) -> list[int]:
+        """按当前链重建保留窗口的根页缓存（最多 limit+1 项）。
+
+        只读目录页头里的 ``catalog_version``/``previous_root``，不解析整份
+        payload。窗口通常只在重开库或回滚后的第一次裁剪时重建一次，之后
+        每次 DDL 只弹出一个最老根，不再扫完整链。
+        """
+        roots: list[int] = []
+        root = self._store.current_root()
+        seen: set[int] = set()
+        # 多读一项：调用方要在新版本入窗后弹掉旧水位版本。
+        target = self._history_limit + 1
+        while root and root not in seen and len(roots) < target:
+            raw = self._store.load_at_root(root)
+            if not raw:
+                break
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                break
+            seen.add(root)
+            roots.append(root)
+            root = int(data.get("previous_root", 0))
+        return roots
+
+    def _older_root(self, root: int) -> int:
+        raw = self._store.load_at_root(root)
+        if not raw:
+            return 0
+        try:
+            return int(json.loads(raw.decode("utf-8")).get("previous_root", 0))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return 0
 
     def _prune_history(self, txn: Transaction, *, prune_tail: bool) -> None:
         """回收裁剪水位以下的历史目录页。
@@ -295,46 +352,42 @@ class Catalog:
         最老一版（``_history_floor_version``）的页，把更老的版本根页及其整条
         链登记到 ``txn.freed_pages``；最老保留版本的 payload 里仍写着指向已
         回收页的 ``previous_root``，但 ``history()`` 读到水位即停，不会跟过去。
+
+        稳态下 ``_window_roots`` 已经按版本排好，只需弹出最老一项并对它的
+        页链调 ``chain_page_ids``；不再从当前版本逐页向下找水位。
         """
-        root = self._previous_root
-        floor = self._history_floor_version
+        if not self._window_roots:
+            self._window_roots = self._rebuild_window_roots()
         stale_pages: list[int] = []
         seen: set[int] = set()
-        while root and root not in seen:
-            seen.add(root)
-            raw = self._store.load_at_root(root)
-            if not raw:
-                break
-            data = json.loads(raw.decode("utf-8"))
-            version = int(data.get("catalog_version", 1))
-            older = int(data.get("previous_root", 0))
-            if version < floor:
+        oldest_released = 0
+        # 正常情况下窗口最多 limit 项，新版本入窗后弹一项。运行时调小
+        # history_limit 时窗口可能更长，循环弹到新窗口大小。
+        while len(self._window_roots) > self._history_limit:
+            old_root = self._window_roots.pop()
+            if old_root in seen:
+                continue
+            seen.add(old_root)
+            oldest_released = old_root
+            stale_pages.extend(self._store.chain_page_ids(old_root))
+        if prune_tail and oldest_released:
+            # 第一次设水位（floor 从 1 抬起）时，窗口外还积压着更长尾巴；
+            # 从刚弹出的最老版本继续向更老方向整链回收一次。之后水位只
+            # 向前滑，不再跟随已经回收的 previous_root。
+            root = self._older_root(oldest_released)
+            while root and root not in seen:
+                seen.add(root)
+                raw = self._store.load_at_root(root)
+                if not raw:
+                    break
+                try:
+                    older = int(
+                        json.loads(raw.decode("utf-8")).get("previous_root", 0)
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    break
                 stale_pages.extend(self._store.chain_page_ids(root))
                 root = older
-                continue
-            if version == floor:
-                # 水位版本的链必须完整保留；它指向的上一版已滑出保留窗口。
-                if not older:
-                    break
-                stale_pages.extend(self._store.chain_page_ids(older))
-                if not prune_tail:
-                    break
-                tail = int(
-                    json.loads(
-                        self._store.load_at_root(older).decode("utf-8")
-                    ).get("previous_root", 0)
-                )
-                while tail and tail not in seen:
-                    seen.add(tail)
-                    stale_pages.extend(self._store.chain_page_ids(tail))
-                    raw_tail = self._store.load_at_root(tail)
-                    if not raw_tail:
-                        break
-                    tail = int(
-                        json.loads(raw_tail.decode("utf-8")).get("previous_root", 0)
-                    )
-                break
-            root = older
         if stale_pages:
             txn.freed_pages.update(stale_pages)
 

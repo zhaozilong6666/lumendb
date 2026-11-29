@@ -332,3 +332,39 @@ def test_catalog_history_limit_prunes_existing_long_chain(tmp_path):
     assert not db.catalog.version_exists(9)
     db.close()
     assert _data_pages(tmp_path) <= 5
+
+
+def test_catalog_prune_window_is_steady_o1_across_truncate(
+    tmp_path, monkeypatch
+):
+    """稳态裁剪只弹窗口最老根，不再每次 DDL 扫完整 25 个版本链。"""
+    db = Database(tmp_path)
+    db.catalog._history_limit = 25
+    db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+    for i in range(40):
+        db.execute_one(f"ALTER TABLE t ADD COLUMN c{i} INT")
+    assert [h["catalog_version"] for h in db.catalog.history()] == list(
+        range(41, 16, -1)
+    )
+    # TRUNCATE 不新增版本，但会换当前目录根页；窗口头必须跟着换，
+    # 否则后续裁剪会把已释放的旧中间根当最老版本。
+    db.execute_one("TRUNCATE TABLE t")
+
+    calls = 0
+    original = db.catalog._store.load_at_root
+
+    def counting_load(root):
+        nonlocal calls
+        calls += 1
+        return original(root)
+
+    monkeypatch.setattr(db.catalog._store, "load_at_root", counting_load)
+    for i in range(40, 45):
+        db.execute_one(f"ALTER TABLE t ADD COLUMN c{i} INT")
+    assert calls <= 5, f"稳态裁剪仍读取了 {calls} 个目录根"
+    # history() 自己会回溯 25 个版本根；上面 5 次 DDL 不应额外扫链。
+    assert [h["catalog_version"] for h in db.catalog.history()] == list(
+        range(46, 21, -1)
+    )
+    db.close()
+    assert _data_pages(tmp_path) <= 30
