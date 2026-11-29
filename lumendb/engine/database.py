@@ -18,8 +18,18 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..catalog.catalog import Catalog
-from ..catalog.store import CatalogStore
-from ..errors import NotSupportedError, SerializationError, StorageError, TransactionError
+from ..catalog.store import (
+    CatalogStore,
+    decode_catalog_payload,
+    encode_catalog_payload,
+)
+from ..errors import (
+    CatalogError,
+    NotSupportedError,
+    SerializationError,
+    StorageError,
+    TransactionError,
+)
 from ..sql.ast import (
     Begin,
     Commit,
@@ -1201,7 +1211,10 @@ class Database:
             pid = struct.unpack_from("<I", raw, 8)[0]
         if not pages:
             return None
-        payload = b"".join(parts).rstrip(b"\x00")
+        try:
+            payload = decode_catalog_payload(b"".join(parts))
+        except CatalogError:
+            return None
         try:
             data = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1263,25 +1276,35 @@ class Database:
             return 0
         old_set = set(old_pages)
         candidates = sorted(pid for pid in free_ids if pid > 0 and pid not in old_set)
-        if len(candidates) < len(old_pages):
-            return 0
 
-        # 先按候选页算出新根，重写 previous_root 后再检查每链页数是否够。
+        def encoded_payload(chain: dict[str, Any], previous_root: int) -> bytes:
+            data = dict(chain["data"])
+            data["previous_root"] = previous_root
+            return encode_catalog_payload(
+                json.dumps(
+                    data, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+            )
+
+        # 先按“重编码后的页数”分配候选页，而不是沿用旧链页数：旧文件里
+        # 未压缩的大目录链搬一次就能缩成少量压缩页。previous_root 的十进制
+        # 长度只影响几个字节，这里先用 0 估算，实数超出预算就整体放弃。
         cursor = 0
         mapping: dict[int, int] = {}
         for chain in chains:
-            count = len(chain["pages"])
+            estimate = encoded_payload(chain, 0)
+            count = max(1, (len(estimate) + PAGE_SIZE - 33) // (PAGE_SIZE - 32))
+            if cursor + count > len(candidates):
+                return 0
             chain["new_pages"] = candidates[cursor : cursor + count]
             mapping[chain["root"]] = chain["new_pages"][0]
             cursor += count
         payloads: dict[int, bytes] = {}
         for chain in chains:
-            data = dict(chain["data"])
-            prev = int(data.get("previous_root", 0) or 0)
-            data["previous_root"] = mapping.get(prev, 0) if prev else 0
-            payload = json.dumps(
-                data, ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
+            prev = int(chain["data"].get("previous_root", 0) or 0)
+            payload = encoded_payload(
+                chain, mapping.get(prev, 0) if prev else 0
+            )
             if len(payload) > len(chain["new_pages"]) * (PAGE_SIZE - 32):
                 return 0
             payloads[chain["root"]] = payload

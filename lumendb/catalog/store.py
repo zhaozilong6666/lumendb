@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import struct
+import zlib
 from typing import Optional
 
 from ..errors import CatalogError
@@ -24,6 +25,46 @@ from ..storage.pager import META_OFF_CATALOG_ROOT
 from ..storage.txn import Transaction
 
 CHUNK_SIZE = PAGE_SIZE - 32
+#: 目录负载压缩信封：4 字节魔数 + 4 字节压缩后长度 + zlib 流。
+#: 旧文件没有这个前缀，按原始 JSON 读取，向后兼容。
+CATALOG_COMPRESS_MAGIC = b"LZC1"
+
+
+def encode_catalog_payload(payload: bytes) -> bytes:
+    """压缩较大的目录 JSON；小负载或压缩反而更大时保持原文。"""
+    if len(payload) <= CHUNK_SIZE:
+        return payload
+    packed = zlib.compress(payload, 9)
+    candidate = CATALOG_COMPRESS_MAGIC + struct.pack("<I", len(packed)) + packed
+    return candidate if len(candidate) < len(payload) else payload
+
+
+def decode_catalog_payload(payload: bytes) -> bytes:
+    """解开目录负载信封；没有魔数时按旧格式裁掉页尾零填充。"""
+    if payload.startswith(CATALOG_COMPRESS_MAGIC):
+        if len(payload) < 8:
+            raise CatalogError(
+                "目录压缩页头不完整",
+                hint="数据文件可能已损坏",
+            )
+        size = struct.unpack_from("<I", payload, 4)[0]
+        body = payload[8 : 8 + size]
+        if len(body) != size:
+            raise CatalogError(
+                "目录压缩页长度不匹配",
+                detail=f"声明 {size} 字节，实际 {len(body)} 字节",
+                hint="数据文件可能已损坏或被截断",
+            )
+        try:
+            return zlib.decompress(body)
+        except zlib.error as exc:
+            raise CatalogError(
+                "目录压缩页无法解压",
+                detail=str(exc),
+                hint="数据文件可能已损坏",
+            ) from exc
+    # 旧格式：JSON 不含 \x00，页尾未用部分是零填充。
+    return payload.rstrip(b"\x00")
 
 
 class CatalogStore:
@@ -90,9 +131,9 @@ class CatalogStore:
             guard += 1
             if guard > 100_000:
                 raise CatalogError("目录页链出现环")
-        # 最后一页的数据区只用了一部分，其余是 0 填充；JSON 内容不含 \x00，
-        # 因此按尾部零字节裁剪即可，不需要额外的长度前缀。
-        return b"".join(parts).rstrip(b"\x00")
+        # 最后一页的数据区只用了一部分，其余是 0 填充；压缩信封自带长度，
+        # 旧 JSON 则按尾部零字节裁剪。两种格式都由 decode_catalog_payload 处理。
+        return decode_catalog_payload(b"".join(parts))
 
     # ------------------------------------------------------------------
 
@@ -111,6 +152,7 @@ class CatalogStore:
 
         old_root = self.current_root()
         old_pages = [] if retain_old else self.chain_page_ids(old_root)
+        payload = encode_catalog_payload(payload)
         chunks = [
             payload[i : i + CHUNK_SIZE] for i in range(0, len(payload), CHUNK_SIZE)
         ]
@@ -188,4 +230,10 @@ class CatalogStore:
             txn.freed_pages.update(old_pages)
 
 
-__all__ = ["CatalogStore", "CHUNK_SIZE"]
+__all__ = [
+    "CatalogStore",
+    "CHUNK_SIZE",
+    "CATALOG_COMPRESS_MAGIC",
+    "encode_catalog_payload",
+    "decode_catalog_payload",
+]

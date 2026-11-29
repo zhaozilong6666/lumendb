@@ -183,6 +183,9 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 重复 TRUNCATE 累积历史目录页。
 这正是"目录只在 DDL 时变 schema、却在每次翻页时新建整链"不会把文件无界
 撑大的原因。
+目录负载超过 4KB 时以 `LZC1` 魔数 + 压缩长度 + zlib 流存储，
+`CatalogStore.load_at_root` 透明解压；旧文件没有魔数，仍按原始 JSON 读。
+关闭时的目录链搬迁按重编码后的页数分配页，未压缩的大目录链搬一次也会缩页。
 `Catalog.table_at(version, name)` 读出当时的列；`Catalog.view_at(version, name)` 读出当时的视图 token/依赖；每个版本还记录
 UTC 微秒级 `created_at`，`Catalog.version_at_or_before(ts)` 可定位某时刻之前的最近版本。
 `SHOW CATALOG VERSIONS` 暴露版本、表名、视图名、对象数和创建时间，

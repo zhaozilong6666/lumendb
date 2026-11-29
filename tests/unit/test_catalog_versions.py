@@ -1,11 +1,17 @@
 """版本化目录：只有 schema 形状变化才产生新版本，旧版本可回溯。"""
 
+import json
 import os
 
 import pytest
 
+from lumendb.catalog.store import (
+    CATALOG_COMPRESS_MAGIC,
+    decode_catalog_payload,
+    encode_catalog_payload,
+)
 from lumendb.engine.database import Database
-from lumendb.errors import TableNotFoundError
+from lumendb.errors import CatalogError, TableNotFoundError
 from lumendb.storage.pager import PAGE_SIZE
 
 
@@ -368,3 +374,50 @@ def test_catalog_prune_window_is_steady_o1_across_truncate(
     )
     db.close()
     assert _data_pages(tmp_path) <= 30
+
+
+def test_catalog_payload_compression_envelope_is_backward_compatible():
+    small = b'{"tables":[]}'
+    assert encode_catalog_payload(small) == small
+    assert decode_catalog_payload(small + b"\x00" * 8) == small
+
+    tables = [
+        {"name": f"t{i}", "columns": [{"name": "id", "type": "INT"}]}
+        for i in range(80)
+    ]
+    raw = json.dumps({"tables": tables}, separators=(",", ":")).encode()
+    packed = encode_catalog_payload(raw)
+    assert packed.startswith(CATALOG_COMPRESS_MAGIC)
+    assert len(packed) < len(raw)
+    assert decode_catalog_payload(packed + b"\x00" * 8) == raw
+    with pytest.raises(CatalogError):
+        decode_catalog_payload(CATALOG_COMPRESS_MAGIC + b"\x03\x00\x00\x00abc")
+
+
+def test_catalog_compression_and_close_relocation_shrink_many_versions(tmp_path):
+    """40 个表版本压缩到约 40 页；DROP 大表释放的页足够目录搬迁缩尾。"""
+    db = Database(tmp_path)
+    for i in range(40):
+        db.execute_one(f"CREATE TABLE t{i} (id INT, v TEXT)")
+    db.execute_one("CREATE TABLE big (id INT PRIMARY KEY, v TEXT)")
+    pad = "x" * 900
+    for i in range(500):
+        db.execute_one("INSERT INTO big VALUES ($1, $2)", [i, pad])
+    assert len(db.catalog.history()) == 41
+    db.execute_one("DROP TABLE big")
+    before_close = db.bp._disk.num_pages
+    assert before_close > 120
+    db.close()
+    assert _data_pages(tmp_path) <= 100
+
+    db = Database(tmp_path)
+    try:
+        assert db.catalog.catalog_version == 42
+        assert len(db.catalog.history()) == 42
+        assert db.catalog.table_at(41, "big") is not None
+        assert db.catalog.table_at(42, "big") is None
+        with pytest.raises(TableNotFoundError):
+            db.catalog.get_table("big")
+        assert db.execute_one("SELECT id FROM t39").rows == []
+    finally:
+        db.close()
