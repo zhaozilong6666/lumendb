@@ -607,6 +607,7 @@ undo 闭包清空窗口，下次按恢复后的当前链重建。修复后同场
 个 DDL 从 3.38s 降到 0.12s（约 28 倍）；新增 1 例用 `load_at_root` 计数钉住
 “5 次稳态 DDL 读根 ≤5 次”，并覆盖 TRUNCATE 后窗口头更新与关闭页数。
 默认全量 1704 passed（131.49s），并发 1702 通过 + 2 skipped（137.34s）。
+CI #399 在 `bb69f70` 上五个 job 全部 Success，6m18s。
 
 2026-11-28 catalog 保留窗口可配置：`Database(catalog_history_limit=1000)`
 新增参数并校验正整数，构造 `Catalog(..., history_limit=...)`；CLI 三个子命令
