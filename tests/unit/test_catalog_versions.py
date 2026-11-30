@@ -7,8 +7,13 @@ import pytest
 
 from lumendb.catalog.store import (
     CATALOG_COMPRESS_MAGIC,
+    CHAIN_HEADER_MAGIC,
+    CHAIN_HEADER_SIZE,
     decode_catalog_payload,
+    decode_chain_header,
     encode_catalog_payload,
+    encode_chain_header,
+    split_chain_blob,
 )
 from lumendb.engine.database import Database
 from lumendb.errors import CatalogError, TableNotFoundError
@@ -419,5 +424,187 @@ def test_catalog_compression_and_close_relocation_shrink_many_versions(tmp_path)
         with pytest.raises(TableNotFoundError):
             db.catalog.get_table("big")
         assert db.execute_one("SELECT id FROM t39").rows == []
+    finally:
+        db.close()
+
+
+def test_chain_header_envelope_and_legacy_fallback():
+    """链头编解码；没有链头的旧负载按原样当作 JSON。"""
+    header = encode_chain_header(
+        catalog_version=42,
+        previous_root=17,
+        history_floor_version=9,
+        created_at="2026-11-30T01:02:03.456789+00:00",
+    )
+    assert len(header) == CHAIN_HEADER_SIZE
+    assert header.startswith(CHAIN_HEADER_MAGIC)
+    decoded = decode_chain_header(header)
+    assert decoded == {
+        "catalog_version": 42,
+        "previous_root": 17,
+        "history_floor_version": 9,
+        "created_at": "2026-11-30T01:02:03.456789+00:00",
+    }
+
+    body = b'{"tables":[]}'
+    parsed_header, payload = split_chain_blob(header + body)
+    assert parsed_header == decoded
+    assert payload == body
+
+    # 旧格式：第一段就是 JSON，不能误判成链头。
+    legacy_header, legacy_payload = split_chain_blob(body)
+    assert legacy_header is None
+    assert legacy_payload == body
+    assert decode_chain_header(b"\x00" * 64) is None
+    # 链头长度字段被改写后视为损坏，回退到旧格式分支。
+    broken = bytearray(header)
+    broken[4] = 0
+    assert decode_chain_header(bytes(broken)) is None
+
+
+def test_chain_header_persists_and_history_survives_reopen(tmp_path):
+    """链头写入磁盘：重开后版本号/水位/创建时间仍可从第一页读到。"""
+    db = Database(tmp_path)
+    for i in range(3):
+        db.execute_one(f"CREATE TABLE t{i} (id INT)")
+    versions = [v["catalog_version"] for v in db.catalog.history()]
+    assert versions == [3, 2, 1]
+    db.close()
+
+    reopened = Database(tmp_path)
+    try:
+        store = reopened.catalog._store
+        for snapshot in reopened.catalog.history():
+            header = store.read_chain_header(snapshot["root_page"])
+            assert header is not None, "新写出的目录链必须带链头"
+            assert header["catalog_version"] == snapshot["catalog_version"]
+            assert header["created_at"] == snapshot["created_at"]
+        assert [v["catalog_version"] for v in reopened.catalog.history()] == [3, 2, 1]
+        assert reopened.catalog.version_exists(2)
+        assert not reopened.catalog.version_exists(99)
+    finally:
+        reopened.close()
+
+
+def test_version_lookup_reads_headers_not_payloads(tmp_path):
+    """版本定位与历史投影都走缓存：预热后不再整链解压。"""
+    db = Database(tmp_path, catalog_history_limit=64)
+    try:
+        for i in range(12):
+            db.execute_one(f"CREATE TABLE t{i} (id INT PRIMARY KEY, v TEXT)")
+        store = db.catalog._store
+        calls = {"load": 0}
+        original = store.load_at_root
+
+        def counting(root):
+            calls["load"] += 1
+            return original(root)
+
+        store.load_at_root = counting  # type: ignore[method-assign]
+
+        # 清掉写路径预热的解析缓存，模拟冷读：定位一版只读目标版本的一份负载。
+        db.catalog.invalidate_payload_cache()
+        calls["load"] = 0
+        assert db.catalog.table_at(5, "t1") is not None
+        assert calls["load"] == 1, "按版本查表不应扫描/解压整条历史链"
+
+        # 按时间定位只读内存窗口，不读负载。
+        db.catalog.invalidate_payload_cache()
+        calls["load"] = 0
+        assert db.catalog.version_at_or_before("9999-01-01T00:00:00+00:00") == 12
+        assert calls["load"] == 0, "按时间定位版本不应读取目录负载"
+
+        # history 首次逐版解析，第二次全部命中投影缓存。
+        db.catalog.invalidate_payload_cache()
+        calls["load"] = 0
+        first = db.catalog.history()
+        first_calls = calls["load"]
+        assert first_calls == 12
+        calls["load"] = 0
+        second = db.catalog.history()
+        assert calls["load"] == 0, "重复 SHOW CATALOG VERSIONS 不应再解压负载"
+        assert [row["catalog_version"] for row in second] == [
+            row["catalog_version"] for row in first
+        ]
+        assert second[0]["tables"] == first[0]["tables"]
+    finally:
+        db.close()
+
+
+def test_history_projection_cache_invalidated_on_ddl_and_rollback(tmp_path):
+    """新 DDL 只补一版；回滚不能让缓存里留下不可达版本。"""
+    db = Database(tmp_path, catalog_history_limit=16)
+    try:
+        for i in range(3):
+            db.execute_one(f"CREATE TABLE t{i} (id INT)")
+        assert [v["catalog_version"] for v in db.catalog.history()] == [3, 2, 1]
+        db.execute_one("CREATE TABLE t3 (id INT)")
+        assert [v["catalog_version"] for v in db.catalog.history()] == [4, 3, 2, 1]
+
+        db.execute_one("BEGIN")
+        db.execute_one("CREATE TABLE rolled_back (id INT)")
+        assert db.catalog.catalog_version == 5
+        db.execute_one("ROLLBACK")
+        assert db.catalog.catalog_version == 4
+        history = db.catalog.history()
+        assert [v["catalog_version"] for v in history] == [4, 3, 2, 1]
+        assert all(
+            table["name"] != "rolled_back"
+            for row in history
+            for table in row["tables"]
+        )
+        with pytest.raises(TableNotFoundError):
+            db.catalog.get_table("rolled_back")
+    finally:
+        db.close()
+
+
+def test_close_relocation_rewrites_chain_headers(tmp_path):
+    """目录搬迁后，新链头的 previous_root 必须指向新父链，而不是旧页号。"""
+    db = Database(tmp_path)
+    for i in range(12):
+        db.execute_one(f"CREATE TABLE t{i} (id INT, v TEXT)")
+    db.execute_one("CREATE TABLE big (id INT PRIMARY KEY, v TEXT)")
+    pad = "y" * 900
+    for i in range(300):
+        db.execute_one("INSERT INTO big VALUES ($1, $2)", [i, pad])
+    db.execute_one("DROP TABLE big")
+    db.close()
+
+    reopened = Database(tmp_path)
+    try:
+        store = reopened.catalog._store
+        snapshots = reopened.catalog.history()
+        assert len(snapshots) == 14
+        by_version = {row["catalog_version"]: row for row in snapshots}
+        for version, row in by_version.items():
+            header = store.read_chain_header(row["root_page"])
+            assert header is not None
+            assert header["catalog_version"] == version
+            parent = by_version.get(version - 1)
+            if parent is None:
+                # 水位版本以下没有可回溯的父链；指针可以指向已回收页或 0。
+                continue
+            assert header["previous_root"] == parent["root_page"], (
+                "搬迁后链头必须改写成新父链页号"
+            )
+        # 搬迁后按版本查表仍可用。
+        assert reopened.catalog.table_at(13, "t11") is not None
+    finally:
+        reopened.close()
+
+
+def test_history_snapshot_skipped_when_window_does_not_fit(tmp_path):
+    """整窗投影装不下时不做半份缓存：结果正确，且不会每次遍历都缺页。"""
+    db = Database(tmp_path, catalog_history_limit=8, catalog_history_cache_bytes=1024)
+    try:
+        for i in range(6):
+            db.execute_one(f"CREATE TABLE t{i} (id INT)")
+        first = db.catalog.history()
+        assert [row["catalog_version"] for row in first] == [6, 5, 4, 3, 2, 1]
+        assert db.catalog._history_snapshot is None, "装不下时不应留下半份快照"
+        second = db.catalog.history()
+        assert [row["catalog_version"] for row in second] == [6, 5, 4, 3, 2, 1]
+        assert second[3]["tables"] == first[3]["tables"]
     finally:
         db.close()

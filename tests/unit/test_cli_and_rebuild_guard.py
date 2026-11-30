@@ -88,6 +88,35 @@ class TestCliFence:
         with pytest.raises(ValueError, match="正整数"):
             Database(tmp_path / "db-history-bad", catalog_history_limit=0)
 
+    def test_catalog_history_cache_bytes_reaches_database(self, tmp_path):
+        """整窗投影缓存上限可从 CLI/构造参数调整；0 表示关闭。"""
+        args = _args(
+            "exec",
+            "--path", str(tmp_path / "db-hist-cache"),
+            "--catalog-history-cache-bytes", "0",
+            "SELECT 1",
+        )
+        assert args.catalog_history_cache_bytes == 0
+        db = _open_database(args)
+        try:
+            assert db.catalog._history_cache_bytes == 0
+            db.execute_one("CREATE TABLE t (id INT)")
+            db.execute_one("ALTER TABLE t ADD COLUMN v INT")
+            # 关闭缓存后结果仍然完整，只是每次都重新解压。
+            assert [v["catalog_version"] for v in db.catalog.history()] == [2, 1]
+            assert db.catalog._history_snapshot is None
+        finally:
+            db.close()
+        db = Database(tmp_path / "db-hist-cache2", catalog_history_cache_bytes=0)
+        try:
+            db.execute_one("CREATE TABLE t (id INT)")
+            assert db.catalog._history_cache_bytes == 0
+            assert db.catalog.history()[0]["catalog_version"] == 1
+        finally:
+            db.close()
+        with pytest.raises(ValueError, match="不能为负"):
+            Database(tmp_path / "db-hist-cache-bad", catalog_history_cache_bytes=-1)
+
     def test_concurrent_dml_switch_reaches_the_database(self, tmp_path):
         """CLI 也能开并发 DML，不用只靠环境变量。"""
         args = _args(

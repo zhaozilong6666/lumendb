@@ -29,6 +29,62 @@ CHUNK_SIZE = PAGE_SIZE - 32
 #: 旧文件没有这个前缀，按原始 JSON 读取，向后兼容。
 CATALOG_COMPRESS_MAGIC = b"LZC1"
 
+#: 目录链头：每版目录链第一页负载区开头的 64 字节定长头。
+#: 版本号 / 上一版根页 / 保留水位 / 创建时间都是“走链”时唯一需要的字段，
+#: 放在头里就不必为了定位版本解压整份 JSON。旧文件没有头，读取方回退到
+#: 解析整份负载。
+CHAIN_HEADER_MAGIC = b"LZHD"
+CHAIN_HEADER_SIZE = 64
+CHAIN_CREATED_AT_MAX = 32
+
+
+def encode_chain_header(
+    *,
+    catalog_version: int,
+    previous_root: int,
+    history_floor_version: int,
+    created_at: str,
+) -> bytes:
+    """构造 64 字节目录链头；``created_at`` 超长时截断成 UTF-8 前缀。"""
+    stamp = created_at.encode("utf-8")[:CHAIN_CREATED_AT_MAX]
+    buf = bytearray(CHAIN_HEADER_SIZE)
+    buf[0:4] = CHAIN_HEADER_MAGIC
+    struct.pack_into("<H", buf, 4, CHAIN_HEADER_SIZE)
+    struct.pack_into("<Q", buf, 8, int(catalog_version))
+    struct.pack_into("<I", buf, 16, int(previous_root))
+    struct.pack_into("<I", buf, 20, int(history_floor_version))
+    buf[24] = len(stamp)
+    buf[32 : 32 + len(stamp)] = stamp
+    return bytes(buf)
+
+
+def decode_chain_header(raw: bytes) -> Optional[dict]:
+    """解析 64 字节目录链头；不是链头返回 None。"""
+    if len(raw) < CHAIN_HEADER_SIZE or not raw.startswith(CHAIN_HEADER_MAGIC):
+        return None
+    (header_len,) = struct.unpack_from("<H", raw, 4)
+    if header_len != CHAIN_HEADER_SIZE:
+        return None
+    (version,) = struct.unpack_from("<Q", raw, 8)
+    (previous_root,) = struct.unpack_from("<I", raw, 16)
+    (floor,) = struct.unpack_from("<I", raw, 20)
+    stamp_len = min(raw[24], CHAIN_CREATED_AT_MAX)
+    created_at = raw[32 : 32 + stamp_len].decode("utf-8", "replace")
+    return {
+        "catalog_version": version,
+        "previous_root": previous_root,
+        "history_floor_version": floor,
+        "created_at": created_at,
+    }
+
+
+def split_chain_blob(blob: bytes) -> tuple[Optional[dict], bytes]:
+    """拆开“链头 + 负载”；没有链头时原样返回负载。"""
+    header = decode_chain_header(blob)
+    if header is None:
+        return None, blob
+    return header, blob[CHAIN_HEADER_SIZE:]
+
 
 def encode_catalog_payload(payload: bytes) -> bytes:
     """压缩较大的目录 JSON；小负载或压缩反而更大时保持原文。"""
@@ -107,6 +163,28 @@ class CatalogStore:
                 self._bp.unpin(current)
         return page_ids
 
+    def read_chain_header(self, root: int) -> Optional[dict]:
+        """只读一版目录链的第一页，返回链头；旧格式或坏链返回 None。
+
+        版本链回溯只需要版本号、上一版根页、水位和创建时间。把它们放在
+        第一页的定长头里，走 1000 版链也只读 1000 个页首，不需要解压每份
+        JSON 负载。
+        """
+        if root == INVALID_PAGE_ID or root == 0:
+            return None
+        page = self._bp.fetch_page(root)
+        try:
+            with page.latch:
+                if page.page_type != PageType.CATALOG:
+                    return None
+                head = bytes(page.buf[32 : 32 + CHAIN_HEADER_SIZE])
+                if not head.startswith(CHAIN_HEADER_MAGIC):
+                    return None
+                # 页内只有 64 字节头能保证完整；更长内容说明是旧式 JSON。
+                return decode_chain_header(head)
+        finally:
+            self._bp.unpin(root)
+
     def load_at_root(self, root: int) -> Optional[bytes]:
         """读取指定目录链；用于版本化目录回溯旧 schema。"""
         if root == INVALID_PAGE_ID or root == 0:
@@ -131,21 +209,30 @@ class CatalogStore:
             guard += 1
             if guard > 100_000:
                 raise CatalogError("目录页链出现环")
-        # 最后一页的数据区只用了一部分，其余是 0 填充；压缩信封自带长度，
-        # 旧 JSON 则按尾部零字节裁剪。两种格式都由 decode_catalog_payload 处理。
-        return decode_catalog_payload(b"".join(parts))
+        # 第一页负载区开头可能是 64 字节链头；旧文件没有，原样返回整段。
+        # 去掉链头后才是压缩信封或旧式 JSON。
+        _, payload = split_chain_blob(b"".join(parts))
+        return decode_catalog_payload(payload)
 
     # ------------------------------------------------------------------
 
     def save(
-        self, txn: Transaction, payload: bytes, *, retain_old: bool = True
+        self,
+        txn: Transaction,
+        payload: bytes,
+        *,
+        retain_old: bool = True,
+        header: Optional[dict] = None,
     ) -> None:
         """把整份目录写成一条新页链，并把根页号写回元数据页。
 
-        每次保存都新建链。``retain_old`` 表示旧链是否仍被新 payload 的
-        ``previous_root`` 引用：schema 版本切换时必须保留（历史 schema 要
-        沿它回溯）；普通 DML 更新 ``last_page`` 时旧链只是中间态，提交后
-        可以交给空闲页表复用，否则文件会随每次翻页线性增长。
+        ``retain_old`` 表示旧链是否仍被新 payload 的 ``previous_root`` 引用：
+        schema 版本切换时必须保留（历史 schema 要沿它回溯）；普通 DML 更新
+        ``last_page`` 时旧链只是中间态，提交后可以交给空闲页表复用，否则
+        文件会随每次翻页线性增长。
+
+        ``header`` 给出链头字段（版本号/上一版根页/水位/创建时间）。链头让
+        版本链回溯只读每版第一页；旧调用方不传时写得跟以前完全一样。
         """
         if not payload:
             return
@@ -153,6 +240,8 @@ class CatalogStore:
         old_root = self.current_root()
         old_pages = [] if retain_old else self.chain_page_ids(old_root)
         payload = encode_catalog_payload(payload)
+        if header is not None:
+            payload = encode_chain_header(**header) + payload
         chunks = [
             payload[i : i + CHUNK_SIZE] for i in range(0, len(payload), CHUNK_SIZE)
         ]
@@ -234,6 +323,11 @@ __all__ = [
     "CatalogStore",
     "CHUNK_SIZE",
     "CATALOG_COMPRESS_MAGIC",
+    "CHAIN_HEADER_MAGIC",
+    "CHAIN_HEADER_SIZE",
     "encode_catalog_payload",
     "decode_catalog_payload",
+    "encode_chain_header",
+    "decode_chain_header",
+    "split_chain_blob",
 ]

@@ -22,6 +22,8 @@ from ..catalog.store import (
     CatalogStore,
     decode_catalog_payload,
     encode_catalog_payload,
+    encode_chain_header,
+    split_chain_blob,
 )
 from ..errors import (
     CatalogError,
@@ -295,6 +297,7 @@ class Database:
         logical_savepoints: bool = True,
         vacuum_online_max_versions: int = 250_000,
         catalog_history_limit: int = 1000,
+        catalog_history_cache_bytes: int = 16 * 1024 * 1024,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -314,6 +317,10 @@ class Database:
         if catalog_limit <= 0:
             raise ValueError("catalog_history_limit 必须是正整数")
         self._catalog_history_limit = catalog_limit
+        cache_bytes = int(catalog_history_cache_bytes)
+        if cache_bytes < 0:
+            raise ValueError("catalog_history_cache_bytes 不能为负")
+        self._catalog_history_cache_bytes = cache_bytes
         #: 在线 VACUUM 一次性建立版本链索引的物理版本上限。默认 250,000；
         #: 超限失败关闭，提示改用离线 VACUUM。产品可按内存预算调低/调高。
         self._vacuum_online_max_versions = version_cap
@@ -445,7 +452,9 @@ class Database:
             self.history.observe_ledger(commit_entries[0][1])
 
         self.catalog = Catalog(
-            CatalogStore(self.bp), history_limit=self._catalog_history_limit
+            CatalogStore(self.bp),
+            history_limit=self._catalog_history_limit,
+            history_cache_bytes=self._catalog_history_cache_bytes,
         )
         self.catalog.load()
         self.executor = Executor(
@@ -1189,8 +1198,13 @@ class Database:
         """给服务端等非 ``Database._run`` 提交路径使用的公开钩子。"""
         self._maybe_checkpoint()
 
-    def _read_catalog_chain(self, root: int) -> Optional[tuple[list[int], dict]]:
-        """读一条 catalog 页链并解析 JSON；结构/类型不对返回 None。"""
+    def _read_catalog_chain(
+        self, root: int
+    ) -> Optional[tuple[list[int], dict, bool]]:
+        """读一条 catalog 页链并解析 JSON；结构/类型不对返回 None。
+
+        第三个返回值表示该链是否带 64 字节链头，搬迁时据此保持格式。
+        """
         pages: list[int] = []
         parts: list[bytes] = []
         pid = root
@@ -1212,16 +1226,17 @@ class Database:
         if not pages:
             return None
         try:
-            payload = decode_catalog_payload(b"".join(parts))
+            header, payload = split_chain_blob(b"".join(parts))
+            decoded = decode_catalog_payload(payload)
         except CatalogError:
             return None
         try:
-            data = json.loads(payload.decode("utf-8"))
+            data = json.loads(decoded.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         if not isinstance(data, dict):
             return None
-        return pages, data
+        return pages, data, header is not None
 
     def _relocate_catalog_for_truncate(self) -> int:
         """把文件尾的 catalog 版本链搬到空闲表最低页，返回搬迁页数。
@@ -1261,8 +1276,11 @@ class Database:
             chain = self._read_catalog_chain(root)
             if chain is None:
                 return 0
-            pages, data = chain
-            chains.append({"root": root, "pages": pages, "data": data})
+            pages, data, has_header = chain
+            entry: dict[str, Any] = {"root": root, "pages": pages, "data": data}
+            if has_header:
+                entry["chain_header"] = True
+            chains.append(entry)
             version = int(data.get("catalog_version", 1))
             if floor_version == 0:
                 floor_version = max(1, int(data.get("history_floor_version", 1)))
@@ -1280,10 +1298,25 @@ class Database:
         def encoded_payload(chain: dict[str, Any], previous_root: int) -> bytes:
             data = dict(chain["data"])
             data["previous_root"] = previous_root
-            return encode_catalog_payload(
+            body = encode_catalog_payload(
                 json.dumps(
                     data, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
+            )
+            # 链头也要跟着搬：版本/水位/创建时间不变，上一版根页换成新页号。
+            # 没有链头的旧链搬完后仍保持旧格式，读取方照样能解析。
+            if "chain_header" not in chain:
+                return body
+            return (
+                encode_chain_header(
+                    catalog_version=int(data.get("catalog_version", 1)),
+                    previous_root=previous_root,
+                    history_floor_version=max(
+                        1, int(data.get("history_floor_version", 1))
+                    ),
+                    created_at=str(data.get("created_at", "")),
+                )
+                + body
             )
 
         # 先按“重编码后的页数”分配候选页，而不是沿用旧链页数：旧文件里
@@ -1338,6 +1371,8 @@ class Database:
         disk.sync()
         # 新根已经落盘；旧链这时才允许变成 FREE 页。
         disk.release_pages(old_pages)
+        # 目录页整条换了位置，内存里按旧根缓存的解析结果不能再复用。
+        self.catalog.invalidate_payload_cache()
         return len(old_pages)
 
     def close(self) -> None:

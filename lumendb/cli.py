@@ -76,6 +76,9 @@ def _open_database(args: argparse.Namespace) -> Database:
         catalog_history_limit=int(
             getattr(args, "catalog_history_limit", 1000)
         ),
+        catalog_history_cache_bytes=int(
+            getattr(args, "catalog_history_cache_bytes", 16 * 1024 * 1024)
+        ),
     )
 
 
@@ -273,6 +276,15 @@ def build_parser() -> argparse.ArgumentParser:
             type=int,
             default=1000,
             help="保留最近多少个 catalog 版本（默认 1000；更老版本的目录页回收）",
+        )
+        p.add_argument(
+            "--catalog-history-cache-bytes",
+            type=int,
+            default=16 * 1024 * 1024,
+            help=(
+                "SHOW CATALOG VERSIONS 整窗投影缓存上限（默认 16MiB；"
+                "0 关闭，装不下时整窗不缓存）"
+            ),
         )
         if name == "exec":
             p.add_argument("sql", help="要执行的 SQL")

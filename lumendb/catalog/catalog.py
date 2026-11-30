@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections import OrderedDict
 from datetime import datetime, timezone
 import threading
 from dataclasses import replace
@@ -11,6 +12,7 @@ from typing import Optional
 
 from ..errors import (
     BinderError,
+    CatalogError,
     ColumnNotFoundError,
     IndexAlreadyExistsError,
     IndexNotFoundError,
@@ -97,14 +99,30 @@ def _utc_now_iso() -> str:
 class Catalog:
     #: 默认保留的 catalog 版本数；与 ``history()`` 的默认上限一致。
     DEFAULT_HISTORY_LIMIT = 1000
+    #: 已解压目录负载的默认内存上限（按原始负载字节计）。
+    DEFAULT_PAYLOAD_CACHE_BYTES = 4 * 1024 * 1024
+    #: 版本清单投影的默认内存上限（按估算的 Python 对象字节计）。
+    #: 整窗投影装不下时干脆不缓存；需要更长历史清单时可调大或关掉。
+    DEFAULT_HISTORY_CACHE_BYTES = 16 * 1024 * 1024
 
     def __init__(
-        self, store: CatalogStore, *, history_limit: int = DEFAULT_HISTORY_LIMIT
+        self,
+        store: CatalogStore,
+        *,
+        history_limit: int = DEFAULT_HISTORY_LIMIT,
+        payload_cache_bytes: int = DEFAULT_PAYLOAD_CACHE_BYTES,
+        history_cache_bytes: int = DEFAULT_HISTORY_CACHE_BYTES,
     ) -> None:
         if history_limit < 1:
             raise ValueError("history_limit 必须不小于 1")
+        if payload_cache_bytes < 0:
+            raise ValueError("payload_cache_bytes 不能为负")
+        if history_cache_bytes < 0:
+            raise ValueError("history_cache_bytes 不能为负")
         self._store = store
         self._history_limit = history_limit
+        self._payload_cache_bytes = payload_cache_bytes
+        self._history_cache_bytes = history_cache_bytes
         self._lock = threading.RLock()
         self.tables: dict[str, TableDef] = {}
         #: 逻辑 schema 版本序号；只在 schema 形状变化时递增，纯页根更新不增。
@@ -121,9 +139,20 @@ class Catalog:
         self._version_count = 0
         #: 保留链最老的 catalog 版本号；更老版本的目录页已回收。
         self._history_floor_version = 1
-        #: 保留窗口内各 schema 版本的根页，索引 0 是最新版本；空表示缓存待重建。
-        #: 只在内存里用，避免每次 DDL 都从当前版本向下扫完整窗口才能找到水位。
-        self._window_roots: list[int] = []
+        #: 保留窗口内各 schema 版本的链头摘要，索引 0 是最新版本；空表示待重建。
+        #: 每项 ``{root, version, created_at, previous_root, floor}``：裁剪用它
+        #: 找水位，读路径（`history` / `AT TIME` / `AT CATALOG VERSION`）也用它，
+        #: 因此版本定位不再需要读目录页。
+        self._window: list[dict] = []
+        #: 目录根页 -> (已解析负载, 原始字节数)，LRU。``SHOW CATALOG VERSIONS``
+        #: 或反复按版本查表时，同一份目录版本不必重复解压。包成有界缓存是
+        #: 因为 1000 表 × 1000 版的解析结果远超可用内存。
+        self._payload_cache: "OrderedDict[int, tuple[dict, int]]" = OrderedDict()
+        self._payload_cache_total = 0
+        #: 整窗版本投影快照：``{roots, rows, bytes}``。``SHOW CATALOG
+        #: VERSIONS`` 重复执行时直接复用，不再逐版解压；窗口一旦变化就整体
+        #: 作废，避免 LRU 在整窗遍历下互相淘汰。
+        self._history_snapshot: Optional[dict] = None
         #: 视图名 -> ``AS`` 之后的词法 token 列表；只读、不落数据页。
         self.views: dict[str, list[tuple[str, str]]] = {}
         #: 视图名 -> 显式列名（可选）；空列表表示沿用查询输出的列名。
@@ -221,7 +250,9 @@ class Catalog:
                 }
         self._loaded = True
         # 重载后历史链可能来自别的进程/副本，内存窗口必须按新链重建。
-        self._window_roots.clear()
+        self._window.clear()
+        # 目录页可能被别的进程改写过，任何解析结果都不能跨重载复用。
+        self.invalidate_payload_cache()
         # 副本收到主库的目录页后会重载：旧计划引用的表/列对象已经过期。
         self.schema_version += 1
         # schema_version 是进程内计划缓存代际，不是持久值；重开库后从当前
@@ -234,8 +265,9 @@ class Catalog:
 
         def clear_window() -> None:
             # 回滚会把根指针指回旧链；内存窗口里可能已经有被放弃的新根，
-            # 下一次裁剪时按当前链重建即可。提交时 undo_log 不执行。
-            self._window_roots.clear()
+            # 下一次需要时按当前链重建即可。提交时 undo_log 不执行。
+            self._window.clear()
+            self._history_snapshot = None
 
         txn.undo_log.append(clear_window)
         previous_root = self._store.current_root()
@@ -266,86 +298,204 @@ class Catalog:
             # 在写盘之前登记：save 中途 EIO 时事务 abort 也要把版本号退回去。
             txn.undo_log.append(undo_version)
         history_root = previous_root if schema_changed else self._previous_root
+        payload_obj = {
+            "version": CATALOG_VERSION,
+            "catalog_version": self.catalog_version,
+            "previous_root": history_root,
+            "history_floor_version": self._history_floor_version,
+            "created_at": self.catalog_created_at,
+            "tables": [t.to_json() for t in self.tables.values()],
+            "views": [
+                {
+                    "name": name,
+                    "tokens": [[kind, value] for kind, value in tokens],
+                    "columns": self.view_columns.get(name, []),
+                    "dependencies": sorted(self.view_dependencies.get(name, set())),
+                    "column_dependencies": sorted(
+                        self.view_column_dependencies.get(name, set())
+                    ),
+                }
+                for name, tokens in self.views.items()
+            ],
+        }
         payload = json.dumps(
-            {
-                "version": CATALOG_VERSION,
+            payload_obj,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self._store.save(
+            txn,
+            payload,
+            retain_old=schema_changed,
+            header={
                 "catalog_version": self.catalog_version,
                 "previous_root": history_root,
                 "history_floor_version": self._history_floor_version,
                 "created_at": self.catalog_created_at,
-                "tables": [t.to_json() for t in self.tables.values()],
-                "views": [
-                    {
-                        "name": name,
-                        "tokens": [[kind, value] for kind, value in tokens],
-                        "columns": self.view_columns.get(name, []),
-                        "dependencies": sorted(
-                            self.view_dependencies.get(name, set())
-                        ),
-                        "column_dependencies": sorted(
-                            self.view_column_dependencies.get(name, set())
-                        ),
-                    }
-                    for name, tokens in self.views.items()
-                ],
             },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        self._store.save(txn, payload, retain_old=schema_changed)
+        )
         current_root = self._store.current_root()
+        # 刚写出的这份目录版本直接进缓存：紧跟着的 SHOW/DDL 不用再解压一次。
+        self._cache_payload(current_root, payload_obj, len(payload))
+
+        def drop_payload_entry() -> None:
+            # 回滚后根指针指回旧链，这份新链永远不会被读到。
+            self._drop_cached(current_root)
+            self._history_snapshot = None
+
+        txn.undo_log.append(drop_payload_entry)
+        if not schema_changed and previous_root and previous_root != current_root:
+            # 普通 DML 的旧中间链已交给空闲页表；它的解析结果不再对应任何
+            # 可回溯版本，留着只会占预算。schema 版本则必须保留（父版本）。
+            self._drop_cached(previous_root)
         if not schema_changed:
-            if self._window_roots:
+            if self._window:
                 # 普通 DML 只换当前版本的中间根页，不产生新版本；把窗口头
                 # 换成新根，它下面的上一 schema 版本仍然有效。
-                self._window_roots[0] = current_root
+                self._window[0]["root"] = current_root
+            # 投影内容没变，整窗快照只需换一下头部的根页号。
+            self._update_history_snapshot_head(current_root)
             self.dirty = False
             return
         self._previous_root = previous_root
         self._last_shape_version = self._shape_version
-        if self._window_roots:
+        self._history_snapshot = None
+        if self._window:
             # 新版本插到窗口头部；超出窗口的尾部由 _prune_history 弹掉。
-            self._window_roots.insert(0, current_root)
+            self._window.insert(
+                0,
+                {
+                    "root": current_root,
+                    "version": self.catalog_version,
+                    "created_at": self.catalog_created_at,
+                    "previous_root": previous_root,
+                    "floor": self._history_floor_version,
+                },
+            )
         if self._version_count > self._history_limit:
-            self._prune_history(txn, prune_tail=before_floor <= 1)
+            self._prune_history(txn)
             self._version_count = min(self._version_count, self._history_limit)
         self.dirty = False
 
-    def _rebuild_window_roots(self) -> list[int]:
-        """按当前链重建保留窗口的根页缓存（最多 limit+1 项）。
+    def _rebuild_window(self) -> list[dict]:
+        """按当前链重建保留窗口的版本摘要（最多 limit+1 项）。
 
-        只读目录页头里的 ``catalog_version``/``previous_root``，不解析整份
-        payload。窗口通常只在重开库或回滚后的第一次裁剪时重建一次，之后
-        每次 DDL 只弹出一个最老根，不再扫完整链。
+        只读每版第一页的链头，不解压整份 payload。窗口通常只在重开库或
+        回滚后的第一次访问时重建一次，之后每次 DDL 只插入一项、弹出一项。
         """
-        roots: list[int] = []
+        entries: list[dict] = []
         root = self._store.current_root()
         seen: set[int] = set()
-        # 多读一项：调用方要在新版本入窗后弹掉旧水位版本。
-        target = self._history_limit + 1
-        while root and root not in seen and len(roots) < target:
-            raw = self._store.load_at_root(root)
-            if not raw:
+        floor: Optional[int] = None
+        target = self._history_limit
+        while root and root not in seen and len(entries) < target:
+            header = self._chain_header(root)
+            if header is None:
                 break
-            try:
-                data = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            if floor is None:
+                floor = max(1, int(header["history_floor_version"]))
+            version = int(header["catalog_version"])
+            if version < floor:
                 break
             seen.add(root)
-            roots.append(root)
-            root = int(data.get("previous_root", 0))
-        return roots
+            entries.append(
+                {
+                    "root": root,
+                    "version": version,
+                    "created_at": str(header.get("created_at", "")),
+                    "previous_root": int(header.get("previous_root", 0) or 0),
+                    "floor": max(1, int(header["history_floor_version"])),
+                }
+            )
+            if version <= floor:
+                # 水位版本自身仍然可见；它下面的 previous_root 指向已回收页。
+                break
+            root = int(header.get("previous_root", 0) or 0)
+        return entries
 
-    def _older_root(self, root: int) -> int:
-        raw = self._store.load_at_root(root)
-        if not raw:
-            return 0
+    def _window_entries(self) -> list[dict]:
+        """保留窗口的版本摘要；空时按当前链重建一次。"""
+        if not self._window:
+            self._window = self._rebuild_window()
+        return self._window
+
+    def _chain_header(self, root: int) -> Optional[dict]:
+        """读一版目录链头；旧格式文件回退到解析整份负载。"""
+        if not root:
+            return None
+        header = self._store.read_chain_header(root)
+        if header is not None:
+            return header
+        data = self._load_payload(root)
+        if data is None:
+            return None
+        return {
+            "catalog_version": int(data.get("catalog_version", 1)),
+            "previous_root": int(data.get("previous_root", 0) or 0),
+            "history_floor_version": max(1, int(data.get("history_floor_version", 1))),
+            "created_at": str(data.get("created_at", "")),
+        }
+
+    def _cache_payload(self, root: int, data: dict, size: int) -> None:
+        """把一份解析结果放进有界 LRU；超预算时淘汰最久未用的版本。"""
+        if self._payload_cache_bytes <= 0:
+            return
+        if size > self._payload_cache_bytes:
+            # 单个版本就超过整个预算时不缓存，避免一次读入把窗口全冲掉。
+            return
+        old = self._payload_cache.pop(root, None)
+        if old is not None:
+            self._payload_cache_total -= old[1]
+        self._payload_cache[root] = (data, size)
+        self._payload_cache_total += size
+        while (
+            self._payload_cache_total > self._payload_cache_bytes
+            and len(self._payload_cache) > 1
+        ):
+            _, (_, evicted) = self._payload_cache.popitem(last=False)
+            self._payload_cache_total -= evicted
+
+    def _load_payload(self, root: int, *, cache: bool = True) -> Optional[dict]:
+        """读一版目录的解析结果；命中缓存时不再读页、不再解压。
+
+        ``cache=False`` 供只做一次投影的路径使用：投影自己会被缓存，再把
+        整份大负载塞进另一个缓存只会把彼此冲掉。
+        """
+        if not root:
+            return None
+        cached = self._payload_cache.get(root)
+        if cached is not None:
+            self._payload_cache.move_to_end(root)
+            return cached[0]
         try:
-            return int(json.loads(raw.decode("utf-8")).get("previous_root", 0))
+            raw = self._store.load_at_root(root)
+        except CatalogError:
+            return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return 0
+            return None
+        if not isinstance(data, dict):
+            return None
+        if cache:
+            self._cache_payload(root, data, len(raw))
+        return data
 
-    def _prune_history(self, txn: Transaction, *, prune_tail: bool) -> None:
+    def _drop_cached(self, root: int) -> None:
+        """丢掉某个根页的解析缓存；整窗快照只能整体作废。"""
+        entry = self._payload_cache.pop(root, None)
+        if entry is not None:
+            self._payload_cache_total -= entry[1]
+
+    def invalidate_payload_cache(self) -> None:
+        """清空解析缓存；目录页被搬迁或从磁盘重读后必须调用。"""
+        self._payload_cache.clear()
+        self._payload_cache_total = 0
+        self._history_snapshot = None
+
+    def _prune_history(self, txn: Transaction) -> None:
         """回收裁剪水位以下的历史目录页。
 
         版本链只允许从当前版本沿 ``previous_root`` 向后回溯。裁剪时保留
@@ -353,43 +503,48 @@ class Catalog:
         链登记到 ``txn.freed_pages``；最老保留版本的 payload 里仍写着指向已
         回收页的 ``previous_root``，但 ``history()`` 读到水位即停，不会跟过去。
 
-        稳态下 ``_window_roots`` 已经按版本排好，只需弹出最老一项并对它的
-        页链调 ``chain_page_ids``；不再从当前版本逐页向下找水位。
+        稳态下 ``_window`` 已经按版本排好：窗口满时把水位版本的
+        ``previous_root``（刚跌出水位的下一版）整链回收；运行时调小
+        ``history_limit`` 则循环弹出多余项。回收前校验候选链头的版本号，
+        页号被复用到更新的目录链上时宁可停手，也不能把活链登记成空闲页。
         """
-        if not self._window_roots:
-            self._window_roots = self._rebuild_window_roots()
+        if not self._window:
+            self._window = self._rebuild_window()
         stale_pages: list[int] = []
         seen: set[int] = set()
-        oldest_released = 0
         # 正常情况下窗口最多 limit 项，新版本入窗后弹一项。运行时调小
         # history_limit 时窗口可能更长，循环弹到新窗口大小。
-        while len(self._window_roots) > self._history_limit:
-            old_root = self._window_roots.pop()
+        while len(self._window) > self._history_limit:
+            old_root = int(self._window.pop()["root"])
             if old_root in seen:
                 continue
             seen.add(old_root)
-            oldest_released = old_root
             stale_pages.extend(self._store.chain_page_ids(old_root))
-        if prune_tail and oldest_released:
-            # 第一次设水位（floor 从 1 抬起）时，窗口外还积压着更长尾巴；
-            # 从刚弹出的最老版本继续向更老方向整链回收一次。之后水位只
-            # 向前滑，不再跟随已经回收的 previous_root。
-            root = self._older_root(oldest_released)
-            while root and root not in seen:
-                seen.add(root)
-                raw = self._store.load_at_root(root)
-                if not raw:
-                    break
-                try:
-                    older = int(
-                        json.loads(raw.decode("utf-8")).get("previous_root", 0)
-                    )
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    break
-                stale_pages.extend(self._store.chain_page_ids(root))
-                root = older
-        if stale_pages:
-            txn.freed_pages.update(stale_pages)
+        if not self._window or len(self._window) < self._history_limit:
+            self._apply_pruned(txn, stale_pages)
+            return
+        floor = max(1, int(self._history_floor_version))
+        # 窗口已满：水位版本的 previous_root 指向的那一版从此不可见。
+        root = int(self._window[-1].get("previous_root", 0) or 0)
+        while root and root not in seen:
+            header = self._chain_header(root)
+            if header is None or int(header["catalog_version"]) >= floor:
+                # 页面已被回收/复用到更新的目录链上：后面不再有可回收的旧版本。
+                break
+            seen.add(root)
+            stale_pages.extend(self._store.chain_page_ids(root))
+            root = int(header.get("previous_root", 0) or 0)
+        self._apply_pruned(txn, stale_pages)
+
+    def _apply_pruned(self, txn: Transaction, stale_pages: list[int]) -> None:
+        if not stale_pages:
+            return
+        txn.freed_pages.update(stale_pages)
+        self._history_snapshot = None
+        # 被回收的根页会被别的结构复用；留着旧解析结果只会白占内存，
+        # 万一页号被新目录链占用还会读到过期内容。
+        for pid in stale_pages:
+            self._drop_cached(pid)
 
     # ------------------------------------------------------------------
     # 版本历史
@@ -397,54 +552,109 @@ class Catalog:
 
     @_locked
     def history(self, limit: int = 1000) -> list[dict]:
-        """沿 ``previous_root`` 回溯 schema 版本链，返回当前在前的快照元数据。"""
+        """沿 ``previous_root`` 回溯 schema 版本链，返回当前在前的快照元数据。
+
+        版本摘要来自内存窗口，定位版本不读页。整窗投影一次性缓存：LRU 在
+        “每版都看一遍”的整窗遍历下必然互相淘汰，这里只缓存能整体装下的
+        窗口，装不下就干脆不缓存。
+        """
+        entries = self._window_entries()
+        if not entries:
+            return []
+        snapshot = self._history_snapshot
+        if snapshot is None or snapshot["roots"] != [e["root"] for e in entries]:
+            snapshot = self._build_history_snapshot(entries)
         result: list[dict] = []
-        root = self._store.current_root()
-        seen: set[int] = set()
-        floor_version: Optional[int] = None
-        while root and root not in seen and len(result) < limit:
-            seen.add(root)
-            raw = self._store.load_at_root(root)
-            if not raw:
+        for row in snapshot["rows"]:
+            if len(result) >= limit:
                 break
-            data = json.loads(raw.decode("utf-8"))
+            result.append(dict(row))
+        return result
+
+    def _build_history_snapshot(self, entries: list[dict]) -> dict:
+        rows: list[dict] = []
+        used: list[dict] = []
+        total = 0
+        floor_version: Optional[int] = None
+        for entry in entries:
             if floor_version is None:
-                floor_version = max(1, int(data.get("history_floor_version", 1)))
-            version = int(data.get("catalog_version", 1))
+                floor_version = int(entry["floor"])
+            version = int(entry["version"])
             if version < floor_version:
                 break
-            tables = data.get("tables", [])
-            views = data.get("views", [])
-            result.append(
-                {
-                    "catalog_version": version,
-                    "created_at": str(data.get("created_at", "")),
-                    "root_page": root,
-                    "tables": [
-                        {
-                            "name": table.get("name", ""),
-                            "columns": [
-                                column.get("name", "")
-                                for column in table.get("columns", [])
-                            ],
-                            "indexes": sorted(table.get("indexes", {})),
-                        }
-                        for table in tables
-                    ],
-                    "views": [
-                        {
-                            "name": view.get("name", ""),
-                            "columns": list(view.get("columns", [])),
-                            "dependencies": sorted(view.get("dependencies", [])),
-                        }
-                        for view in views
-                    ],
-                }
-            )
+            root = int(entry["root"])
+            data = self._load_payload(root, cache=False)
+            if data is None:
+                break
+            projection = {
+                "catalog_version": int(data.get("catalog_version", 1)),
+                "created_at": str(data.get("created_at", "")),
+                "root_page": root,
+                "tables": [
+                    {
+                        "name": table.get("name", ""),
+                        "columns": [
+                            column.get("name", "")
+                            for column in table.get("columns", [])
+                        ],
+                        "indexes": sorted(table.get("indexes", {})),
+                    }
+                    for table in data.get("tables", [])
+                ],
+                "views": [
+                    {
+                        "name": view.get("name", ""),
+                        "columns": list(view.get("columns", [])),
+                        "dependencies": sorted(view.get("dependencies", [])),
+                    }
+                    for view in data.get("views", [])
+                ],
+            }
+            total += self._projection_size(projection)
+            rows.append(projection)
+            used.append(entry)
             if version == floor_version:
                 break
-            root = int(data.get("previous_root", 0))
-        return result
+        snapshot = {
+            "roots": [e["root"] for e in used],
+            "rows": rows,
+            "bytes": total,
+        }
+        # 装不下就整体放弃：半份缓存每次整窗遍历都会缺页，反而更慢。
+        if self._history_cache_bytes <= 0 or total > self._history_cache_bytes:
+            self._history_snapshot = None
+        else:
+            self._history_snapshot = snapshot
+        return snapshot
+
+    @staticmethod
+    def _projection_size(projection: dict) -> int:
+        """估算一版投影占用的 Python 内存量级。
+
+        系数按实测校准过：一个 ``{"name", "columns", "indexes"}`` 表项连同
+        其字符串/列表对象约 450 字节，列名约 48 字节，索引名约 32 字节。
+        只求量级正确，用于判断整窗投影是否值得缓存。
+        """
+        size = 64
+        for table in projection["tables"]:
+            size += 448 + len(table["name"])
+            size += 48 * len(table["columns"])
+            for name in table["indexes"]:
+                size += 32 + len(name)
+        for view in projection["views"]:
+            size += 320 + len(view["name"])
+            size += 48 * len(view["columns"])
+            for name in view["dependencies"]:
+                size += 32 + len(name)
+        return size
+
+    def _update_history_snapshot_head(self, root: int) -> None:
+        """非 schema 保存换了当前版本根页：投影内容不变，只更新页号。"""
+        snapshot = self._history_snapshot
+        if not snapshot or not snapshot["roots"]:
+            return
+        snapshot["roots"][0] = root
+        snapshot["rows"][0]["root_page"] = root
 
     def _view_record(self, vdata: dict) -> dict:
         return {
@@ -480,30 +690,33 @@ class Catalog:
 
         时间只用于**目录**定位，不代表数据页可回到该时刻；数据时间旅行还需要
         版本保留水位和按提交时间过滤的可见性。
+
+        只读内存窗口里的版本摘要：按时间找版本不需要表/列清单，也不必读页
+        或解压任何一份 JSON。
         """
-        for snapshot in self.history():
-            created = snapshot.get("created_at", "")
+        for entry in self._window_entries():
+            created = str(entry["created_at"])
             if created and created <= timestamp:
-                return int(snapshot["catalog_version"])
+                return int(entry["version"])
         return None
 
     @_locked
     def version_exists(self, catalog_version: int) -> bool:
-        return any(
-            snapshot["catalog_version"] == catalog_version
-            for snapshot in self.history()
-        )
+        return self._find_root_for_version(catalog_version) is not None
+
+    def _find_root_for_version(self, catalog_version: int) -> Optional[int]:
+        """在保留窗口里找某个版本的根页；命中后才值得读整份负载。"""
+        for entry in self._window_entries():
+            if int(entry["version"]) == catalog_version:
+                return int(entry["root"])
+        return None
 
     def _root_data(self, catalog_version: int) -> Optional[dict]:
         """读某个历史版本的目录 JSON；版本不在链上返回 None。"""
-        for snapshot in self.history():
-            if snapshot["catalog_version"] != catalog_version:
-                continue
-            raw = self._store.load_at_root(snapshot["root_page"])
-            if not raw:
-                return None
-            return json.loads(raw.decode("utf-8"))
-        return None
+        root = self._find_root_for_version(catalog_version)
+        if root is None:
+            return None
+        return self._load_payload(root)
 
     @_locked
     def table_at(self, catalog_version: int, name: str) -> Optional[TableDef]:

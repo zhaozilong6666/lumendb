@@ -173,11 +173,22 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 1000 个版本（`Database(catalog_history_limit=...)` / CLI `--catalog-history-limit` 可调）：`Catalog.history()` 沿 `previous_root` 回溯历史表定义。新版本
 目录 JSON 记录 `history_floor_version`；写入后若超出窗口，把窗口底部之前
 的版本根页整链登记 `txn.freed_pages`，提交后进入空闲页表，`history()` /
-`table_at()` 读到水位即停。`Catalog` 在内存里按版本从新到旧缓存
-`_window_roots`，稳态每个 DDL 只弹出最老根并对它的页链 `chain_page_ids`，
-不再从当前版本扫完整窗口；缓存只在重开库或回滚后第一次裁剪时按当前链重建，
-非 schema 的 TRUNCATE/REINDEX 换根时同步替换窗口头。因此 20 次 `ALTER` 不再
-留下 20 条永久目录链，更老的历史 schema 不可查（窗口内仍可回溯）。普通 DML
+`table_at()` 读到水位即停。`Catalog` 在内存里按版本从新到旧缓存窗口摘要
+`_window`（每项含根页、版本号、创建时间、上一版根页和水位），稳态每个 DDL
+只插入一项、回收窗口下方那一版的整条页链，不再从当前版本扫完整窗口；缓存
+只在重开库或回滚后第一次访问时按当前链重建，非 schema 的 TRUNCATE/REINDEX
+换根时同步替换窗口头。因此 20 次 `ALTER` 不再留下 20 条永久目录链，更老的
+历史 schema 不可查（窗口内仍可回溯）。
+
+每版目录链的第一页负载区开头有 64 字节链头（`LZHD` 魔数、版本号、上一版
+根页、水位、创建时间）。**走链只需读每版第一页**：`version_at_or_before` /
+`version_exists` / `AT CATALOG VERSION` 定位版本都不再解压整份 JSON，只有
+命中目标版本才读一份负载。旧文件没有链头，读取方回退到解析整份负载；关闭时
+的目录搬迁按原格式重建链头并改写成新父链页号。`SHOW CATALOG VERSIONS` 的
+整窗投影（表名/列名/索引名）按窗口整体缓存，装不下预算时整窗都不缓存——
+LRU 在“每版都看一遍”的遍历下只会互相淘汰。缓存上限由
+`Database(catalog_history_cache_bytes=...)` / CLI
+`--catalog-history-cache-bytes` 控制，0 表示关闭。普通 DML
 产生的中间目录根不属于这条历史链，提交后直接进入空闲页表复用；
 `TRUNCATE` / `REINDEX` 同样只换堆/索引根页，不推进 `catalog_version`，避免
 重复 TRUNCATE 累积历史目录页。
