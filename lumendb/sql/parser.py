@@ -387,7 +387,7 @@ class Parser:
             self._match_kw("FULL")
             table = None
             if self._cur.kind == "ident" and not (
-                self._cur.value.upper() == "RETAIN" and self._peek_word("LSN")
+                self._cur.value.upper() in ("RETAIN", "SHRINK")
             ):
                 table = self._parse_ident("表名")
             retain = None
@@ -397,7 +397,8 @@ class Parser:
                 retain = self._expect_int()
                 if retain < 0:
                     raise self._error("VACUUM RETAIN 的 LSN 不能为负数")
-            return Vacuum(table, retain_lsn=retain)
+            shrink = self._match_word("SHRINK") is not None
+            return Vacuum(table, retain_lsn=retain, shrink=shrink)
         if kw == "TRUNCATE":
             self._advance()
             self._match_kw("TABLE")

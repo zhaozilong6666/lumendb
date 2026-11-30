@@ -3417,6 +3417,12 @@ class Executor:
         并发模式下如果还有空闲的活跃事务，走保 RID 的 ``vacuum_online``：
         只回收对所有活跃快照都不可见的版本，槽位与索引项保持不变。
         """
+        if stmt.shrink and not txn.statement_scoped:
+            raise NotSupportedError(
+                "VACUUM ... SHRINK 只能在自动提交下执行",
+                detail="截尾要先把目录链搬到低页并重载目录，提交前的页链还不能动",
+                hint="先 COMMIT，再单独执行 VACUUM ... SHRINK",
+            )
         if txn.capture_row_undo:
             raise NotSupportedError(
                 "逻辑保存点事务内不能执行 VACUUM",

@@ -434,10 +434,13 @@ ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
                          -- 行数仍精确；不写 SAMPLE 时全量统计
 REINDEX [TABLE] table;   -- 按堆表当前内容重建该表所有索引
-VACUUM [FULL] [table] [RETAIN LSN n];
+VACUUM [FULL] [table] [RETAIN LSN n] [SHRINK];
                          -- 回收死版本；RETAIN LSN 强制保 RID 的在线回收，
                          -- 额外保留目标 LSN 仍可见的版本，并把结构下界停在 n；
                          -- 目标必须落在当前历史窗口内。不带表名处理所有表
+                         -- SHRINK：提交后 checkpoint、把压在文件尾的目录链
+                         -- 搬到低页并截掉尾页（不关库也能缩文件）；只能在
+                         -- 自动提交下用，还有别的未提交事务时保守跳过
 TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
                          -- 清空一到多张表（复用最低旧堆页作空根，其余页
                          -- 提交后回收）；RESTRICT 要求
@@ -460,7 +463,7 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 | 服务端 SQL 级 `PREPARE` / `EXECUTE` | 只支持 wire 协议的 Parse/Bind，不支持 SQL 文本里的 PREPARE |
 | autovacuum / 后台触发 | 不做后台自动触发，只能显式执行 `VACUUM`；`ANALYZE` 也需显式执行 |
 | 统计直方图 / 范围分位 | 数值列 16 桶等宽；字符串列 16 桶等频（按排序实际值分桶）；日期等其它类型暂未做 |
-| 缩小数据文件 / 回收根记录 | 离线 `VACUUM` 回收页内空间但文件不缩；在线模式保 RID，不回收根记录与空洞槽位 |
+| 缩小数据文件 / 回收根记录 | `VACUUM` 本身不缩文件（`VACUUM ... SHRINK` 会截尾）；在线模式保 RID，不回收根记录与空洞槽位 |
 
 ## 已知的行为细节
 

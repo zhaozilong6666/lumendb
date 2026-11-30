@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1719 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1717 通过 + 2 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1723 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1721 通过 + 2 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -595,6 +595,21 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
 
+2026-11-30 运行期截尾：`VACUUM ... SHRINK`。此前文件只在关闭时缩：关闭
+路径要等 Buffer Pool / WAL 都关掉才敢搬目录、截尾。新选项在语句提交后、仍握着
+结构性写独占门、且没有别的活跃事务时做同样的事：先 `checkpoint`（否则恢复会
+用旧 checkpoint 重放 WAL，`ensure_page` 又把页扩回来），把 page 0 与整条目录
+版本链从缓存里驱逐并确认没有页被 pin，调用关闭路径同一套
+`_relocate_catalog_for_truncate` 把链搬到空闲表低页，`Catalog.load()` 让内存
+目录指回新链，最后按 `DiskManager.plan_tail_truncation` 复核页号集合再截。
+显式事务里用法直接 0A000；还有未提交事务时保守跳过，不报错也不缩。实测
+200 行表全删后 `VACUUM SHRINK` 让文件 6 → 3 页（3 页 / 12KB），不关库；
+再插 50 行、关库重开都正常；把未关闭的目录整份复制出来当崩溃副本，恢复后
+100 行、目录版本、页数都对。新增 5 例。默认全量 1723 passed（177.17s），并发 1721 通过 + 2 skipped
++ 1 例既有 flaky（`test_concurrent_reader_scan_during_delete_never_truncates`，
+在基线 `92bb6ac` 上单独跑 8 次仍失败 1 次，与本次改动无关；并发读者偶发只
+扫到 2 条键，留作下一片查）。
+
 2026-11-30 空间账：`SHOW STORAGE [FROM table]`。前面几轮把页回收、空闲表、
 目录搬迁、关闭截尾都做了，但用户看不到“文件为什么还不缩”。新命令只读、
 不扫数据：全局一行一个 metric，给页大小、物理页数、空闲页数、溢出链页数、
@@ -603,8 +618,8 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 空闲页进表但目录链压着文件尾，`tail_free_pages` 只有 1、`free_pages` 是 3，
 正好解释了“为什么不缩”；关库重开后文件页数等于 `highest_live_page + 1`、
 空闲页归零。DROP 掉中间的表只会留下中间空洞（`free_pages > 0`、
-`tail_free_pages == 0`）。新增 5 例。默认全量 1719 passed，并发 1717 通过
-+ 2 skipped。
+`tail_free_pages == 0`）。新增 5 例。默认全量 1719 项通过，并发 1717 项
+通过 + 2 skipped。
 
 2026-11-30 目录版本清单分页：`SHOW CATALOG VERSIONS` 在版本多、表多时既
 占输出又不便宜——每行都要列出全部表名，构建一次整窗投影是 O(版本 × 表数)。

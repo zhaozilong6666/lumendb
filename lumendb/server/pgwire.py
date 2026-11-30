@@ -517,6 +517,10 @@ class PGWireServer:
                 session.portals.clear()
                 raise
             database.commit_transaction(txn)
+            if isinstance(statement, Vacuum) and statement.shrink:
+                # 截尾必须在提交点之后、且仍握着独占门时做；还有别人开着
+                # 事务时它自己会保守跳过。
+                result = database._shrink_after_commit(result)
             # 语句级隐式事务结束，关闭本次事务创建的门户。
             session.portals.clear()
             return result

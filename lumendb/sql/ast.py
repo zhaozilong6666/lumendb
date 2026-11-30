@@ -742,12 +742,17 @@ class Reindex(Statement):
 
 @dataclass
 class Vacuum(Statement):
-    """``VACUUM [table] [RETAIN LSN n]``：回收死版本，可保留一个历史目标点。"""
+    """``VACUUM [table] [RETAIN LSN n] [SHRINK]``：回收死版本，可保留历史目标点。
+
+    ``SHRINK`` 在语句提交后尝试把文件尾的空闲页还给操作系统：先 checkpoint，
+    再把压在尾部的目录链搬到低页，最后截掉尾页。显式事务里不能用。
+    """
 
     table: Optional[str] = None
     #: 非 None 时强制走保 RID 的在线回收，并保留该 LSN 仍可见的版本；
     #: VACUUM 结束后结构下界至少停在这里。
     retain_lsn: Optional[int] = None
+    shrink: bool = False
 
 
 @dataclass

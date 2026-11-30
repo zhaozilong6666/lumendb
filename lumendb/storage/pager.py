@@ -574,6 +574,20 @@ class DiskManager:
                 self._overflow_count = len(kept_overflow)
             return True
 
+    def plan_tail_truncation(self) -> tuple[int, list[int]]:
+        """算出文件尾能截到哪：返回 ``(截断后的页数, 被截掉的页号)``。
+
+        只认空闲表（数组 + 可信溢出链）里的页；中间的空页不算。运行期截尾
+        之前调用方要先按这份页号把缓存驱逐掉，确认没有页被 pin，再真正
+        ``truncate_free_tail``。
+        """
+        with self._io_lock:
+            free_set = set(self.free_page_ids())
+            end = self.num_pages
+            while end > 1 and (end - 1) in free_set:
+                end -= 1
+            return end, list(range(end, self.num_pages))
+
     def truncate_free_tail(self) -> int:
         """从文件尾移除连续的空闲页，返回物理截掉的页数。
 

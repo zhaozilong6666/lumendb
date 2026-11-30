@@ -1048,9 +1048,77 @@ class Database:
             self.txns.abort(txn)
             raise
         self.commit_transaction(txn)
+        if isinstance(statement, Vacuum) and statement.shrink:
+            result = self._shrink_after_commit(result)
         return result
 
     # ------------------------------------------------------------------
+
+    def _catalog_chain_page_ids(self) -> list[int]:
+        """当前目录版本链占用的页号（沿 previous_root 走到水位版本）。
+
+        只用于截尾前驱逐缓存：搬迁会把整条链写到新页，旧页随即进空闲表，
+        缓存里若还留着旧内容，页号被复用后读者会拿到过期目录页。
+        """
+        raw0 = self.disk.read_page(0)
+        root = struct.unpack_from("<I", raw0, META_OFF_CATALOG_ROOT)[0]
+        pages: list[int] = []
+        seen: set[int] = set()
+        while root not in (0, INVALID_PAGE_ID) and root not in seen:
+            seen.add(root)
+            chain = self._read_catalog_chain(root)
+            if chain is None:
+                break
+            chain_pages, data, _header = chain
+            pages.extend(chain_pages)
+            version = int(data.get("catalog_version", 1))
+            floor = max(1, int(data.get("history_floor_version", 1)))
+            if version <= floor:
+                break
+            root = int(data.get("previous_root", 0) or 0)
+        return pages
+
+    def _shrink_after_commit(self, result: Result) -> Result:
+        """``VACUUM ... SHRINK``：提交后把文件尾的空闲页还给操作系统。
+
+        顺序和关闭截尾一致：先推进 checkpoint（否则恢复会用旧 checkpoint
+        重放 WAL，``ensure_page`` 又把页扩回来），再把压在尾部的目录链搬到
+        空闲表低页，最后截掉尾页。区别是 Buffer Pool 还开着：搬迁/截断之前
+        必须先把 page 0 与整条目录链的缓存驱逐掉并确认没有页被 pin，否则
+        缓存里的旧内容会盖掉刚写好的页。任何一步不满足就原样返回，只泄漏
+        空间，不冒险。
+        """
+        if self._read_only or self._closed:
+            return result
+        if self.txns.active_xids:
+            # 还有别的未提交事务：它们可能正握着页或快照，这次不缩。
+            return result
+        removed = 0
+        try:
+            self.recovery.checkpoint()
+            chain_pages = self._catalog_chain_page_ids()
+            stale = [0] + [pid for pid in chain_pages if pid != 0]
+            if set(self.bp.drop_pages(stale)) != set(stale):
+                # 还有页被 pin（例如正在刷盘）：这次不搬迁也不截尾。
+                return result
+            relocated = self._relocate_catalog_for_truncate()
+            if relocated:
+                # 新链已经落盘；内存里的根页/窗口还指着旧链，必须重载。
+                self.catalog.load()
+            end, tail_pages = self.disk.plan_tail_truncation()
+            if not tail_pages:
+                return result
+            if set(self.bp.drop_pages(tail_pages)) != set(tail_pages):
+                return result
+            removed = self.disk.truncate_free_tail()
+        except Exception:
+            _log.exception("VACUUM ... SHRINK 截尾失败，跳过")
+            return result
+        if removed:
+            _log.info("VACUUM ... SHRINK 截掉 %s 页，文件缩到 %s 页", removed, end)
+            note = f"已物理回收 {removed} 页（{removed * PAGE_SIZE} 字节）"
+            result.notice = f"{result.notice}；{note}" if result.notice else note
+        return result
 
     def commit_transaction(self, txn, *, checkpoint: bool = True) -> None:
         """统一提交入口：COMMIT 成功后立即回收本事务摘掉的页。
