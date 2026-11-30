@@ -65,6 +65,7 @@ from .ast import (
     ShowCommitLog,
     ShowHistoryWindow,
     ShowStatistics,
+    ShowStorage,
     ShowTables,
     ShowViews,
     TableConstraint,
@@ -345,6 +346,11 @@ class Parser:
                         catalog_time=timestamp,
                     )
                 return ShowColumns(table=table)
+            if self._match_word("STORAGE"):
+                table = None
+                if self._match_kw("FROM") or self._match_word("FROM"):
+                    table = self._parse_ident("表名")
+                return ShowStorage(table=table)
             if self._match_word("STATISTICS"):
                 table = None
                 if self._match_kw("FROM") or self._match_word("FROM"):
@@ -356,7 +362,7 @@ class Parser:
                     catalog_time=timestamp,
                 )
             raise self._error(
-                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS 或 CATALOG VERSIONS"
+                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE 或 CATALOG VERSIONS"
             )
         if kw == "CHECKPOINT":
             self._advance()

@@ -274,6 +274,12 @@ checkpoint、Buffer Pool 关闭后把各版本 catalog 链复制到空闲表最�
 `TRUNCATE` 也把页链里页号最小的旧堆页重置为空根，其余堆页登记到
 `txn.freed_pages`，提交后进入空闲表；回滚靠 WAL 页原像恢复被重置页、靠表
 快照恢复旧根，旧页不释放。
+`SHOW STORAGE` 把这份账读出来：`page_count` 是文件物理页数，`free_pages`
+是空闲表（数组 + 可信溢出链）里的页，`tail_free_pages` 是文件尾连续空闲页，
+也就是下一次关闭截尾能真正还回去的页数，`highest_live_page` 是最高活页。
+中间的零散空页不会缩文件，只能等复用或者靠关闭时的目录搬迁让出尾部；
+带 `FROM table` 时按页链遍历给出堆页数与每个索引的页数，用来判断该 DROP
+哪张表。
 表满或崩溃丢掉空闲表只会泄漏空间，不会把仍被引用的页交给新对象。提交点后
 `Database` 才把该事务登记的 `freed_pages` 交给空闲表（仍被 pin 的页跳过），
 回滚则直接丢弃这批登记，靠 WAL undo 指回旧页链。`ALTER TYPE` / `DROP COLUMN`

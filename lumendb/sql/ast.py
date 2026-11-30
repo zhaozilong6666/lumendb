@@ -707,6 +707,13 @@ class ShowColumns(Statement):
 
 
 @dataclass
+class ShowStorage(Statement):
+    """``SHOW STORAGE [FROM table]``：文件级空间账，只读。"""
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowStatistics(Statement):
     table: Optional[str] = None
     catalog_version: Optional[int] = None

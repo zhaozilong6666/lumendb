@@ -415,6 +415,11 @@ SHOW CATALOG VERSIONS [LIMIT n];
 SHOW COMMIT LOG [LIMIT n];
                          -- 跨 checkpoint 的持久提交账本；只读
                          -- LIMIT 0 返回空；只保留最近 commit_ledger_max_entries 条
+SHOW STORAGE [FROM table];
+                         -- 文件级空间账（metric/value）：page_size、page_count、
+                         -- free_pages、overflow_pages、tail_free_pages、
+                         -- reclaimable_bytes、highest_live_page；带表时给
+                         -- heap_pages/heap_bytes 与每个索引的页数；只读
 SHOW HISTORY WINDOW;
                          -- checkpoint_lsn / floor_lsn / latest_commit_lsn / commits
                          -- AS OF 可读 [max(结构下界, 账本最老 LSN), latest_commit_lsn]；只读

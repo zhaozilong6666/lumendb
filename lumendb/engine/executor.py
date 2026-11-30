@@ -78,6 +78,7 @@ from ..sql.ast import (
     ShowCommitLog,
     ShowHistoryWindow,
     ShowStatistics,
+    ShowStorage,
     ShowTables,
     ShowViews,
     Statement,
@@ -90,6 +91,7 @@ from ..storage.bufferpool import BufferPoolManager
 from ..storage.heap import HeapFile, VACUUM_ONLINE_MAX_VERSIONS
 from ..storage.history import HistoryWindow
 from ..storage.page import INVALID_PAGE_ID
+from ..storage.pager import PAGE_SIZE
 from ..storage.record import RID
 from ..storage.recovery import RecoveryManager
 from ..storage.lock import (
@@ -371,6 +373,8 @@ class Executor:
                 return self._show_history_window(stmt)
             if isinstance(stmt, ShowColumns):
                 return self._show_columns(stmt)
+            if isinstance(stmt, ShowStorage):
+                return self._show_storage(stmt)
             if isinstance(stmt, ShowStatistics):
                 return self._show_statistics(stmt)
             if isinstance(stmt, Explain):
@@ -3685,6 +3689,49 @@ class Executor:
             rows=rows,
             tag=f"SHOW {len(rows)}",
             notice=notice,
+        )
+
+    def _show_storage(self, stmt: ShowStorage) -> Result:
+        """文件级空间账：能复用多少、文件尾能截掉多少。只读，不扫数据。"""
+        columns = [
+            ColumnMeta("metric", TypeSpec(DataType.TEXT)),
+            ColumnMeta("value", TypeSpec(DataType.BIGINT)),
+        ]
+        if stmt.table is None:
+            if self._disk is None:
+                raise NotSupportedError(
+                    "当前执行器没有接入磁盘管理器",
+                    hint="通过 Database 打开数据库后再使用 SHOW STORAGE",
+                )
+            report = self._disk.space_report()
+            return Result(
+                columns=columns,
+                rows=list(report.items()),
+                tag="STORAGE",
+                notice=(
+                    "tail_free_pages 是关闭时能物理截掉的页数；"
+                    "中间的空闲页只能靠复用或目录搬迁。目录链压在文件尾时，"
+                    "关闭会先把它搬到低页再截尾"
+                ),
+            )
+        table = self._catalog.get_table(stmt.table)
+        heap_pages = HeapFile(self._bp, table, self._txns).collect_pages()
+        rows: list[tuple[str, int]] = [
+            ("heap_pages", len(heap_pages)),
+            ("heap_bytes", len(heap_pages) * PAGE_SIZE),
+        ]
+        index_total = 0
+        for name in sorted(table.indexes):
+            pages = len(self._tree_for(table, table.indexes[name]).collect_pages())
+            index_total += pages
+            rows.append((f"index:{name}", pages))
+        rows.append(("index_pages", index_total))
+        rows.append(("table_pages", len(heap_pages) + index_total))
+        return Result(
+            columns=columns,
+            rows=rows,
+            tag="STORAGE",
+            notice="按页链遍历统计堆与索引页数，成本与页数成正比；只读",
         )
 
     def _show_statistics(self, stmt: ShowStatistics) -> Result:

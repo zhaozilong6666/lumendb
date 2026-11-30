@@ -342,6 +342,34 @@ class DiskManager:
         """返回所有可复用页：元数据数组 + 溢出链。"""
         return self._meta.free_page_ids() + self._overflow_page_ids()
 
+    def space_report(self) -> dict[str, int]:
+        """只读空间账：文件页数、可复用页、文件尾连续空闲页。
+
+        只看 page 0 的空闲表（数组 + 可信溢出链），不扫堆/索引，成本与
+        空闲页数成正比。``tail_free_pages`` 就是下一次关闭截尾能物理还回去
+        的页数，中间的零散空页仍要靠复用或搬迁。
+        """
+        free_ids = self.free_page_ids()
+        free_set = set(free_ids)
+        end = self.num_pages
+        tail = 0
+        while end - 1 - tail >= 1 and (end - 1 - tail) in free_set:
+            tail += 1
+        highest_live = 0
+        for pid in range(end - 1, 0, -1):
+            if pid not in free_set:
+                highest_live = pid
+                break
+        return {
+            "page_size": PAGE_SIZE,
+            "page_count": end,
+            "free_pages": len(free_ids),
+            "overflow_pages": self._overflow_count,
+            "tail_free_pages": tail,
+            "reclaimable_bytes": tail * PAGE_SIZE,
+            "highest_live_page": highest_live,
+        }
+
     def allocate_page(self) -> int:
         """分配一个页号：优先复用空闲页，否则扩展文件。
 
