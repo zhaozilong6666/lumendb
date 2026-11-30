@@ -113,8 +113,19 @@ def test_vacuum_shrink_recovery_from_unclosed_copy(tmp_path):
         db.execute_one("DELETE FROM t WHERE id % 2 = 0")
         db.execute_one("VACUUM SHRINK")
         pages_after = _pages(db)
+        # 逐文件复制，跳过 .lock：Windows 上整目录 copytree 会撞到被占用的
+        # 锁文件（实测 CI 上两个 Windows job 都因此失败）。
         copy = tmp_path / "crash"
-        shutil.copytree(src, copy)
+        copy.mkdir()
+        for name in ("lumendb.data", "commit-ledger.bin"):
+            source = src / name
+            if source.exists():
+                (copy / name).write_bytes(source.read_bytes())
+        wal_dir = src / "wal"
+        if wal_dir.is_dir():
+            shutil.copytree(
+                wal_dir, copy / "wal", ignore=shutil.ignore_patterns("*.lock")
+            )
     finally:
         db.close()
 
