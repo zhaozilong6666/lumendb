@@ -21,6 +21,7 @@ import threading
 from lumendb.datatypes import DataType, TypeSpec
 from lumendb.engine.database import Database
 from lumendb.storage.btree import BPlusTree, KeyCodec
+from lumendb.storage.page import INVALID_PAGE_ID
 
 
 def test_concurrent_leaf_splits_keep_invariants(tmp_path) -> None:
@@ -649,3 +650,49 @@ def test_concurrent_adjacent_deletes_keep_leaf_chain(tmp_path) -> None:
 
 
 
+
+
+def test_advance_leaf_restarts_when_page_was_unlinked(tmp_path) -> None:
+    """读者脚下的页被并发摘掉时，必须回链首重扫，不能当成链尾。
+
+    回归（2026-11-30 实测，基线 `92bb6ac` 上 8 次里仍失败 1 次）：读者拿到
+    链首的 2 条键后，写者把这页删空并摘除（`_unlink_leaf` 把 next/prev 清零）。
+    `_advance_leaf` 重新读本页 next 得到 INVALID，就当成"真链尾"返回 None，
+    于是整表扫描只产出 2 条。修法：本页 0 键、前后指针都清零、且不是根时，
+    判定为"已被摘除"，返回 `_RESTART` 让扫描回链首重来（用 last_key 跳过已
+    产出的键）。
+    """
+    from lumendb.storage.btree import _RESTART
+
+    db = Database(tmp_path, checkpoint_wal_bytes=0)
+    tree = BPlusTree(
+        db.bp, KeyCodec([TypeSpec(DataType.INT)]), unique=False, name="idx"
+    )
+    total = 400
+    txn = db.txns.begin()
+    for i in range(total):
+        tree.insert(txn, (i,), (0, i))
+    db.txns.commit(txn)
+
+    head = tree._leftmost_leaf_verified()
+    assert head is not None
+    head_id = head.page_id
+    keys, rids, next_id = tree._leaf_page_view(head, None)
+    tree._bp.unpin(head_id)
+    assert next_id != INVALID_PAGE_ID, "需要至少两页，才有‘右边还有键’"
+    assert keys, "链首不该是空页"
+
+    # 写者把这页删空并摘除（键里最后两列是 RID，索引列只有第一列）。
+    txn = db.txns.begin()
+    for k, rid in zip(keys, rids):
+        assert tree.delete(txn, k[:1], rid)
+    db.txns.commit(txn)
+
+    page = tree._bp.fetch_page(head_id)
+    assert page.next_page == INVALID_PAGE_ID
+    assert page.prev_page == INVALID_PAGE_ID
+    assert tree._advance_leaf(page, next_id, INVALID_PAGE_ID) is _RESTART
+
+    remaining = [k[0] for k, _ in tree.scan_all(None)]
+    assert remaining == list(range(len(keys), total))
+    db.close()

@@ -133,6 +133,11 @@ class KeyCodec:
         return len(self.column_specs)
 
 
+#: ``_advance_leaf`` 的返回值：本页在我们读完之后被摘除了，扫描必须从链首
+#: 重新起步（不能当成链尾，否则会漏掉右边所有键）。
+_RESTART = object()
+
+
 class BPlusTree:
     """一棵持久化的 B+ 树。索引项永远是 ``(列值..., page_id, slot)``。"""
 
@@ -1558,6 +1563,27 @@ class BPlusTree:
         self._bp.unpin(page.page_id)
         return None
 
+    def _looks_unlinked(self, page_id: int) -> bool:
+        """页是否已经不在叶子链上：0 键、前后指针都清零、且不是根。
+
+        摘页的顺序是"改前驱 next → 改后继 prev → 清零自身指针"，所以这三个
+        条件同时成立时，本页只可能已经被摘掉；真链尾不会同时是 0 键
+        （``_unlink_leaf`` 之前空叶仍挂着指针）也不是根。读者拿它区分
+        "扫到链尾"和"脚下这页被摘走了，得回链首重扫"。
+        """
+        if page_id == self.root_page:
+            return False
+        page = self._bp.fetch_page(page_id)
+        try:
+            with page.latch:
+                return (
+                    page.next_page == INVALID_PAGE_ID
+                    and page.prev_page == INVALID_PAGE_ID
+                    and self._nkeys(page) == 0
+                )
+        finally:
+            self._bp.unpin(page_id)
+
     def _advance_leaf(
         self, page: Page, next_id: int, prev_expected: int
     ) -> Optional[Page]:
@@ -1585,6 +1611,10 @@ class BPlusTree:
                     next_id = own_next
                     continue
                 if own_prev == prev_expected:
+                    if self._looks_unlinked(page.page_id):
+                        # 读到"链尾"其实是本页刚被摘掉：右边还有键，要重来。
+                        self._bp.unpin(page.page_id)
+                        return _RESTART
                     self._bp.unpin(page.page_id)
                     return None  # 真链尾（或被读时就是单页链）
                 # 本页已被摘除：回到期望前驱读它当前的后继。
@@ -1597,7 +1627,14 @@ class BPlusTree:
                         fresh = prev.next_page
                 finally:
                     self._bp.unpin(prev_expected)
-                if fresh == INVALID_PAGE_ID or fresh == page.page_id:
+                if fresh == INVALID_PAGE_ID:
+                    gone = self._looks_unlinked(page.page_id) or (
+                        prev_expected != INVALID_PAGE_ID
+                        and self._looks_unlinked(prev_expected)
+                    )
+                    self._bp.unpin(page.page_id)
+                    return _RESTART if gone else None
+                if fresh == page.page_id:
                     self._bp.unpin(page.page_id)
                     return None
                 next_id = fresh
@@ -1613,7 +1650,13 @@ class BPlusTree:
             self._bp.unpin(nxt.page_id)
             with page.latch:
                 fresh = page.next_page
-            if fresh == INVALID_PAGE_ID or fresh == next_id:
+            if fresh == INVALID_PAGE_ID:
+                # 本页的 next 被清零：要么它真是链尾（还没人接在它后面），
+                # 要么它刚被摘掉——后者必须回链首重扫，否则尾部整段丢失。
+                restarted = self._looks_unlinked(page.page_id)
+                self._bp.unpin(page.page_id)
+                return _RESTART if restarted else None
+            if fresh == next_id:
                 self._bp.unpin(page.page_id)
                 return None
             next_id = fresh
@@ -1634,6 +1677,7 @@ class BPlusTree:
             keys, rids, next_id = self._leaf_page_view(page, low)
             prev_expected = INVALID_PAGE_ID
             last_key = None
+            restarts = 0
             while True:
                 for k, rid in zip(keys, rids):
                     if k < low or (not low_inclusive and k == low):
@@ -1644,6 +1688,20 @@ class BPlusTree:
                     yield k, rid
                 cur_id = page.page_id  # 必须在 unpin 之前取：页码可能被缓冲池回收复用
                 nxt = self._advance_leaf(page, next_id, prev_expected)
+                if nxt is _RESTART:
+                    page = None
+                    restarts += 1
+                    if restarts > 512:
+                        raise BTreeInvariantError(
+                            f"索引 {self.name} 的范围扫描在并发摘页中反复重启"
+                        )
+                    page = self._descend(low)
+                    prev_expected = INVALID_PAGE_ID
+                    keys, rids, next_id = self._leaf_page_view(page, low)
+                    if last_key is not None:
+                        cut = bisect.bisect_right(keys, last_key)
+                        keys, rids = keys[cut:], rids[cut:]
+                    continue
                 if nxt is None:
                     page = None  # _advance_leaf 已 unpin
                     return
@@ -1739,12 +1797,33 @@ class BPlusTree:
         try:
             prev_expected = INVALID_PAGE_ID
             last_key = None
+            restarts = 0
             while True:
                 for k, rid in zip(keys, rids):
                     last_key = k
                     yield k, rid
                 cur_id = page.page_id  # 必须在 unpin 之前取：页码可能被缓冲池回收复用
                 nxt = self._advance_leaf(page, next_id, prev_expected)
+                if nxt is _RESTART:
+                    # 脚下这页被并发摘掉了：回链首重来，用 last_key 跳过已产出的键。
+                    page = None
+                    restarts += 1
+                    if restarts > 512:
+                        raise BTreeInvariantError(
+                            f"索引 {self.name} 的全表扫描在并发摘页中反复重启"
+                        )
+                    head = self._scan_head()
+                    if head is None:
+                        empty = self._empty_head()
+                        if empty is None:
+                            return
+                        head = empty
+                    page, keys, rids, next_id = head
+                    prev_expected = INVALID_PAGE_ID
+                    if last_key is not None:
+                        cut = bisect.bisect_right(keys, last_key)
+                        keys, rids = keys[cut:], rids[cut:]
+                    continue
                 if nxt is None:
                     page = None  # _advance_leaf 已 unpin
                     return
