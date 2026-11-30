@@ -684,7 +684,9 @@ class ShowViews(Statement):
 
 @dataclass
 class ShowCatalogVersions(Statement):
-    pass
+    """``SHOW CATALOG VERSIONS [LIMIT n]``：目录版本链，最新在前。"""
+
+    limit: Optional[int] = None
 
 
 @dataclass

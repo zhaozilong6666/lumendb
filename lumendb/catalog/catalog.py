@@ -559,11 +559,11 @@ class Catalog:
         窗口，装不下就干脆不缓存。
         """
         entries = self._window_entries()
-        if not entries:
+        if not entries or limit <= 0:
             return []
         snapshot = self._history_snapshot
         if snapshot is None or snapshot["roots"] != [e["root"] for e in entries]:
-            snapshot = self._build_history_snapshot(entries)
+            snapshot = self._build_history_snapshot(entries, limit=limit)
         result: list[dict] = []
         for row in snapshot["rows"]:
             if len(result) >= limit:
@@ -571,12 +571,14 @@ class Catalog:
             result.append(dict(row))
         return result
 
-    def _build_history_snapshot(self, entries: list[dict]) -> dict:
+    def _build_history_snapshot(self, entries: list[dict], *, limit: int) -> dict:
         rows: list[dict] = []
         used: list[dict] = []
         total = 0
         floor_version: Optional[int] = None
         for entry in entries:
+            if len(rows) >= limit:
+                break
             if floor_version is None:
                 floor_version = int(entry["floor"])
             version = int(entry["version"])
@@ -621,7 +623,12 @@ class Catalog:
             "bytes": total,
         }
         # 装不下就整体放弃：半份缓存每次整窗遍历都会缺页，反而更慢。
-        if self._history_cache_bytes <= 0 or total > self._history_cache_bytes:
+        # 只取了前 limit 版的局部结果同样不进缓存，下次遍历还要补齐。
+        if (
+            self._history_cache_bytes <= 0
+            or total > self._history_cache_bytes
+            or len(rows) < len(entries)
+        ):
             self._history_snapshot = None
         else:
             self._history_snapshot = snapshot

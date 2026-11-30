@@ -608,3 +608,39 @@ def test_history_snapshot_skipped_when_window_does_not_fit(tmp_path):
         assert second[3]["tables"] == first[3]["tables"]
     finally:
         db.close()
+
+
+def test_show_catalog_versions_limit_caps_rows(tmp_path):
+    """SHOW CATALOG VERSIONS LIMIT 只返回最新 n 版，按需解码。"""
+    from lumendb.errors import SQLSyntaxError
+
+    db = Database(tmp_path, catalog_history_limit=32)
+    try:
+        for i in range(6):
+            db.execute_one(f"CREATE TABLE t{i} (id INT)")
+        all_rows = db.execute_one("SHOW CATALOG VERSIONS").rows
+        assert [row[0] for row in all_rows] == [6, 5, 4, 3, 2, 1]
+
+        # 清掉写路径留下的快照，验证 LIMIT 只解码需要的版本。
+        db.catalog.invalidate_payload_cache()
+        store = db.catalog._store
+        calls = {"load": 0}
+        original = store.load_at_root
+
+        def counting(root):
+            calls["load"] += 1
+            return original(root)
+
+        store.load_at_root = counting  # type: ignore[method-assign]
+        top2 = db.execute_one("SHOW CATALOG VERSIONS LIMIT 2")
+        assert [row[0] for row in top2.rows] == [6, 5]
+        assert calls["load"] == 2, "LIMIT 2 不应解码整条版本链"
+        assert db.catalog._history_snapshot is None, "局部结果不进整窗快照"
+
+        empty = db.execute_one("SHOW CATALOG VERSIONS LIMIT 0")
+        assert empty.rows == []
+        assert empty.tag == "CATALOG VERSIONS 0"
+        with pytest.raises(SQLSyntaxError, match="非负整数"):
+            db.execute_one("SHOW CATALOG VERSIONS LIMIT -1")
+    finally:
+        db.close()

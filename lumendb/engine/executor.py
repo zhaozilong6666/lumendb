@@ -364,7 +364,7 @@ class Executor:
             if isinstance(stmt, ShowViews):
                 return self._show_views(stmt)
             if isinstance(stmt, ShowCatalogVersions):
-                return self._show_catalog_versions()
+                return self._show_catalog_versions(stmt)
             if isinstance(stmt, ShowCommitLog):
                 return self._show_commit_log(stmt)
             if isinstance(stmt, ShowHistoryWindow):
@@ -3841,8 +3841,17 @@ class Executor:
             tag=f"COLUMNS {len(rows)}",
         )
 
-    def _show_catalog_versions(self) -> Result:
-        history = self._catalog.history()
+    def _show_catalog_versions(self, stmt: ShowCatalogVersions) -> Result:
+        if stmt.limit is not None and stmt.limit < 0:
+            raise BinderError(
+                "SHOW CATALOG VERSIONS LIMIT 必须是非负整数",
+                hint="LIMIT 0 返回空结果；省略 LIMIT 查看窗口内全部版本",
+            )
+        history = (
+            self._catalog.history(stmt.limit)
+            if stmt.limit is not None
+            else self._catalog.history()
+        )
         rows = [
             (
                 item["catalog_version"],
