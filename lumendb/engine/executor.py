@@ -3423,6 +3423,12 @@ class Executor:
                 detail="截尾要先把目录链搬到低页并重载目录，提交前的页链还不能动",
                 hint="先 COMMIT，再单独执行 VACUUM ... SHRINK",
             )
+        if stmt.full and stmt.retain_lsn is not None:
+            raise NotSupportedError(
+                "VACUUM FULL 不能与 RETAIN 同时使用",
+                detail="FULL 会把每行重排成只剩一条根元组，RETAIN 要求保留目标点仍可见的旧版本",
+                hint="要保住历史目标点就省略 FULL；要重排表就别带 RETAIN",
+            )
         if txn.capture_row_undo:
             raise NotSupportedError(
                 "逻辑保存点事务内不能执行 VACUUM",
@@ -3497,10 +3503,16 @@ class Executor:
         before = self._catalog_structure_fingerprint()
         kept = dead = pages = 0
         online_tables = 0
+        rebuild_tables = 0
+        relocated_tables = 0
         for table in tables:
             self._snapshot_table_state(table, txn)
             heap = HeapFile(self._bp, table, self._txns)
-            if online:
+            if stmt.full:
+                k, d, p, moved = self._vacuum_full_table(table, heap, txn)
+                rebuild_tables += 1
+                relocated_tables += int(moved)
+            elif online:
                 k, d, p = heap.vacuum_online(
                     txn,
                     active_others,
@@ -3523,13 +3535,58 @@ class Executor:
         suffix = ", online" if online_tables else ""
         if retain is not None:
             suffix += f", retain LSN {retain}"
+        if relocated_tables:
+            suffix += ", rebuilt into low pages"
+        elif rebuild_tables:
+            suffix += ", packed in place"
         return Result(
             affected=dead,
             tag=(
-                f"VACUUM {len(tables)} tables ({kept} rows kept, "
-                f"{dead} versions reclaimed, {pages} pages rewritten{suffix})"
+                f"VACUUM{' FULL' if rebuild_tables else ''} {len(tables)} tables "
+                f"({kept} rows kept, {dead} versions reclaimed, "
+                f"{pages} pages {'relocated' if relocated_tables else 'rewritten'}"
+                f"{suffix})"
             ),
         )
+
+    def _vacuum_full_table(
+        self, table, heap: HeapFile, txn: Transaction
+    ) -> tuple[int, int, int, bool]:
+        """``VACUUM FULL`` 的单表实现：搬到空闲表低页组成的新堆链，再整体重建索引。
+
+        与 ``ALTER TABLE ... TYPE`` 的 shadow heap 同源：可见行写进一棵临时
+        ``TableDef`` 的新链，完成后一次性切换目录里的 ``root_page`` /
+        ``last_page``，旧链登记 ``txn.freed_pages`` 等提交后复用。区别是这里
+        不改列类型，只换页号，所以不需要重编码，也不需要 ``schema_version``
+        换代——``root_page`` 是结构性字段而不是形状字段，TRUNCATE/REINDEX
+        同样不新增目录版本。
+
+        **只在低位空闲页足够时才搬**：``new_page`` 取全局最小空闲页，而旧链
+        要到提交后才进空闲表，所以对一张已经躺在低页的表再做一次 FULL，会把
+        它顶到高位（实测连续两次 FULL 让文件从 82 页回到 153 页）。因此先数
+        ``pid < 链首页`` 的空闲页，不够就地退化成普通 ``VACUUM``（原地重排、
+        摘空尾页），不搬。
+
+        调用方已经做过 ``_snapshot_table_state``：回滚会把根指针指回旧链，
+        ``freed_pages`` 随事务丢弃，旧页仍在。
+        """
+        chain = heap.collect_pages()
+        free_ids = self._bp.free_page_ids()
+        if chain:
+            lower = sum(1 for pid in free_ids if pid < min(chain))
+            needed = min(len(chain), heap.estimate_packed_pages(txn))
+            if lower < needed:
+                kept, dead, _pages = heap.vacuum(txn)
+                self._rebuild_indexes(table, txn)
+                return kept, dead, _pages, False
+        shadow = TableDef(name=table.name, columns=table.columns)
+        kept, dead, old_pages = heap.vacuum_rebuild(txn, shadow)
+        table.root_page = shadow.root_page
+        table.last_page = shadow.last_page
+        table.row_count_hint = kept
+        txn.freed_pages.update(old_pages)
+        self._rebuild_indexes(table, txn)
+        return kept, dead, len(old_pages), True
 
     def _truncate(self, stmt: Truncate, txn: Transaction) -> Result:
         """清空一到多张表：复用最低旧堆页作空根，其余堆页提交后回收，索引随之重建为空。

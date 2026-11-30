@@ -162,6 +162,15 @@ class BufferPoolManager:
             self._bump_version(page_id)
             return page if page_cls is Page else page.view(page_cls)
 
+    def free_page_ids(self) -> list[int]:
+        """当前可复用的空闲页号（数组 + 可信溢出链）。
+
+        ``new_page`` 每次从这里取最小页号，所以"低位空闲页够不够"就是
+        ``sum(pid < 目标页号)``——整表重建搬迁靠这个判断值不值得搬。
+        """
+        with self._lock:
+            return self._disk.free_page_ids()
+
     def new_page(
         self, page_cls: type[Page] = Page, *, owner: Optional[Any] = None
     ) -> Page:

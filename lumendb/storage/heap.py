@@ -1102,6 +1102,85 @@ class HeapFile:
         txn.freed_pages.update(empty_ids)
         return len(empty_ids)
 
+    def estimate_packed_pages(self, txn: Transaction) -> int:
+        """可见行紧密排布大约需要多少页（上界，只读一遍不做写）。
+
+        ``VACUUM FULL`` 用它判断"低位空闲页够不够搬"：按现行链长度当门槛会
+        太保守（一堆死版本占着的表实际只需要一半页），按这个上界当门槛既
+        能搬得动，也不会把新链写到旧链上方去。
+        """
+        total = 0
+        page_id = self.table.root_page
+        while page_id != INVALID_PAGE_ID:
+            page = self._fetch(page_id)
+            try:
+                with page.latch:
+                    next_id = page.next_page
+                    raws = [page.get_record(slot) for slot in range(page.nslots)]
+            finally:
+                self._release(page)
+            for raw in raws:
+                if raw is None:
+                    continue
+                rec = self._decode_raw(raw)
+                if self._visible(txn, rec):
+                    # 每条记录还要 4 字节槽位目录 + 对齐余量，统一按 8 字节算。
+                    total += len(raw) + 8
+            page_id = next_id
+        usable = PAGE_SIZE - 128
+        if total == 0:
+            return 0
+        return max(1, (total + usable - 1) // usable)
+
+    def vacuum_rebuild(
+        self, txn: Transaction, target: "TableDef"
+    ) -> tuple[int, int, list[int]]:
+        """把可见行搬进 ``target`` 的全新页链，返回 ``(保留行数, 回收版本数, 旧页号)``。
+
+        ``VACUUM FULL`` 的物理部分：新链的页全部来自空闲表（``allocate_page``
+        低页优先），旧链在提交后整条释放。这样文件中间的空洞会被真正吃回去，
+        而不是只躺在空闲表里等下一次分配——普通 ``VACUUM`` 是原地重排，
+        页号不变，遇到"删掉中间某张表"留下的洞只能干看着。
+
+        前提与 :meth:`vacuum` 相同：没有其它活跃事务。旧链与新链互不重叠
+        （旧页要等提交才进空闲表），所以这里可以边读旧链边写新链，不必把整表
+        物化到内存。
+        """
+        txn.require_active()
+        txn.wrote = True
+        active = self._txns.active_xids
+        if len(active) > 1:
+            raise StorageError(
+                "VACUUM FULL 需要表上没有并发事务",
+                detail=f"当前活跃事务：{active}",
+                hint="等其它事务结束后再重试；并发场景改用普通 VACUUM",
+            )
+
+        old_pages = self.collect_pages()
+        shadow = HeapFile(self._bp, target, self._txns)
+        kept = 0
+        dead = 0
+        page_id = self.table.root_page
+        while page_id != INVALID_PAGE_ID:
+            page = self._fetch(page_id)
+            try:
+                with page.latch:
+                    next_id = page.next_page
+                    raws = [page.get_record(slot) for slot in range(page.nslots)]
+            finally:
+                self._release(page)
+            for raw in raws:
+                if raw is None:
+                    continue
+                rec = self._decode_raw(raw)
+                if self._visible(txn, rec):
+                    shadow.insert(txn, rec.values)
+                    kept += 1
+                else:
+                    dead += 1
+            page_id = next_id
+        return kept, dead, old_pages
+
     def _pack_rows(
         self, page: HeapPage, rows: list[tuple[list[Any], int]], index: int, txn: Transaction
     ) -> int:

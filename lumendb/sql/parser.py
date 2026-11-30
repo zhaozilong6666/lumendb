@@ -384,10 +384,10 @@ class Parser:
             return Reindex(table)
         if kw == "VACUUM":
             self._advance()
-            self._match_kw("FULL")
+            full = self._match_kw("FULL") is not None
             table = None
             if self._cur.kind == "ident" and not (
-                self._cur.value.upper() in ("RETAIN", "SHRINK")
+                self._cur.value.upper() in ("RETAIN", "SHRINK", "FULL")
             ):
                 table = self._parse_ident("表名")
             retain = None
@@ -398,7 +398,9 @@ class Parser:
                 if retain < 0:
                     raise self._error("VACUUM RETAIN 的 LSN 不能为负数")
             shrink = self._match_word("SHRINK") is not None
-            return Vacuum(table, retain_lsn=retain, shrink=shrink)
+            return Vacuum(
+                table, retain_lsn=retain, shrink=shrink, full=full
+            )
         if kw == "TRUNCATE":
             self._advance()
             self._match_kw("TABLE")

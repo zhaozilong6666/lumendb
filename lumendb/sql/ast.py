@@ -742,7 +742,11 @@ class Reindex(Statement):
 
 @dataclass
 class Vacuum(Statement):
-    """``VACUUM [table] [RETAIN LSN n] [SHRINK]``：回收死版本，可保留历史目标点。
+    """``VACUUM [FULL] [table] [RETAIN LSN n] [SHRINK]``：回收死版本，可保留历史目标点。
+
+    ``FULL`` 把可见行搬进一条由空闲表低页拼成的新堆页链并重建索引：RID 会
+    整体更换，但中间空洞被真正吃回去，随后的 ``SHRINK`` 才能把文件缩到底。
+    它与 ``RETAIN`` 互斥（重排会丢掉历史目标点仍需要的旧版本）。
 
     ``SHRINK`` 在语句提交后尝试把文件尾的空闲页还给操作系统：先 checkpoint，
     再把压在尾部的目录链搬到低页，最后截掉尾页。显式事务里不能用。
@@ -753,6 +757,8 @@ class Vacuum(Statement):
     #: VACUUM 结束后结构下界至少停在这里。
     retain_lsn: Optional[int] = None
     shrink: bool = False
+    #: 整表重排到空闲表低页（``VACUUM FULL``）；RID 变化，索引整体重建。
+    full: bool = False
 
 
 @dataclass
