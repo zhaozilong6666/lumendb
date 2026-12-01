@@ -164,3 +164,50 @@ def test_show_storage_catalog_history_outgrows_current_chain(tmp_path):
         assert report["catalog_history_pages"] >= 2 * report["catalog_pages"]
     finally:
         db.close()
+
+
+def test_show_catalog_versions_reports_pages(tmp_path):
+    """每版目录链的页数/字节数直接列在版本清单里。"""
+    db = Database(tmp_path, catalog_history_limit=3)
+    try:
+        for i in range(5):
+            db.execute_one(f"CREATE TABLE t{i} (id INT PRIMARY KEY)")
+        result = db.execute_one("SHOW CATALOG VERSIONS")
+        assert [c.name for c in result.columns] == [
+            "catalog_version",
+            "tables",
+            "views",
+            "objects",
+            "pages",
+            "bytes",
+            "created_at",
+        ]
+        pages = [row[4] for row in result.rows]
+        assert len(pages) == 3
+        assert all(p >= 1 for p in pages)
+        assert all(row[5] == row[4] * PAGE_SIZE for row in result.rows)
+        storage = _report(db, "SHOW STORAGE")
+        assert sum(pages) == storage["catalog_history_pages"]
+    finally:
+        db.close()
+
+
+def test_show_storage_from_table_reports_free_below_heap(tmp_path):
+    """堆首页下方的空闲页数：判断 VACUUM FULL 有没有可能搬得动。"""
+    db = Database(tmp_path)
+    try:
+        db.execute_one("CREATE TABLE filler (id INT PRIMARY KEY, pad TEXT)")
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT)")
+        pad = "p" * 800
+        for i in range(120):
+            db.execute_one(f"INSERT INTO filler VALUES ({i}, '{pad}')")
+        for i in range(60):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, '{pad}')")
+        before = _report(db, "SHOW STORAGE FROM t")
+        assert before["free_below_heap_pages"] >= 0
+        db.execute_one("DROP TABLE filler")
+        after = _report(db, "SHOW STORAGE FROM t")
+        assert after["free_below_heap_pages"] > before["free_below_heap_pages"]
+        assert after["free_below_heap_pages"] >= after["heap_pages"]
+    finally:
+        db.close()

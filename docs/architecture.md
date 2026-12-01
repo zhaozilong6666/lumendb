@@ -288,7 +288,10 @@ Pool 里驱逐并确认没有页被 pin，否则缓存里的旧内容会盖掉�
 带 `FROM table` 时按页链遍历给出堆页数与每个索引的页数，用来判断该 DROP
 哪张表。目录自己的账也在里面：`catalog_pages` 是当前目录链，`catalog_versions`
 是可见版本数，`catalog_history_pages` 是窗口内各版本链的合计（按根页去重、
-只数页不数负载）。表数据都回收干净、空闲页也够却仍不缩时，多半是目录版本
+只数页不数负载）。`SHOW CATALOG VERSIONS` 的每行还带该版链的 `pages`/`bytes`
+——页数在写版本时由 `CatalogStore.save` 直接返回、打开库时遍历数一次，所以
+列清单不额外扫页；表级账再加 `free_below_heap_pages`，把“VACUUM FULL 有没有
+低位空闲页可搬”也变成可读数。表数据都回收干净、空闲页也够却仍不缩时，多半是目录版本
 历史占着页——把 `--catalog-history-limit` 调小就能让下一次 DDL 把更老的链
 整条回收。
 

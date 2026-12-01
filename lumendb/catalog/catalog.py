@@ -323,7 +323,7 @@ class Catalog:
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        self._store.save(
+        pages_written = self._store.save(
             txn,
             payload,
             retain_old=schema_changed,
@@ -353,8 +353,9 @@ class Catalog:
                 # 普通 DML 只换当前版本的中间根页，不产生新版本；把窗口头
                 # 换成新根，它下面的上一 schema 版本仍然有效。
                 self._window[0]["root"] = current_root
+                self._window[0]["pages"] = pages_written
             # 投影内容没变，整窗快照只需换一下头部的根页号。
-            self._update_history_snapshot_head(current_root)
+            self._update_history_snapshot_head(current_root, pages_written)
             self.dirty = False
             return
         self._previous_root = previous_root
@@ -370,6 +371,7 @@ class Catalog:
                     "created_at": self.catalog_created_at,
                     "previous_root": previous_root,
                     "floor": self._history_floor_version,
+                    "pages": pages_written,
                 },
             )
         if self._version_count > self._history_limit:
@@ -405,6 +407,8 @@ class Catalog:
                     "created_at": str(header.get("created_at", "")),
                     "previous_root": int(header.get("previous_root", 0) or 0),
                     "floor": max(1, int(header["history_floor_version"])),
+                    # 页数只服务展示/预算判断；打开库时数一次，之后随写更新。
+                    "pages": len(self._store.chain_page_ids(root)),
                 }
             )
             if version <= floor:
@@ -626,6 +630,7 @@ class Catalog:
                 "catalog_version": int(data.get("catalog_version", 1)),
                 "created_at": str(data.get("created_at", "")),
                 "root_page": root,
+                "pages": int(entry.get("pages", 0) or 0),
                 "tables": [
                     {
                         "name": table.get("name", ""),
@@ -689,13 +694,17 @@ class Catalog:
                 size += 32 + len(name)
         return size
 
-    def _update_history_snapshot_head(self, root: int) -> None:
-        """非 schema 保存换了当前版本根页：投影内容不变，只更新页号。"""
+    def _update_history_snapshot_head(
+        self, root: int, pages: Optional[int] = None
+    ) -> None:
+        """非 schema 保存换了当前版本根页：投影内容不变，只更新页号与页数。"""
         snapshot = self._history_snapshot
         if not snapshot or not snapshot["roots"]:
             return
         snapshot["roots"][0] = root
         snapshot["rows"][0]["root_page"] = root
+        if pages is not None:
+            snapshot["rows"][0]["pages"] = pages
 
     def _view_record(self, vdata: dict) -> dict:
         return {

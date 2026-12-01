@@ -3811,11 +3811,24 @@ class Executor:
             rows.append((f"index:{name}", pages))
         rows.append(("index_pages", index_total))
         rows.append(("table_pages", len(heap_pages) + index_total))
+        # 堆根页下方的空闲页数：VACUUM FULL 只能"往下搬"，这是判断它有没有
+        # 可能真的搬动的前提（门槛还要求 >= 打包页数上界，见 _vacuum_full_table）。
+        free_below = 0
+        if heap_pages:
+            root = min(heap_pages)
+            free_below = sum(
+                1 for pid in self._bp.free_page_ids() if pid < root
+            )
+        rows.append(("free_below_heap_pages", free_below))
         return Result(
             columns=columns,
             rows=rows,
             tag="STORAGE",
-            notice="按页链遍历统计堆与索引页数，成本与页数成正比；只读",
+            notice=(
+                "按页链遍历统计堆与索引页数，成本与页数成正比；只读。"
+                "free_below_heap_pages 是堆首页下方的空闲页，VACUUM FULL 只在这个"
+                "数目不少于打包页数上界时才会真的把表搬下去"
+            ),
         )
 
     def _show_statistics(self, stmt: ShowStatistics) -> Result:
@@ -3989,6 +4002,8 @@ class Executor:
                 ", ".join(table["name"] for table in item["tables"]),
                 ", ".join(view["name"] for view in item["views"]),
                 len(item["tables"]) + len(item["views"]),
+                int(item.get("pages", 0) or 0),
+                int(item.get("pages", 0) or 0) * PAGE_SIZE,
                 item.get("created_at", ""),
             )
             for item in history
@@ -3999,6 +4014,8 @@ class Executor:
                 ColumnMeta("tables", TypeSpec(DataType.TEXT)),
                 ColumnMeta("views", TypeSpec(DataType.TEXT)),
                 ColumnMeta("objects", TypeSpec(DataType.INT)),
+                ColumnMeta("pages", TypeSpec(DataType.INT)),
+                ColumnMeta("bytes", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("created_at", TypeSpec(DataType.TEXT)),
             ],
             rows=rows,

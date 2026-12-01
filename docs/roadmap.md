@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1732 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1729 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1734 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1731 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -594,6 +594,23 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 链尾不再是空页。新增 1 例；默认全量 1703 项通过（173.80s），并发 1701
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
+
+2026-12-01 版本页数与搬迁前提：`SHOW CATALOG VERSIONS` 加 `pages`/`bytes`
+两列，`SHOW STORAGE FROM table` 加 `free_below_heap_pages`。上一片把目录版本
+历史的总页数暴露出来了，但看不到是哪一版贵、也看不出 `VACUUM FULL` 到底有
+没有可能搬：`SHOW CATALOG VERSIONS` 每行只有对象数和创建时间。改动是
+`CatalogStore.save` 返回写出的页数（本来就知道），窗口条目多存一个 `pages`
+——写版本时直接用返回值，打开库时在重建窗口那一次遍历里数，`_rebuild_window`
+之后不再为列清单额外扫页；普通 DML 换根时同步更新窗口头与整窗投影头部的
+页数，避免缓存里的数字落后一版。版本清单因此多出 `pages`/`bytes` 两列
+（列序：版本、表名、视图名、对象数、pages、bytes、创建时间），
+`catalog_history_pages` 与逐版页数之和可直接对上。表级账同时给出
+`free_below_heap_pages`：`VACUUM FULL` 只在"低位空闲页不少于打包页数上界"
+时才搬，这个数就是前提的一半，配合 `heap_pages` 能预判要不要先 `DROP` 点东西。
+新增 2 例（逐版页数与 `catalog_history_pages` 对账、DROP 左侧表后
+`free_below_heap_pages` 涨到不少于 `heap_pages`），并同步一个按列序取
+`created_at` 的老用例。默认全量 1734 项通过（142.02s），并发 1731 通过
++ 3 skipped（146.70s）。
 
 2026-12-01 目录版本账：`SHOW STORAGE` 补 `catalog_pages`/`catalog_bytes`、
 `catalog_versions`、`catalog_history_pages`/`catalog_history_bytes`。前几片把

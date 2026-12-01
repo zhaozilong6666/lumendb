@@ -223,8 +223,8 @@ class CatalogStore:
         *,
         retain_old: bool = True,
         header: Optional[dict] = None,
-    ) -> None:
-        """把整份目录写成一条新页链，并把根页号写回元数据页。
+    ) -> int:
+        """把整份目录写成一条新页链，并把根页号写回元数据页；返回写出的页数。
 
         ``retain_old`` 表示旧链是否仍被新 payload 的 ``previous_root`` 引用：
         schema 版本切换时必须保留（历史 schema 要沿它回溯）；普通 DML 更新
@@ -235,7 +235,7 @@ class CatalogStore:
         版本链回溯只读每版第一页；旧调用方不传时写得跟以前完全一样。
         """
         if not payload:
-            return
+            return 0
 
         old_root = self.current_root()
         old_pages = [] if retain_old else self.chain_page_ids(old_root)
@@ -317,6 +317,7 @@ class CatalogStore:
             # 只有提交后才真正进入空闲页表；回滚时 undo_root 会指回旧链，
             # freed_pages 由 Database 丢弃。
             txn.freed_pages.update(old_pages)
+        return len(pages)
 
 
 __all__ = [

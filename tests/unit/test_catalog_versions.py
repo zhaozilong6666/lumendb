@@ -173,8 +173,17 @@ def test_catalog_versions_carry_created_at_and_time_lookup(tmp_path):
     history = db.catalog.history()
     assert [item["created_at"] for item in history][:2] == [second, first]
     result = db.execute_one("SHOW CATALOG VERSIONS")
-    assert result.columns[4].name == "created_at"
-    assert result.rows[0][4] == second
+    names = [column.name for column in result.columns]
+    assert names == [
+        "catalog_version",
+        "tables",
+        "views",
+        "objects",
+        "pages",
+        "bytes",
+        "created_at",
+    ]
+    assert result.rows[0][names.index("created_at")] == second
     assert db.catalog.version_at_or_before("2099-01-01T00:00:00+00:00") == 2
     assert db.catalog.version_at_or_before("1970-01-01T00:00:00+00:00") is None
     db.close()

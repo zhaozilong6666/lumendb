@@ -409,7 +409,8 @@ SHOW TABLES [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
 SHOW VIEWS  [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
                          -- 列出表/视图；带版本或时间时读历史目录，不读旧数据页
 SHOW CATALOG VERSIONS [LIMIT n];
-                         -- 目录版本链：版本、表名、视图名、对象数、创建时间；只读
+                         -- 目录版本链：版本、表名、视图名、对象数、该版目录链的
+                         -- pages/bytes、创建时间；只读
                          -- 最新在前；LIMIT 只解码前 n 版，0 返回空
                          -- 默认只保留最近 1000 个版本，更老版本已裁剪回收
 SHOW COMMIT LOG [LIMIT n];
@@ -424,7 +425,9 @@ SHOW STORAGE [FROM table];
                          -- catalog_history_pages/catalog_history_bytes 是各版本
                          -- 目录链合计（目录版本历史也占页，这是文件不缩的另一半
                          -- 原因，想省空间就调小 --catalog-history-limit）；
-                         -- 带表时给 heap_pages/heap_bytes 与每个索引的页数；只读
+                         -- 带表时给 heap_pages/heap_bytes、每个索引的页数，以及
+                         -- free_below_heap_pages（堆首页下方空闲页数，判断
+                         -- VACUUM FULL 搬不搬得动的前提）；只读
 SHOW HISTORY WINDOW;
                          -- checkpoint_lsn / floor_lsn / latest_commit_lsn / commits
                          -- AS OF 可读 [max(结构下界, 账本最老 LSN), latest_commit_lsn]；只读
