@@ -68,6 +68,20 @@ MUTATIONS: list[Mutation] = [
         why="去掉版本重查后，旧快照写入会覆盖 newest，一个逻辑行出现两个可见版本",
     ),
     Mutation(
+        label="版本链重查失效（确定性交错）",
+        file="lumendb/storage/heap.py",
+        original="        self._raise_if_concurrent_write(txn, newest, old_rid, root_rid)",
+        mutated="        pass  # mutation: 不检查链头版本",
+        target=(
+            "tests/replay/test_interleavings.py"
+            "::test_same_row_update_is_never_lost"
+        ),
+        why=(
+            "去掉版本重查后，固定种子枚举的 200 种交错里有 57 种会丢写/出现两个可见版本；"
+            "这条变异用**确定性交错**验证同一个护栏，比单条用例更难绕过"
+        ),
+    ),
+    Mutation(
         label="行锁失效",
         file="lumendb/engine/executor.py",
         original="        self._lock_row(table, rid, txn)",
