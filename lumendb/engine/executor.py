@@ -3368,6 +3368,18 @@ class Executor:
                     if stmt.sample is not None
                     else ""
                 )
+                # 把关键数字直接回显：否则用户只能靠 EXPLAIN 的估算反推
+                # 统计到底采到了什么（`n_distinct=0` 表示该列全是 NULL）
+                + (
+                    "采集：" + "；".join(
+                        f"{table.name}.{name} n_distinct={stats.n_distinct}"
+                        f" null={stats.null_frac:.0%}"
+                        for table in tables
+                        for name, stats in list(table.column_stats.items())[:6]
+                    ) + "；"
+                    if any(table.column_stats for table in tables)
+                    else ""
+                )
                 + "统计只影响估算，不改变结果"
             ),
         )
