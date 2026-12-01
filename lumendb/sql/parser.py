@@ -165,7 +165,7 @@ class Parser:
         nxt = self._tokens[self._i + 1]
         if nxt.kind == "eof":
             return True
-        return str(nxt.value).upper() in ("TO", "PAGES")
+        return str(nxt.value).upper() in ("TO", "PAGES", "SHRINK")
 
     def _peek_word(self, *names: str) -> bool:
         """看下一个 token 是否是给定词（ident 或 keyword 都算）。"""
@@ -413,7 +413,8 @@ class Parser:
                     if pages < 1:
                         raise self._error("VACUUM CATALOG TO 的页数必须为正整数")
                     self._match_word("PAGES")
-                return VacuumCatalog(pages)
+                shrink = self._match_word("SHRINK") is not None
+                return VacuumCatalog(pages, shrink=shrink)
             full = self._match_kw("FULL") is not None
             table = None
             if self._cur.kind == "ident" and not (

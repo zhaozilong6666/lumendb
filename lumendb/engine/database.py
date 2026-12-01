@@ -41,6 +41,7 @@ from ..sql.ast import (
     Savepoint,
     SetConstraints,
     Vacuum,
+    VacuumCatalog,
 )
 from ..sql.parser import parse_sql
 from ..storage.bufferpool import BufferPoolManager
@@ -1059,6 +1060,8 @@ class Database:
             raise
         self.commit_transaction(txn)
         if isinstance(statement, Vacuum) and statement.shrink:
+            result = self._shrink_after_commit(result)
+        if isinstance(statement, VacuumCatalog) and statement.shrink:
             result = self._shrink_after_commit(result)
         return result
 

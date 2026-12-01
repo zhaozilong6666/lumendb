@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1744 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1741 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1746 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1743 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -594,6 +594,21 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 链尾不再是空页。新增 1 例；默认全量 1703 项通过（173.80s），并发 1701
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
+
+2026-12-01 裁剪后当场截尾：`VACUUM CATALOG ... SHRINK`。上一片能把历史目录
+裁掉，但回收出来的页只进空闲表：在线库的 `page_count` 不降，要等关库截尾或
+另找一张表跑 `VACUUM ... SHRINK`。给它加上 `SHRINK` 后缀，复用
+`Database._shrink_after_commit` 那条已经验证过的路径（先 checkpoint，再把压在
+尾部的目录链搬到空闲表低页并驱逐缓存，最后截尾；有别的未提交事务或页被 pin
+时保守跳过），于是裁剪和缩容变成一条语句。实测 60 张表、61 页的库
+`VACUUM CATALOG TO 3 SHRINK` 当场降到 4 页，`notice` 里报“已物理回收 58 页
+（237568 字节）”，60 张表与 schema 完好，重开仍是 4 页。解析上顺带修掉上一片
+留下的歧义：`VACUUM catalog SHRINK` 从前会被当成表名 + SHRINK，现在
+`_at_catalog_keyword` 也认 `SHRINK`，所以 `VACUUM CATALOG SHRINK` 是目录裁剪，
+要给真叫 catalog 的表做 VACUUM 就只能写成不带 SHRINK 的形式（已在
+`docs/sql-support.md` 注明）。新增 2 例（不重开就缩到 6 页以内且数据完整、
+显式事务里带 SHRINK 仍报 0A000）。默认全量 1746 项通过（145.52s），并发 1743
+通过 + 3 skipped（151.31s）。
 
 2026-12-01 运行期目录裁剪：`VACUUM CATALOG [TO n]`。上一片的页预算只在
 “写下一个版本”时生效，而真正需要省空间的时机往往相反——批量建完三百张表，

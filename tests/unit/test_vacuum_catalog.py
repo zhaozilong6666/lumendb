@@ -88,6 +88,48 @@ def test_vacuum_catalog_shrinks_more_than_configured_budget(tmp_path):
         db.close()
 
 
+def test_vacuum_catalog_shrink_returns_pages_without_reopen(tmp_path):
+    """带 SHRINK 时裁剪提交后就把文件缩下去，不用等关库。"""
+    db = Database(tmp_path)
+    try:
+        for i in range(60):
+            db.execute_one(f"CREATE TABLE t{i} (id INT, v TEXT)")
+        before = _report(db)
+        assert before["page_count"] == 61
+        result = db.execute("VACUUM CATALOG TO 3 SHRINK")[-1]
+        assert "shrink" in result.tag
+        assert "已物理回收" in (result.notice or "")
+        after = _report(db)
+        # 60 条历史链被裁掉、目录链搬到低页，尾页当场还给文件系统。
+        assert after["page_count"] <= 6
+        assert after["catalog_versions"] == 3
+        assert len(db.execute("SHOW TABLES")[-1].rows) == 60
+        assert db.execute("SHOW COLUMNS FROM t59")[-1].rows
+    finally:
+        db.close()
+
+    reopened = Database(tmp_path)
+    try:
+        report = _report(reopened)
+        assert report["page_count"] <= 6
+        assert report["catalog_versions"] == 3
+        assert len(reopened.execute("SHOW TABLES")[-1].rows) == 60
+    finally:
+        reopened.close()
+
+
+def test_vacuum_catalog_shrink_still_autocommit_only(tmp_path):
+    db = Database(tmp_path)
+    try:
+        db.execute_one("CREATE TABLE t (id INT)")
+        db.execute_one("BEGIN")
+        with pytest.raises(NotSupportedError, match="自动提交"):
+            db.execute("VACUUM CATALOG TO 3 SHRINK")
+        db.execute_one("ROLLBACK")
+    finally:
+        db.close()
+
+
 def test_vacuum_catalog_requires_budget_and_autocommit(tmp_path):
     db = Database(tmp_path)
     try:

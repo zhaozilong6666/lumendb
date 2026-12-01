@@ -776,6 +776,8 @@ class VacuumCatalog(Statement):
 
     #: 目标页数预算；None 表示用 ``--catalog-history-bytes`` 配的预算。
     pages: Optional[int] = None
+    #: 裁剪提交后立刻把文件尾的空闲页还给操作系统（同 ``VACUUM ... SHRINK``）。
+    shrink: bool = False
 
 
 @dataclass

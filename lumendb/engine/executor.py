@@ -3584,6 +3584,10 @@ class Executor:
                 f"{report['freed']} pages reclaimed, "
                 f"floor version {report['floor']}, budget {budget} pages"
             )
+            if stmt.shrink:
+                # 截尾在提交后由 Database 做（checkpoint + 搬目录链），
+                # 这里只在标签里标一下，便于确认这次带没带 SHRINK。
+                tag += ", shrink"
         return Result(
             affected=report["freed"],
             tag=tag,

@@ -456,11 +456,13 @@ VACUUM [FULL] [table] [RETAIN LSN n] [SHRINK];
                          -- 搬到低页并截掉尾页（不关库也能缩文件）；只能在
                          -- 自动提交下用，还有别的未提交事务时保守跳过
                          -- 典型用法：VACUUM FULL big_table SHRINK
-VACUUM CATALOG [TO n];
+VACUUM CATALOG [TO n] [SHRINK];
                          -- 立刻按页预算裁剪目录版本历史：TO n 指定目标页数，
                          -- 省略则用 --catalog-history-bytes 配的预算。只收不放，
                          -- 目标比现有窗口大时原地返回；至少留一版。当前 schema
                          -- 不受影响，版本号也不变（只重写当前版本链头的水位）
+                         -- SHRINK：裁剪提交后 checkpoint、把目录链搬到低页并
+                         -- 截掉尾页——不关库也能把文件缩下去
                          -- 只能在自动提交下用
 TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
                          -- 清空一到多张表（复用最低旧堆页作空根，其余页
