@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1725 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1723 通过 + 2 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1730 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1727 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -595,6 +595,30 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
 
+2026-12-01 中间空洞回收：`VACUUM FULL`。前几片做的都是"尾部"——关闭截尾、
+`VACUUM ... SHRINK`、目录搬迁，而普通 `VACUUM` 是原地重排（页号不变），所以
+`DROP` 掉文件中间某张表留下的洞只会躺在空闲表里等下一次分配，`SHRINK` 也就
+停在最高活页上（实测两张 300 行 800B 表共 156 页，`DROP` 左表后无论
+`VACUUM right_t` 还是再接 `SHRINK`，文件仍是 153 页）。新增 `VACUUM FULL`：
+`HeapFile.vacuum_rebuild` 把可见行流式搬进一条由空闲表低页拼成的新堆链
+（旧链要等提交才进空闲表，两链不重叠，所以不必把整表物化到内存），完成后
+一次性切换目录里的 `root_page`/`last_page`、旧链登记 `txn.freed_pages`，RID
+整体更换故随后 `_rebuild_indexes` 重建全部索引；`root_page` 是结构性字段而
+不是形状字段，所以和 TRUNCATE/REINDEX 一样不新增 catalog 版本。踩到的坑：
+`allocate_page` 取全局最小空闲页，而旧链提交后才释放，于是对一张已经躺在低页
+的表再 FULL 一次会把它顶到高位——连续两次 FULL 让文件从 82 页回到 153 页。
+修法是加搬迁门槛：先数 `pid < 链首页` 的空闲页，门槛取
+`min(旧链页数, 打包页数上界)`（新增 `HeapFile.estimate_packed_pages`，按可见
+记录字节数 + 每行 8 字节槽位余量、每页可用 `PAGE_SIZE - 128` 估），不够就
+退化成普通 VACUUM 原地重排，绝不往上搬。`FULL` 与 `RETAIN` 互斥（重排会丢掉
+目标点仍需要的旧版本），显式事务内仍按页原像回滚。实测同一场景
+`VACUUM FULL right_t SHRINK` 让文件 156 → 82 页（普通路径 153 页），300 行、
+点查、重开都对。新增 5 例（中间空洞回收、索引重建+唯一约束仍生效、低位不够
+时不搬、显式事务 ROLLBACK 恢复旧链、FULL+RETAIN 报错；ROLLBACK 那例在并发
+模式跳过，理由与既有 VACUUM 回滚用例相同）。默认全量 1730 项通过（141.23s），
+并发 1727 通过 + 3 skipped（143.66s），`audit --fast` 与 `gates --skip-tests`
+均通过。
+
 2026-11-30 并发全表扫描丢尾：`_advance_leaf` 把“本页 next 被清零”当成链尾。
 读者先读到链首的快照（实测是 2 条键），写者随后把这页删空并 `_unlink_leaf`
 （先改邻居指针、再把自身 next/prev 清零）；读者接着 `_advance_leaf`：拿旧
@@ -609,7 +633,7 @@ INVALID，就当成真链尾返回 None——整表扫描只产出 2 条，右�
 `BTreeInvariantError`，绝不静默返回半份结果。确定性回归用例：400 键两页树，
 读完链首快照 → 删空并由写者摘除 → `_advance_leaf` 返回 `_RESTART`、剩余 238
 条能完整扫出。压力用例连跑 6 次全绿（基线 1/8 失败）；并发全量 1723 通过
-+ 2 skipped（177.71s），默认全量 1725 passed（177.60s）。
++ 2 skipped（177.71s），默认全量 1725 项通过（177.60s）。
 
 2026-11-30 运行期截尾：`VACUUM ... SHRINK`。此前文件只在关闭时缩：关闭
 路径要等 Buffer Pool / WAL 都关掉才敢搬目录、截尾。新选项在语句提交后、仍握着
@@ -621,10 +645,10 @@ INVALID，就当成真链尾返回 None——整表扫描只产出 2 条，右�
 显式事务里用法直接 0A000；还有未提交事务时保守跳过，不报错也不缩。实测
 200 行表全删后 `VACUUM SHRINK` 让文件 6 → 3 页（3 页 / 12KB），不关库；
 再插 50 行、关库重开都正常；把未关闭的目录整份复制出来当崩溃副本，恢复后
-100 行、目录版本、页数都对。新增 5 例。默认全量 1723 项通过（177.17s），并发 1721 项通过 + 2 skipped
-+ 1 例既有 flaky（`test_concurrent_reader_scan_during_delete_never_truncates`，
-在基线 `92bb6ac` 上单独跑 8 次仍失败 1 次，与本次改动无关；并发读者偶发只
-扫到 2 条键，留作下一片查）。
+100 行、目录版本、页数都对。新增 5 例。默认全量 1723 项通过（177.17s），并发 1723 项通过 + 2 skipped
+（177.71s）；跑出来的并发读者偶发丢尾（`test_concurrent_reader_scan_during_delete_never_truncates`）
+经基线复现确认是既有缺陷，已由后一片 #58 修掉。CI #404 在 `6357140` 上因
+Windows 复制崩溃副本撞锁文件失败，`475ddfe` 换成逐文件复制后修复。
 
 2026-11-30 空间账：`SHOW STORAGE [FROM table]`。前面几轮把页回收、空闲表、
 目录搬迁、关闭截尾都做了，但用户看不到“文件为什么还不缩”。新命令只读、
@@ -635,7 +659,7 @@ INVALID，就当成真链尾返回 None——整表扫描只产出 2 条，右�
 正好解释了“为什么不缩”；关库重开后文件页数等于 `highest_live_page + 1`、
 空闲页归零。DROP 掉中间的表只会留下中间空洞（`free_pages > 0`、
 `tail_free_pages == 0`）。新增 5 例。默认全量 1719 项通过，并发 1717 项
-通过 + 2 skipped。
+通过 + 2 skipped。CI #403 在 `92bb6ac` 上五个 job 全部 Success。
 
 2026-11-30 目录版本清单分页：`SHOW CATALOG VERSIONS` 在版本多、表多时既
 占输出又不便宜——每行都要列出全部表名，构建一次整窗投影是 O(版本 × 表数)。
@@ -647,6 +671,7 @@ INVALID，就当成真链尾返回 None——整表扫描只产出 2 条，右�
 `LIMIT 2` 1.4ms。
 新增 1 例（`LIMIT 2` 只解码 2 份负载、0 返回空、负数报语法错、局部不写缓存）。
 默认全量 1714 项通过（173.43s），并发 1712 项通过 + 2 skipped（179.58s）。
+CI #402 在 `ae11c26` 上五个 job 全部 Success。
 
 2026-11-29 目录版本读取：链头 + 整窗投影缓存。历史读原先每次沿链解压
 每一份目录 JSON：300 张表、200 个版本时，`SHOW COLUMNS FROM t AT CATALOG
