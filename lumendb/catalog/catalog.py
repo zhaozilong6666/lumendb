@@ -489,6 +489,40 @@ class Catalog:
         if entry is not None:
             self._payload_cache_total -= entry[1]
 
+    def storage_report(self) -> dict[str, int]:
+        """目录自身占的页账：当前链、版本窗口里每条历史链（页号去重）。
+
+        ``SHOW STORAGE`` 用它补上“文件为什么不缩”的另一半：表数据都回收干净、
+        空闲页也够，页也可能仍被目录版本历史占着。窗口为空时按当前链重建一次
+        （只读链头，不解压负载）。只统计页数，字节数由调用方按页大小换算。
+        """
+        store = self._store
+        current = store.current_root()
+        if current == INVALID_PAGE_ID or current == 0:
+            return {
+                "catalog_pages": 0,
+                "catalog_versions": 0,
+                "catalog_history_pages": 0,
+            }
+        entries = self._window_entries()
+        pages = len(store.chain_page_ids(current))
+        total = 0
+        seen: set[int] = set()
+        for entry in entries:
+            root = int(entry.get("root", 0) or 0)
+            if root in seen or root == 0:
+                continue
+            seen.add(root)
+            total += len(store.chain_page_ids(root))
+        if current not in seen:
+            # 窗口还没包含刚写出的根（例如裁剪后重建的空窗口）。
+            total += pages
+        return {
+            "catalog_pages": pages,
+            "catalog_versions": len(entries),
+            "catalog_history_pages": total,
+        }
+
     def invalidate_payload_cache(self) -> None:
         """清空解析缓存；目录页被搬迁或从磁盘重读后必须调用。"""
         self._payload_cache.clear()

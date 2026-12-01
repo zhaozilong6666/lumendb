@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1730 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1727 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1732 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1729 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -594,6 +594,19 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 链尾不再是空页。新增 1 例；默认全量 1703 项通过（173.80s），并发 1701
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
+
+2026-12-01 目录版本账：`SHOW STORAGE` 补 `catalog_pages`/`catalog_bytes`、
+`catalog_versions`、`catalog_history_pages`/`catalog_history_bytes`。前几片把
+“文件为什么不缩”归到中间空洞和尾部活页，但真正的大头可能是目录版本历史：
+300 表 + 200 个版本实测文件 225 页，其中当前目录链只有 2 页，各版本目录链
+合计 223 页（约 91% 的文件），而 `SHOW STORAGE` 原先完全看不见这块。
+`Catalog.storage_report()` 按窗口逐版本调 `chain_page_ids` 数页（只走页头，
+不解压负载；根页去重，窗口为空时按当前链重建一次），执行器按页大小换算字节
+并把五项插进全局账；`catalog_history_bytes` 直接把“该不该调小
+`--catalog-history-limit`”变成可读数。开销可接受：300 表 200 版实测
+`SHOW STORAGE` 2.3ms，命令本身仍是只读、不扫数据。新增 2 例（空库与
+窗口 3 的版本账、关闭重开后一致；80 表时历史合计明显大于当前链）。默认全量
+1732 项通过（142.83s），并发 1729 通过 + 3 skipped（143.43s）。
 
 2026-12-01 中间空洞回收：`VACUUM FULL`。前几片做的都是"尾部"——关闭截尾、
 `VACUUM ... SHRINK`、目录搬迁，而普通 `VACUUM` 是原地重排（页号不变），所以

@@ -110,3 +110,57 @@ def test_show_storage_from_table_breaks_down_heap_and_indexes(tmp_path):
             db.execute_one("SHOW STORAGE FROM missing")
     finally:
         db.close()
+
+
+def test_show_storage_reports_catalog_history(tmp_path):
+    """目录版本历史也占页：SHOW STORAGE 要把这份账算进来。"""
+    db = Database(tmp_path, catalog_history_limit=3)
+    try:
+        empty = _report(db, "SHOW STORAGE")
+        assert empty["catalog_pages"] == 0
+        assert empty["catalog_versions"] == 0
+        assert empty["catalog_history_pages"] == 0
+
+        for i in range(4):
+            db.execute_one(f"CREATE TABLE t{i} (id INT PRIMARY KEY)")
+        report = _report(db, "SHOW STORAGE")
+        # 4 个版本、窗口只留 3 个。
+        assert report["catalog_versions"] == 3
+        assert report["catalog_pages"] >= 1
+        assert report["catalog_bytes"] == report["catalog_pages"] * PAGE_SIZE
+        assert report["catalog_history_pages"] >= report["catalog_pages"]
+        assert report["catalog_history_bytes"] == (
+            report["catalog_history_pages"] * PAGE_SIZE
+        )
+
+        db.execute_one("DROP TABLE t1")
+        report = _report(db, "SHOW STORAGE")
+        assert report["catalog_versions"] == 3
+        versions = [row[0] for row in db.execute("SHOW CATALOG VERSIONS")[-1].rows]
+        assert versions == [5, 4, 3]
+    finally:
+        db.close()
+
+    reopened = Database(tmp_path, catalog_history_limit=3)
+    try:
+        again = _report(reopened, "SHOW STORAGE")
+        assert again["catalog_versions"] == 3
+        assert again["catalog_history_pages"] == report["catalog_history_pages"]
+    finally:
+        reopened.close()
+
+
+def test_show_storage_catalog_history_outgrows_current_chain(tmp_path):
+    """表多时单版目录要好几页：历史版本合计会明显大于当前链。"""
+    db = Database(tmp_path, catalog_history_limit=4)
+    try:
+        for i in range(80):
+            db.execute_one(f"CREATE TABLE t{i} (id INT PRIMARY KEY, v TEXT)")
+        report = _report(db, "SHOW STORAGE")
+        assert report["catalog_versions"] == 4
+        assert report["catalog_pages"] >= 1
+        # 4 个可见版本各占至少一页，历史合计一定大于当前链。
+        assert report["catalog_history_pages"] >= 4
+        assert report["catalog_history_pages"] >= 2 * report["catalog_pages"]
+    finally:
+        db.close()

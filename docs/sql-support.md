@@ -418,8 +418,13 @@ SHOW COMMIT LOG [LIMIT n];
 SHOW STORAGE [FROM table];
                          -- 文件级空间账（metric/value）：page_size、page_count、
                          -- free_pages、overflow_pages、tail_free_pages、
-                         -- reclaimable_bytes、highest_live_page；带表时给
-                         -- heap_pages/heap_bytes 与每个索引的页数；只读
+                         -- reclaimable_bytes、highest_live_page；
+                         -- catalog_pages/catalog_bytes 是当前目录链，
+                         -- catalog_versions 是可见版本数，
+                         -- catalog_history_pages/catalog_history_bytes 是各版本
+                         -- 目录链合计（目录版本历史也占页，这是文件不缩的另一半
+                         -- 原因，想省空间就调小 --catalog-history-limit）；
+                         -- 带表时给 heap_pages/heap_bytes 与每个索引的页数；只读
 SHOW HISTORY WINDOW;
                          -- checkpoint_lsn / floor_lsn / latest_commit_lsn / commits
                          -- AS OF 可读 [max(结构下界, 账本最老 LSN), latest_commit_lsn]；只读

@@ -3767,14 +3767,35 @@ class Executor:
                     hint="通过 Database 打开数据库后再使用 SHOW STORAGE",
                 )
             report = self._disk.space_report()
+            catalog_report = self._catalog.storage_report()
+            rows = list(report.items())
+            rows.append(
+                ("catalog_pages", catalog_report["catalog_pages"])
+            )
+            rows.append(
+                ("catalog_bytes", catalog_report["catalog_pages"] * PAGE_SIZE)
+            )
+            rows.append(
+                ("catalog_versions", catalog_report["catalog_versions"])
+            )
+            rows.append(
+                ("catalog_history_pages", catalog_report["catalog_history_pages"])
+            )
+            rows.append(
+                (
+                    "catalog_history_bytes",
+                    catalog_report["catalog_history_pages"] * PAGE_SIZE,
+                )
+            )
             return Result(
                 columns=columns,
-                rows=list(report.items()),
+                rows=rows,
                 tag="STORAGE",
                 notice=(
                     "tail_free_pages 是关闭时能物理截掉的页数；"
                     "中间的空闲页只能靠复用或目录搬迁。目录链压在文件尾时，"
-                    "关闭会先把它搬到低页再截尾"
+                    "关闭会先把它搬到低页再截尾；catalog_history_pages 是目录"
+                    "版本历史占的页，想省空间就调小 --catalog-history-limit"
                 ),
             )
         table = self._catalog.get_table(stmt.table)
