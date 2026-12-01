@@ -595,6 +595,15 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
 
+2026-12-01 CI 收敛：`#406`–`#413` 全绿。陆续推送的七片（`475ddfe` 的 Windows
+崩溃副本复制、`eae724c`、`dca87f6`、`2ee4290`、`5bd1e10`、`104f136`、`ffc7b94`、
+`e42af10`、`d5b2544`）在 GitHub Actions 上依次 Success，五个 job（py3.12/3.13 ×
+ubuntu+windows、Concurrent DML ubuntu）没有新的失败面：`#407`(eae724c)、
+`#408`(2ee4290)、`#409`(5bd1e10)、`#410`(104f136)、`#411`(ffc7b94)、
+`#412`(e42af10)、`#413`(d5b2544) 全部 conclusion=success；`#405`/`#404` 上那个
+Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。VM 侧无法下载 job
+日志（403，无 token），结论按 run 的 conclusion 与 annotations 记录。
+
 2026-12-01 版本清单默认有界：`SHOW CATALOG VERSIONS` 的读取代价与表数相乘。
 上一片把它做成可读数之后才发现这条命令自身的悬崖：每行都要解压那一版目录才
 能列出表名，整窗输出体量是“版本数 × 表数”。实测 1000 表 + 1000 版的库，
