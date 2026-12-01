@@ -75,6 +75,7 @@ from .ast import (
     UnaryOp,
     Update,
     Vacuum,
+    VacuumCatalog,
     Truncate,
     AlterTableAddColumn,
     AlterTableAddConstraint,
@@ -147,6 +148,24 @@ class Parser:
             return False
         tok = self._tokens[i]
         return tok.kind != "eof" and tok.is_keyword(*names)
+
+    def _at_catalog_keyword(self) -> bool:
+        """``VACUUM CATALOG [TO n]`` 的识别。
+
+        ``CATALOG`` 不是保留字（表可以叫 catalog），所以只在“后面紧跟 TO /
+        PAGES / 语句结束”时按目录历史读；``VACUUM catalog SHRINK`` 这种写法
+        仍然当成表名。唯一剩下的歧义是 ``VACUUM catalog`` 单独一条——它会被
+        当成目录裁剪，要给这种表做 VACUUM 就带上 ``SHRINK`` 或别的子句。
+        """
+        tok = self._cur
+        if str(tok.value).upper() != "CATALOG":
+            return False
+        if self._i + 1 >= len(self._tokens):
+            return True
+        nxt = self._tokens[self._i + 1]
+        if nxt.kind == "eof":
+            return True
+        return str(nxt.value).upper() in ("TO", "PAGES")
 
     def _peek_word(self, *names: str) -> bool:
         """看下一个 token 是否是给定词（ident 或 keyword 都算）。"""
@@ -384,6 +403,17 @@ class Parser:
             return Reindex(table)
         if kw == "VACUUM":
             self._advance()
+            # ``CATALOG`` 不是保留字（表可以叫 catalog），所以按字面值识别：
+            # 真正的表名叫 catalog 时用双引号即可（``VACUUM "CATALOG"``）。
+            if self._at_catalog_keyword():
+                self._advance()
+                pages = None
+                if self._match_word("TO"):
+                    pages = self._expect_int()
+                    if pages < 1:
+                        raise self._error("VACUUM CATALOG TO 的页数必须为正整数")
+                    self._match_word("PAGES")
+                return VacuumCatalog(pages)
             full = self._match_kw("FULL") is not None
             table = None
             if self._cur.kind == "ident" and not (

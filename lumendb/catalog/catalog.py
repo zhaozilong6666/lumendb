@@ -310,31 +310,7 @@ class Catalog:
             # 在写盘之前登记：save 中途 EIO 时事务 abort 也要把版本号退回去。
             txn.undo_log.append(undo_version)
         history_root = previous_root if schema_changed else self._previous_root
-        payload_obj = {
-            "version": CATALOG_VERSION,
-            "catalog_version": self.catalog_version,
-            "previous_root": history_root,
-            "history_floor_version": self._history_floor_version,
-            "created_at": self.catalog_created_at,
-            "tables": [t.to_json() for t in self.tables.values()],
-            "views": [
-                {
-                    "name": name,
-                    "tokens": [[kind, value] for kind, value in tokens],
-                    "columns": self.view_columns.get(name, []),
-                    "dependencies": sorted(self.view_dependencies.get(name, set())),
-                    "column_dependencies": sorted(
-                        self.view_column_dependencies.get(name, set())
-                    ),
-                }
-                for name, tokens in self.views.items()
-            ],
-        }
-        payload = json.dumps(
-            payload_obj,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        payload, payload_obj = self._encode_payload(history_root)
         pages_written = self._store.save(
             txn,
             payload,
@@ -390,6 +366,113 @@ class Catalog:
             self._prune_history(txn)
             self._version_count = min(self._version_count, self._history_limit)
         self.dirty = False
+
+    def _encode_payload(self, history_root: int) -> tuple[bytes, dict]:
+        """把当前目录编码成一份可落盘的负载（返回字节与解析结果）。
+
+        历史裁剪要按新水位重写当前版本的链头，负载内容与 persist 完全一样，
+        所以两处共用这一个入口，避免字段顺序或视图结构出现两份实现。
+        """
+        payload_obj = {
+            "version": CATALOG_VERSION,
+            "catalog_version": self.catalog_version,
+            "previous_root": history_root,
+            "history_floor_version": self._history_floor_version,
+            "created_at": self.catalog_created_at,
+            "tables": [t.to_json() for t in self.tables.values()],
+            "views": [
+                {
+                    "name": name,
+                    "tokens": [[kind, value] for kind, value in tokens],
+                    "columns": self.view_columns.get(name, []),
+                    "dependencies": sorted(self.view_dependencies.get(name, set())),
+                    "column_dependencies": sorted(
+                        self.view_column_dependencies.get(name, set())
+                    ),
+                }
+                for name, tokens in self.views.items()
+            ],
+        }
+        payload = json.dumps(
+            payload_obj,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return payload, payload_obj
+
+    @_locked
+    def trim_history(
+        self, txn: Transaction, target_pages: Optional[int] = None
+    ) -> dict[str, int]:
+        """立刻按页预算收紧版本窗口，回收更老的整条目录链。
+
+        平时裁剪只发生在“写下一个版本”时；批量建表之后想马上省空间，不该
+        为了触发一次裁剪再改一次 schema。这里按 ``target_pages``（None 时用
+        配置的页预算）算出目标窗口，重写当前版本链头里的 ``history_floor_version``
+        再走一次 ``_prune_history``：水位和实际窗口仍然一致，重开库重建窗口
+        不会沿着已经释放的 ``previous_root`` 往下走。
+
+        只收不放：目标窗口比现有窗口大时原地返回，因为已回收的链找不回来。
+        返回 ``kept``/``freed``/``floor``/``budget``。
+        """
+        budget = (
+            self._history_page_budget
+            if target_pages is None
+            else max(1, int(target_pages))
+        )
+        if budget <= 0:
+            raise ValueError(
+                "VACUUM CATALOG 需要页预算：配置 --catalog-history-bytes 或写成 VACUUM CATALOG TO <页数>"
+            )
+        entries = self._window_entries()
+        current = {
+            "kept": len(entries),
+            "freed": 0,
+            "floor": self._history_floor_version,
+            "budget": budget,
+        }
+        if not entries:
+            return current
+        count = len(entries)
+        total = sum(int(entry.get("pages", 0) or 0) for entry in entries)
+        average = max(1, -(-total // count))
+        limit = max(1, budget // average)
+        limit = min(limit, self._history_limit, count)
+        if limit >= count:
+            return current
+        before_freed = len(txn.freed_pages)
+        self._history_limit = limit
+        self._history_floor_version = max(1, self.catalog_version - limit + 1)
+        # 当前版本的链头写着水位，必须按新水位重写：不重写的话，重开库时
+        # 窗口重建会用旧水位继续跟着已释放的 previous_root 往下读。
+        payload, payload_obj = self._encode_payload(self._previous_root)
+        pages_written = self._store.save(
+            txn,
+            payload,
+            retain_old=False,
+            header={
+                "catalog_version": self.catalog_version,
+                "previous_root": self._previous_root,
+                "history_floor_version": self._history_floor_version,
+                "created_at": self.catalog_created_at,
+            },
+        )
+        new_root = self._store.current_root()
+        self._cache_payload(new_root, payload_obj, len(payload))
+        head = entries[0]
+        self._drop_cached(int(head.get("root", 0) or 0))
+        head["root"] = new_root
+        head["pages"] = pages_written
+        head["floor"] = self._history_floor_version
+        self._prune_history(txn)
+        self._version_count = min(self._version_count, self._history_limit)
+        self._history_snapshot = None
+        return {
+            "kept": self._history_limit,
+            "freed": len(txn.freed_pages) - before_freed,
+            "floor": self._history_floor_version,
+            "budget": budget,
+        }
 
     def _rebuild_window(self) -> list[dict]:
         """按当前链重建保留窗口的版本摘要（最多 limit+1 项）。

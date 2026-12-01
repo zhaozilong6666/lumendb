@@ -456,6 +456,12 @@ VACUUM [FULL] [table] [RETAIN LSN n] [SHRINK];
                          -- 搬到低页并截掉尾页（不关库也能缩文件）；只能在
                          -- 自动提交下用，还有别的未提交事务时保守跳过
                          -- 典型用法：VACUUM FULL big_table SHRINK
+VACUUM CATALOG [TO n];
+                         -- 立刻按页预算裁剪目录版本历史：TO n 指定目标页数，
+                         -- 省略则用 --catalog-history-bytes 配的预算。只收不放，
+                         -- 目标比现有窗口大时原地返回；至少留一版。当前 schema
+                         -- 不受影响，版本号也不变（只重写当前版本链头的水位）
+                         -- 只能在自动提交下用
 TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
                          -- 清空一到多张表（复用最低旧堆页作空根，其余页
                          -- 提交后回收）；RESTRICT 要求
@@ -478,6 +484,7 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 | 服务端 SQL 级 `PREPARE` / `EXECUTE` | 只支持 wire 协议的 Parse/Bind，不支持 SQL 文本里的 PREPARE |
 | autovacuum / 后台触发 | 不做后台自动触发，只能显式执行 `VACUUM`；`ANALYZE` 也需显式执行 |
 | 统计直方图 / 范围分位 | 数值列 16 桶等宽；字符串列 16 桶等频（按排序实际值分桶）；日期等其它类型暂未做 |
+| 目录历史自动回收 | 版本窗口只在写下一个版本（DDL）时按预算裁剪；不写 DDL 想立刻省空间用 `VACUUM CATALOG`，没有后台任务 |
 | 缩小数据文件 / 回收根记录 | `VACUUM` 本身不缩文件（`VACUUM ... SHRINK` 会截尾）；普通 VACUUM 保页号、不搬中间空洞，要搬用 `VACUUM FULL`；在线模式保 RID，不回收根记录与空洞槽位 |
 
 ## 已知的行为细节

@@ -762,6 +762,23 @@ class Vacuum(Statement):
 
 
 @dataclass
+class VacuumCatalog(Statement):
+    """``VACUUM CATALOG [TO n]``：立刻按页预算收紧目录版本窗口。
+
+    平时版本窗口只在写下一个版本时顺手裁剪，而“批量建完一批表再想省空间”
+    的场景并不想为了触发裁剪再改一次 schema。这条语句按页预算（``TO n``
+    覆盖配置的 ``--catalog-history-bytes``）当场把窗口压到预算内，重写当前
+    版本链头里的水位并回收更老的整条链，返回值里有保留版本数与回收页数。
+
+    它只改历史窗口，不改当前 schema，所以不新增 catalog 版本；与
+    ``VACUUM ... SHRINK`` 一样只能在自动提交下执行。
+    """
+
+    #: 目标页数预算；None 表示用 ``--catalog-history-bytes`` 配的预算。
+    pages: Optional[int] = None
+
+
+@dataclass
 class Truncate(Statement):
     """``TRUNCATE [TABLE] name [, ...] [CASCADE | RESTRICT]``：清空整表并重建索引。"""
 

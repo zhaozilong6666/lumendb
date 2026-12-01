@@ -72,6 +72,7 @@ from ..sql.ast import (
     Reindex,
     SetConstraints,
     Vacuum,
+    VacuumCatalog,
     Truncate,
     ShowCatalogVersions,
     ShowColumns,
@@ -357,6 +358,8 @@ class Executor:
                 return self._reindex(stmt, txn)
             if isinstance(stmt, Vacuum):
                 return self._vacuum(stmt, txn)
+            if isinstance(stmt, VacuumCatalog):
+                return self._vacuum_catalog(stmt, txn)
             if isinstance(stmt, Truncate):
                 return self._truncate(stmt, txn)
             if isinstance(stmt, SetConstraints):
@@ -3547,6 +3550,45 @@ class Executor:
                 f"{pages} pages {'relocated' if relocated_tables else 'rewritten'}"
                 f"{suffix})"
             ),
+        )
+
+    def _vacuum_catalog(self, stmt: VacuumCatalog, txn: Transaction) -> Result:
+        """``VACUUM CATALOG``：不等下一次 DDL，立刻按页预算裁剪版本历史。
+
+        裁剪会重写当前版本链头（水位字段）并释放整条旧链，回滚要按页原像
+        还原，所以和 ``VACUUM ... SHRINK`` 一样只在自动提交下允许。
+        """
+        if not txn.statement_scoped:
+            raise NotSupportedError(
+                "VACUUM CATALOG 只能在自动提交下执行",
+                detail="裁剪会重写当前版本链头并回收旧链，提交前的页链还不能动",
+                hint="先 COMMIT，再单独执行 VACUUM CATALOG",
+            )
+        try:
+            report = self._catalog.trim_history(txn, stmt.pages)
+        except ValueError as exc:
+            raise NotSupportedError(
+                str(exc),
+                detail="没有页预算就不知道该把窗口收到多小",
+                hint="配置 --catalog-history-bytes，或用 VACUUM CATALOG TO <页数>",
+            ) from exc
+        budget = report["budget"]
+        if report["freed"] == 0:
+            tag = (
+                f"VACUUM CATALOG {report['kept']} versions kept "
+                f"(already within {budget} pages)"
+            )
+        else:
+            tag = (
+                f"VACUUM CATALOG {report['kept']} versions kept, "
+                f"{report['freed']} pages reclaimed, "
+                f"floor version {report['floor']}, budget {budget} pages"
+            )
+        return Result(
+            affected=report["freed"],
+            tag=tag,
+            rows=[(report["kept"], report["freed"], report["floor"], budget)],
+            columns=["versions_kept", "pages_reclaimed", "floor_version", "budget_pages"],
         )
 
     def _vacuum_full_table(
