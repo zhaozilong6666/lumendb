@@ -112,15 +112,23 @@ class Catalog:
         history_limit: int = DEFAULT_HISTORY_LIMIT,
         payload_cache_bytes: int = DEFAULT_PAYLOAD_CACHE_BYTES,
         history_cache_bytes: int = DEFAULT_HISTORY_CACHE_BYTES,
+        history_page_budget: int = 0,
     ) -> None:
         if history_limit < 1:
             raise ValueError("history_limit 必须不小于 1")
+        if history_page_budget < 0:
+            raise ValueError("history_page_budget 不能为负")
         if payload_cache_bytes < 0:
             raise ValueError("payload_cache_bytes 不能为负")
         if history_cache_bytes < 0:
             raise ValueError("history_cache_bytes 不能为负")
         self._store = store
         self._history_limit = history_limit
+        #: 配置的版本数上限；页预算只把“生效上限”压下来，不会改这个值。
+        self._history_limit_base = history_limit
+        #: 目录版本历史的页数预算（0 = 只按版本数裁剪）。超预算时在写下一版
+        #: 之前把 ``history_limit`` 收紧，裁剪水位随之抬高。
+        self._history_page_budget = history_page_budget
         self._payload_cache_bytes = payload_cache_bytes
         self._history_cache_bytes = history_cache_bytes
         self._lock = threading.RLock()
@@ -280,6 +288,10 @@ class Catalog:
             before_count = self._version_count
             before_floor = self._history_floor_version
             self._version_count += 1
+            # 页预算必须在**写链头之前**收紧：水位字段直接写进这一版的链头，
+            # 事后改内存里的 limit 会让“头里的水位”比“实际保留的窗口”低，
+            # 重开库时窗口重建会顺着已经释放的 previous_root 继续走。
+            self._shrink_limit_to_page_budget()
             self._history_floor_version = max(
                 1, self.catalog_version - self._history_limit + 1
             )
@@ -532,6 +544,38 @@ class Catalog:
         self._payload_cache.clear()
         self._payload_cache_total = 0
         self._history_snapshot = None
+
+    def _shrink_limit_to_page_budget(self) -> None:
+        """按窗口里记录的每版页数把 ``history_limit`` 收紧到字节预算内。
+
+        只在写新版本之前调用：裁剪水位由 ``history_limit`` 推出来并写进链头，
+        所以这里必须先把 limit 定下来，后面的 ``_prune_history`` 走的就是
+        “运行时调小 limit”这条已经验证过的路径（循环弹出并回收旧链）。
+
+        保留几版按保留窗口的**平均页数**换算：``预算 // 平均页数``，下限
+        始终是一版。用平均值而不是“超了就减一”，是为了让窗口能自己长回去
+        ——目录变薄后单版页数下降，换算出的上限变大，后续 DDL 自然把窗口
+        重新填满；逐版累减一旦收到一版就再也长不回来。
+        """
+        if self._history_page_budget <= 0:
+            return
+        if not self._window:
+            # 只写不读的库（批量建表）不会有人来填窗口；页预算要靠窗口里
+            # 记录的每版页数，所以这里按当前链重建一次。之后每次写版本都会
+            # 续上，稳态不再走这条路径。
+            self._window = self._rebuild_window()
+        if not self._window:
+            return
+        retained = self._window[: self._history_limit_base]
+        total = sum(int(entry.get("pages", 0) or 0) for entry in retained)
+        count = len(retained)
+        if count == 0:
+            return
+        # 按保留窗口的平均页数换算“预算能养几版”。用平均值而不是逐版累减，
+        # 表变少（目录变薄）时窗口能自己长回去，不会一次收紧就永远卡在 1 版。
+        average = max(1, -(-total // count))
+        limit = max(1, self._history_page_budget // average)
+        self._history_limit = min(self._history_limit_base, limit)
 
     def _prune_history(self, txn: Transaction) -> None:
         """回收裁剪水位以下的历史目录页。

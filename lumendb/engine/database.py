@@ -298,6 +298,7 @@ class Database:
         vacuum_online_max_versions: int = 250_000,
         catalog_history_limit: int = 1000,
         catalog_history_cache_bytes: int = 16 * 1024 * 1024,
+        catalog_history_bytes: int = 0,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -321,6 +322,14 @@ class Database:
         if cache_bytes < 0:
             raise ValueError("catalog_history_cache_bytes 不能为负")
         self._catalog_history_cache_bytes = cache_bytes
+        history_bytes = int(catalog_history_bytes)
+        if history_bytes < 0:
+            raise ValueError("catalog_history_bytes 不能为负")
+        #: 目录版本历史的页数预算（0 = 只按版本数裁剪）。按 4096 字节一页换算；
+        #: 不足一页时按一页算，保证至少能留一版。
+        self._catalog_history_page_budget = (
+            max(1, history_bytes // 4096) if history_bytes > 0 else 0
+        )
         #: 在线 VACUUM 一次性建立版本链索引的物理版本上限。默认 250,000；
         #: 超限失败关闭，提示改用离线 VACUUM。产品可按内存预算调低/调高。
         self._vacuum_online_max_versions = version_cap
@@ -455,6 +464,7 @@ class Database:
             CatalogStore(self.bp),
             history_limit=self._catalog_history_limit,
             history_cache_bytes=self._catalog_history_cache_bytes,
+            history_page_budget=self._catalog_history_page_budget,
         )
         self.catalog.load()
         self.executor = Executor(

@@ -88,6 +88,38 @@ class TestCliFence:
         with pytest.raises(ValueError, match="正整数"):
             Database(tmp_path / "db-history-bad", catalog_history_limit=0)
 
+    def test_catalog_history_bytes_reaches_database(self, tmp_path):
+        """目录版本历史的页预算从 CLI/构造参数一路接到 Catalog。"""
+        args = _args(
+            "exec",
+            "--path", str(tmp_path / "db-hist-bytes"),
+            "--catalog-history-bytes", "20480",
+            "SELECT 1",
+        )
+        assert args.catalog_history_bytes == 20480
+        db = _open_database(args)
+        try:
+            assert db.catalog._history_page_budget == 5
+        finally:
+            db.close()
+        db = Database(tmp_path / "db-hist-bytes2", catalog_history_bytes=3 * 4096)
+        try:
+            assert db.catalog._history_page_budget == 3
+            for i in range(30):
+                db.execute_one(f"CREATE TABLE t{i} (id INT, v TEXT)")
+            assert db.catalog._history_limit <= 3
+            assert len(db.catalog.history()) <= 3
+        finally:
+            db.close()
+        # 不足一页按一页算：至少能留一版。
+        db = Database(tmp_path / "db-hist-bytes3", catalog_history_bytes=1024)
+        try:
+            assert db.catalog._history_page_budget == 1
+        finally:
+            db.close()
+        with pytest.raises(ValueError, match="不能为负"):
+            Database(tmp_path / "db-hist-bytes-bad", catalog_history_bytes=-1)
+
     def test_catalog_history_cache_bytes_reaches_database(self, tmp_path):
         """整窗投影缓存上限可从 CLI/构造参数调整；0 表示关闭。"""
         args = _args(

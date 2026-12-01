@@ -424,7 +424,8 @@ SHOW STORAGE [FROM table];
                          -- catalog_versions 是可见版本数，
                          -- catalog_history_pages/catalog_history_bytes 是各版本
                          -- 目录链合计（目录版本历史也占页，这是文件不缩的另一半
-                         -- 原因，想省空间就调小 --catalog-history-limit）；
+                         -- 原因，想省空间就调小 --catalog-history-limit，或给
+                         -- --catalog-history-bytes 一个页预算让窗口自动收窄）；
                          -- 带表时给 heap_pages/heap_bytes、每个索引的页数，以及
                          -- free_below_heap_pages（堆首页下方空闲页数，判断
                          -- VACUUM FULL 搬不搬得动的前提）；只读

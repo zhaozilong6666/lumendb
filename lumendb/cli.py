@@ -79,6 +79,7 @@ def _open_database(args: argparse.Namespace) -> Database:
         catalog_history_cache_bytes=int(
             getattr(args, "catalog_history_cache_bytes", 16 * 1024 * 1024)
         ),
+        catalog_history_bytes=int(getattr(args, "catalog_history_bytes", 0)),
     )
 
 
@@ -276,6 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
             type=int,
             default=1000,
             help="保留最近多少个 catalog 版本（默认 1000；更老版本的目录页回收）",
+        )
+        p.add_argument(
+            "--catalog-history-bytes",
+            type=int,
+            default=0,
+            help=(
+                "目录版本历史的页数预算（默认 0 = 只按版本数裁剪）；"
+                "超预算时在写下一版前把保留窗口收窄"
+            ),
         )
         p.add_argument(
             "--catalog-history-cache-bytes",

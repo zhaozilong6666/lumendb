@@ -170,7 +170,13 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 重命名/视图）才把 `catalog_version` 加一，并在新目录 JSON 里写 `previous_root`
 指向上一条 schema 链；普通 DML 只更新页根，仍写新链但沿用同一
 `catalog_version`，不会伪造 schema 版本。**schema 根链**默认保留最近
-1000 个版本（`Database(catalog_history_limit=...)` / CLI `--catalog-history-limit` 可调）：`Catalog.history()` 沿 `previous_root` 回溯历史表定义。新版本
+1000 个版本（`Database(catalog_history_limit=...)` / CLI `--catalog-history-limit` 可调）：`Catalog.history()` 沿 `previous_root` 回溯历史表定义。
+版本数管不住文件大小（目录越厚单版链越多页），所以另有页预算
+`Database(catalog_history_bytes=...)` / CLI `--catalog-history-bytes`（默认 0 =
+只按版本数）：写下一版之前按保留窗口的**平均页数**换算“预算能养几版”，把
+生效上限压到 `min(版本数上限, 预算 // 平均页数)`，下限始终留一版。水位由
+生效上限推出并写进这一版的链头，所以“链头里的水位”和“实际保留的窗口”
+永远一致——重开库时窗口重建不会顺着已经释放的 `previous_root` 往下走。新版本
 目录 JSON 记录 `history_floor_version`；写入后若超出窗口，把窗口底部之前
 的版本根页整链登记 `txn.freed_pages`，提交后进入空闲页表，`history()` /
 `table_at()` 读到水位即停。`Catalog` 在内存里按版本从新到旧缓存窗口摘要
