@@ -653,3 +653,25 @@ def test_show_catalog_versions_limit_caps_rows(tmp_path):
             db.execute_one("SHOW CATALOG VERSIONS LIMIT -1")
     finally:
         db.close()
+
+
+def test_show_catalog_versions_default_is_bounded(tmp_path):
+    """不带 LIMIT 只给最近若干版：整窗输出是“版本数 × 表数”，要全量得明说。"""
+    db = Database(tmp_path)
+    try:
+        for i in range(130):
+            db.execute_one(f"CREATE TABLE t{i} (id INT)")
+        default = db.execute_one("SHOW CATALOG VERSIONS")
+        assert len(default.rows) == 100
+        assert default.tag == "CATALOG VERSIONS 100 of 130"
+        assert "LIMIT ALL" in (default.notice or "")
+        assert default.rows[0][0] == 130
+        assert default.rows[-1][0] == 31
+        everything = db.execute_one("SHOW CATALOG VERSIONS LIMIT ALL")
+        assert len(everything.rows) == 130
+        assert everything.tag == "CATALOG VERSIONS 130"
+        assert not everything.notice
+        few = db.execute_one("SHOW CATALOG VERSIONS LIMIT 5")
+        assert [row[0] for row in few.rows] == [130, 129, 128, 127, 126]
+    finally:
+        db.close()

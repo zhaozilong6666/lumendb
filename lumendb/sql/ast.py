@@ -684,9 +684,16 @@ class ShowViews(Statement):
 
 @dataclass
 class ShowCatalogVersions(Statement):
-    """``SHOW CATALOG VERSIONS [LIMIT n]``：目录版本链，最新在前。"""
+    """``SHOW CATALOG VERSIONS [LIMIT n | LIMIT ALL]``：目录版本链，最新在前。
+
+    不带 ``LIMIT`` 时只给最近 ``DEFAULT_SHOW_VERSIONS`` 版：每行都要解压那一版
+    目录负载才能列出表名，整窗输出的体量是“版本数 × 表数”，1000 版 × 1000 表
+    实测要 4 秒。``LIMIT ALL`` 才要全部。
+    """
 
     limit: Optional[int] = None
+    #: ``LIMIT ALL``：显式要求整窗（代价与版本数 × 表数成正比）。
+    all_versions: bool = False
 
 
 @dataclass

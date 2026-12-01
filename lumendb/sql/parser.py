@@ -339,9 +339,13 @@ class Parser:
                 if not self._match_word("VERSIONS"):
                     raise self._error("SHOW CATALOG 之后期望 VERSIONS")
                 limit = None
+                all_versions = False
                 if self._match_kw("LIMIT") or self._match_word("LIMIT"):
-                    limit = self._expect_int()
-                return ShowCatalogVersions(limit=limit)
+                    if self._match_word("ALL"):
+                        all_versions = True
+                    else:
+                        limit = self._expect_int()
+                return ShowCatalogVersions(limit=limit, all_versions=all_versions)
             if self._match_word("COMMIT"):
                 if not self._match_word("LOG"):
                     raise self._error("SHOW COMMIT 之后期望 LOG")

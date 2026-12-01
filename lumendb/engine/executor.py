@@ -192,6 +192,11 @@ class Result:
     notice: Optional[str] = None
 
 
+#: ``SHOW CATALOG VERSIONS`` 不带 LIMIT 时显示多少版。每行要解压那一版目录
+#: 才能列出表名，整窗输出体量是“版本数 × 表数”：1000 版 × 1000 表实测 4.3s。
+DEFAULT_SHOW_VERSIONS = 100
+
+
 class Executor:
     def __init__(
         self,
@@ -4069,12 +4074,19 @@ class Executor:
         if stmt.limit is not None and stmt.limit < 0:
             raise BinderError(
                 "SHOW CATALOG VERSIONS LIMIT 必须是非负整数",
-                hint="LIMIT 0 返回空结果；省略 LIMIT 查看窗口内全部版本",
+                hint="LIMIT 0 返回空结果；LIMIT ALL 查看窗口内全部版本",
             )
+        floor = self._catalog.history_floor_version
+        total = max(0, self._catalog.catalog_version - floor + 1)
+        defaulted = not stmt.all_versions and stmt.limit is None
+        if stmt.all_versions:
+            limit: Optional[int] = None
+        elif stmt.limit is not None:
+            limit = stmt.limit
+        else:
+            limit = DEFAULT_SHOW_VERSIONS
         history = (
-            self._catalog.history(stmt.limit)
-            if stmt.limit is not None
-            else self._catalog.history()
+            self._catalog.history(limit) if limit is not None else self._catalog.history()
         )
         rows = [
             (
@@ -4099,7 +4111,20 @@ class Executor:
                 ColumnMeta("created_at", TypeSpec(DataType.TEXT)),
             ],
             rows=rows,
-            tag=f"CATALOG VERSIONS {len(rows)}",
+            tag=(
+                f"CATALOG VERSIONS {len(rows)} of {total}"
+                if defaulted and len(rows) < total
+                else f"CATALOG VERSIONS {len(rows)}"
+            ),
+            notice=(
+                (
+                    f"默认只显示最近 {DEFAULT_SHOW_VERSIONS} 个版本；"
+                    "要更多用 LIMIT n，要全部用 LIMIT ALL"
+                    "（每行都要解压那一版目录，代价与版本数×表数成正比）"
+                )
+                if defaulted and len(rows) < total
+                else ""
+            ),
         )
 
     def _explain(self, stmt: Explain) -> Result:

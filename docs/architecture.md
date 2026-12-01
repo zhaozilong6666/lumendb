@@ -184,7 +184,11 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 `VACUUM ... SHRINK` 一样只能在自动提交下执行。加 `SHRINK` 时提交后复用同一条
 截尾路径（checkpoint → 把目录链搬到空闲表低页 → 截尾），所以运行期的库不用
 等关库就能把回收出来的页还给文件系统：60 表、61 页的库一次
-`VACUUM CATALOG TO 3 SHRINK` 当场降到 4 页。可观测性上，`SHOW STORAGE` 补了
+`VACUUM CATALOG TO 3 SHRINK` 当场降到 4 页。`SHOW CATALOG VERSIONS` 也顺手加了默认上界：每行都要解压那一版目录才能列出
+表名，整窗输出体量是“版本数 × 表数”，1000 版 × 1000 表实测 4.3s、而且整窗
+投影超过缓存预算后每次都要重算，所以不带 `LIMIT` 时只给最近 100 版，`tag`
+写成 `CATALOG VERSIONS 100 of 1000` 并附 notice，要全量必须显式
+`LIMIT ALL`（1000 版实测 3.8s，用户自己选的）。可观测性上，`SHOW STORAGE` 补了
 `catalog_history_limit`（生效上限，可能被页预算压小）、
 `catalog_history_floor_version`（还能按版本读的最老一版）和
 `catalog_history_budget_pages`（0 = 未设）；版本落在水位以下时

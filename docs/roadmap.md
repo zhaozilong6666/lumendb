@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1747 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1744 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1748 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1745 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -594,6 +594,22 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 链尾不再是空页。新增 1 例；默认全量 1703 项通过（173.80s），并发 1701
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
+
+2026-12-01 版本清单默认有界：`SHOW CATALOG VERSIONS` 的读取代价与表数相乘。
+上一片把它做成可读数之后才发现这条命令自身的悬崖：每行都要解压那一版目录才
+能列出表名，整窗输出体量是“版本数 × 表数”。实测 1000 表 + 1000 版的库，
+`SHOW CATALOG VERSIONS` 一次 4.29s，第二次 4.08s——整窗投影远超
+`--catalog-history-cache-bytes`（默认 16MB），`_build_history_snapshot` 判定
+“装不下就整体放弃”，于是每次调用都重解压 1000 份负载，缓存完全失效。改法
+是给默认输出上界：不带 `LIMIT` 时只给最近 100 版，`tag` 写成
+`CATALOG VERSIONS 100 of 1000` 并在 `notice` 里说明“更多用 LIMIT n、要全部
+用 LIMIT ALL”；要整窗必须显式 `LIMIT ALL`，代价由调用方自己承担（实测仍是
+3.8s）。显式 `LIMIT n` 的语义一字不改——`LIMIT 0` 依旧返回空且 `tag` 是
+`CATALOG VERSIONS 0`，截断提示只在“因为默认值而少给”时出现，否则会和用户
+自己的选择混淆。同场景默认调用从 4.29s 降到 0.62s；小 schema（几十张表）的
+整窗查询本来就在毫秒级，行为只是多了个显式开关。新增 1 例（130 版：默认 100
+行、tag 与 notice、`LIMIT ALL` 给 130 行且无 notice、`LIMIT 5` 仍按最新在
+前）。默认全量 1748 项通过（146.11s），并发 1745 通过 + 3 skipped（151.39s）。
 
 2026-12-01 目录窗口可读数：水位、生效上限与预算。前几片把历史目录做成可裁剪，
 但“为什么这一版读不到”仍要靠猜：`SHOW STORAGE` 只有 `catalog_versions` 和
