@@ -426,6 +426,9 @@ SHOW STORAGE [FROM table];
                          -- 目录链合计（目录版本历史也占页，这是文件不缩的另一半
                          -- 原因，想省空间就调小 --catalog-history-limit，或给
                          -- --catalog-history-bytes 一个页预算让窗口自动收窄）；
+                         -- catalog_history_limit/catalog_history_floor_version/
+                         -- catalog_history_budget_pages 是生效上限、还能按版本读
+                         -- 的最老一版（水位）和页预算（0 = 未设）；
                          -- 带表时给 heap_pages/heap_bytes、每个索引的页数，以及
                          -- free_below_heap_pages（堆首页下方空闲页数，判断
                          -- VACUUM FULL 搬不搬得动的前提）；只读
@@ -434,6 +437,8 @@ SHOW HISTORY WINDOW;
                          -- AS OF 可读 [max(结构下界, 账本最老 LSN), latest_commit_lsn]；只读
 SHOW COLUMNS FROM table [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
                          -- 列名/类型/可空/主键/默认值；带版本或时间时读历史 schema
+                         -- 版本已在水位以下时报“已被裁剪”，并给出当前窗口与
+                         -- 调大 --catalog-history-limit/bytes 的建议
 SHOW STATISTICS [FROM table] [AT CATALOG VERSION n | AT TIME '...'];
                          -- 表/列/行数/n_distinct/null_frac/min/max/桶数/sample_rows；只读
                          -- sample_rows=0 表示全量统计，>0 表示抽样统计

@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1746 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1743 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：1747 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  1744 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -594,6 +594,22 @@ page 0 头，崩溃可能停在中间，留下环或越界指针。旧遍历遇�
 链尾不再是空页。新增 1 例；默认全量 1703 项通过（173.80s），并发 1701
 通过 + 2 skipped（170.27s）。CI #398 在
 `8702815` 上五个 job 全部 Success，6m27s。
+
+2026-12-01 目录窗口可读数：水位、生效上限与预算。前几片把历史目录做成可裁剪，
+但“为什么这一版读不到”仍要靠猜：`SHOW STORAGE` 只有 `catalog_versions` 和
+`catalog_history_pages`，用户看到 `SHOW COLUMNS ... AT CATALOG VERSION 3` 报
+“表在版本 3 不存在”时，分不清是那一版本来就没有这张表，还是已经被裁掉。
+`Catalog.storage_report()` 补三项：`catalog_history_limit`（当前**生效**上限，
+页预算可能把它压得比配置值小，和 `--catalog-history-limit` 不是一回事）、
+`catalog_history_floor_version`（还能按版本读的最老一版，即链头里的水位）、
+`catalog_history_budget_pages`（页预算，0 = 未设）。同时给 `Catalog` 加了
+`history_floor_version` / `history_limit` 两个只读属性，版本定位失败时先和水位
+比一比：低于水位就报“catalog 版本 3 已被裁剪”，`detail` 里写清当前窗口范围
+（水位..最新版）和生效上限，`hint` 指向 `SHOW STORAGE` 的水位字段与调大
+`--catalog-history-limit/--catalog-history-bytes` 的做法；只有落在窗口内却真没
+这张表时才用原来的“不存在”。新增 1 例（空库与 12 个 DDL 后的三项水位一致、
+`SHOW CATALOG VERSIONS` 首行等于水位、水位以下报“已被裁剪”、窗口内仍可读）。
+默认全量 1747 项通过（147.93s），并发 1744 通过 + 3 skipped（146.07s）。
 
 2026-12-01 裁剪后当场截尾：`VACUUM CATALOG ... SHRINK`。上一片能把历史目录
 裁掉，但回收出来的页只进空闲表：在线库的 `page_count` 不降，要等关库截尾或

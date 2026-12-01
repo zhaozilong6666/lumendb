@@ -211,3 +211,34 @@ def test_show_storage_from_table_reports_free_below_heap(tmp_path):
         assert after["free_below_heap_pages"] >= after["heap_pages"]
     finally:
         db.close()
+
+
+def test_show_storage_reports_catalog_window_watermarks(tmp_path):
+    """目录历史的上限/水位/预算要能直接读出来，不用猜为什么版本读不到。"""
+    db = Database(tmp_path, catalog_history_bytes=4 * 4096)
+    try:
+        empty = _report(db)
+        assert empty["catalog_history_limit"] == 1000
+        assert empty["catalog_history_floor_version"] == 1
+        assert empty["catalog_history_budget_pages"] == 4
+        for i in range(12):
+            db.execute_one(f"CREATE TABLE t{i} (id INT)")
+        report = _report(db)
+        assert report["catalog_history_budget_pages"] == 4
+        assert report["catalog_history_limit"] == 4
+        assert report["catalog_versions"] == 4
+        # 水位 = 最新版本 - 生效上限 + 1，和保留窗口的第一行对得上。
+        assert report["catalog_history_floor_version"] == 12 - 4 + 1
+        versions = [
+            row[0] for row in db.execute_one("SHOW CATALOG VERSIONS").rows
+        ]
+        assert min(versions) == report["catalog_history_floor_version"]
+        # 落在水位以下的版本给出“已被裁剪”，而不是笼统的“不存在”。
+        with pytest.raises(TableNotFoundError, match="已被裁剪"):
+            db.execute_one("SHOW COLUMNS FROM t2 AT CATALOG VERSION 3")
+        # 窗口内的版本仍可读。
+        assert db.execute_one(
+            "SHOW COLUMNS FROM t9 AT CATALOG VERSION 11"
+        ).rows
+    finally:
+        db.close()

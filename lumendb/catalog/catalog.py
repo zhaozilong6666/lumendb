@@ -602,6 +602,9 @@ class Catalog:
                 "catalog_pages": 0,
                 "catalog_versions": 0,
                 "catalog_history_pages": 0,
+                "catalog_history_limit": int(self._history_limit),
+                "catalog_history_floor_version": int(self._history_floor_version),
+                "catalog_history_budget_pages": int(self._history_page_budget),
             }
         entries = self._window_entries()
         pages = len(store.chain_page_ids(current))
@@ -620,7 +623,21 @@ class Catalog:
             "catalog_pages": pages,
             "catalog_versions": len(entries),
             "catalog_history_pages": total,
+            # 下面三项让“窗口为什么停在这”变成可读数：生效上限、水位、预算。
+            "catalog_history_limit": int(self._history_limit),
+            "catalog_history_floor_version": int(self._history_floor_version),
+            "catalog_history_budget_pages": int(self._history_page_budget),
         }
+
+    @property
+    def history_floor_version(self) -> int:
+        """还能按版本读的最老一版（水位）；更老的已被裁剪。"""
+        return int(self._history_floor_version)
+
+    @property
+    def history_limit(self) -> int:
+        """当前生效的版本数上限（页预算可能把它压得比配置值小）。"""
+        return int(self._history_limit)
 
     def invalidate_payload_cache(self) -> None:
         """清空解析缓存；目录页被搬迁或从磁盘重读后必须调用。"""

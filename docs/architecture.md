@@ -184,7 +184,12 @@ DML 也会在首次接触表时登记 `root_page`/`last_page`/`row_count_hint` �
 `VACUUM ... SHRINK` 一样只能在自动提交下执行。加 `SHRINK` 时提交后复用同一条
 截尾路径（checkpoint → 把目录链搬到空闲表低页 → 截尾），所以运行期的库不用
 等关库就能把回收出来的页还给文件系统：60 表、61 页的库一次
-`VACUUM CATALOG TO 3 SHRINK` 当场降到 4 页。新版本
+`VACUUM CATALOG TO 3 SHRINK` 当场降到 4 页。可观测性上，`SHOW STORAGE` 补了
+`catalog_history_limit`（生效上限，可能被页预算压小）、
+`catalog_history_floor_version`（还能按版本读的最老一版）和
+`catalog_history_budget_pages`（0 = 未设）；版本落在水位以下时
+`SHOW COLUMNS ... AT CATALOG VERSION n` 直接报“已被裁剪”，并给出当前窗口范围
+与调大预算的建议，而不是笼统的“不存在”。新版本
 目录 JSON 记录 `history_floor_version`；写入后若超出窗口，把窗口底部之前
 的版本根页整链登记 `txn.freed_pages`，提交后进入空闲页表，`history()` /
 `table_at()` 读到水位即停。`Catalog` 在内存里按版本从新到旧缓存窗口摘要

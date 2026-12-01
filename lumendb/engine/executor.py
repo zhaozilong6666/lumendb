@@ -3833,6 +3833,24 @@ class Executor:
                     catalog_report["catalog_history_pages"] * PAGE_SIZE,
                 )
             )
+            rows.append(
+                (
+                    "catalog_history_limit",
+                    catalog_report["catalog_history_limit"],
+                )
+            )
+            rows.append(
+                (
+                    "catalog_history_floor_version",
+                    catalog_report["catalog_history_floor_version"],
+                )
+            )
+            rows.append(
+                (
+                    "catalog_history_budget_pages",
+                    catalog_report["catalog_history_budget_pages"],
+                )
+            )
             return Result(
                 columns=columns,
                 rows=rows,
@@ -3841,7 +3859,10 @@ class Executor:
                     "tail_free_pages 是关闭时能物理截掉的页数；"
                     "中间的空闲页只能靠复用或目录搬迁。目录链压在文件尾时，"
                     "关闭会先把它搬到低页再截尾；catalog_history_pages 是目录"
-                    "版本历史占的页，想省空间就调小 --catalog-history-limit"
+                    "版本历史占的页。catalog_history_limit 是当前生效的版本数"
+                    "上限，catalog_history_floor_version 是还能按版本读的最老"
+                    "一版，catalog_history_budget_pages 是页预算（0 = 未设）；"
+                    "想立刻省空间用 VACUUM CATALOG [TO n] [SHRINK]"
                 ),
             )
         table = self._catalog.get_table(stmt.table)
@@ -4005,6 +4026,19 @@ class Executor:
         else:
             table = self._catalog.table_at(stmt.catalog_version, stmt.table)
             if table is None:
+                floor = self._catalog.history_floor_version
+                if stmt.catalog_version < floor:
+                    raise TableNotFoundError(
+                        f"catalog 版本 {stmt.catalog_version} 已被裁剪",
+                        detail=(
+                            f"当前保留窗口是 {floor}..{self._catalog.catalog_version}"
+                            f"（生效上限 {self._catalog.history_limit} 版）"
+                        ),
+                        hint=(
+                            "查 SHOW STORAGE 的 catalog_history_floor_version 看水位；"
+                            "要保留更老版本就调大 --catalog-history-limit/--catalog-history-bytes"
+                        ),
+                    )
                 raise TableNotFoundError(
                     f"表 {stmt.table!r} 在 catalog 版本 {stmt.catalog_version} 不存在",
                     hint="用 SHOW CATALOG VERSIONS 查可用版本；版本号从 1 开始",
