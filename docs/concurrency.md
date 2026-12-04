@@ -621,6 +621,56 @@ INSERT 是自动提交的短事务：
 **短事务吞吐还不优于默认模式**，因此继续保持 opt-in，不切默认。下一步要
 先定位 B+ 根页锁 / 页 latch 的争用，再谈吞吐；这份基准先作为负结果留档。
 
+**2026-11-22 缓冲池锁拆分（Linux / Python 3.12，单机）**
+
+缓冲池探针显示 `BufferPoolManager._lock` 是并发插入的主要争用点之一：
+4 线程 × 300 行时累计等待 2.11s，占 wall 115.9%（跨线程累计可超过 wall）。
+本轮把 `log_page_update` 的临界区拆开：
+
+- `_lock` 内只做 fresh / dirty / undo / version 簿记，WAL append 与
+  `page.page_lsn` 推进放到 `page.latch` 内、`_lock` 外，避免不同页的写者在
+  WAL 磁盘等待上排成一队；
+- `undo_xid` / `undo_to` 在 `_lock` 内只弹出/切片撤销记录，页原像的应用移到
+  锁外，固定「页 latch → 缓冲池锁」的锁序，避免与 `log_page_update` 形成 ABBA；
+- `HeapFile.update` 的"选页 → `_insert_raw`"窗口补了最多 4 轮重选页：并发写者
+  可能在两步之间把页占满，不能把竞争导致的空间变化当成页损坏（新增
+  `tests/unit/test_heap.py::test_update_retries_when_chosen_page_fills_before_insert`）。
+
+探针复测：4 线程 × 300 行 `_lock` 累计等待从 2.11s 降到 0.118s，占 wall 从
+115.9% 降到 6.8%，wall 1.729s。但短事务吞吐没有实质变化：4 线程 × 300 行三轮
+默认 709 / 798 / 775 ops/s，并发 697 / 760 / 780；8 线程 × 200 行两轮默认
+789 / 787，并发 799 / 734。热点行更新仍显著退化（4 线程并发 37 ops/s vs 默认
+140，443 次 `40001` 重试；8 线程 15/12 vs 106/103，约 2000 次重试）。说明
+剩余瓶颈主要在每事务提交的 WAL fsync 与同行冲突重试，而不是缓冲池全局锁。
+
+回归：默认模式 1403 passed，`LUMEN_CONCURRENT_DML=1` 1403 passed；门禁 6 项
+× 3 轮全 PASS。结论不变：`concurrent_dml` 保持 opt-in，暂不切默认。
+
+**2026-11-22 WAL 分段刷盘锁拆分（Linux / Python 3.12，单机）**
+
+组提交本身已经在 `TransactionManager._run_commit_group` 里，但
+`SegmentedWAL.flush` 仍把 `_pending` 交换、分段轮转、文件写入和 fsync 全包在
+`_lock` 里：leader 刷盘时所有提交线程都无法追加 COMMIT，批次被压到约 1 个
+事务，测到 1200 次插入对应 930 次 flush。
+
+本轮把文件 I/O 拆到独立的 `_flush_lock`：
+
+- `flush` 只在 `_lock` 内交换 `_pending`，随后在 `_flush_lock` 下做轮转、
+  `write`、`fsync`，完成后只回写 `_size`；
+- 写失败时把这一批放回 `_pending` 队首，行为与旧实现“pending 不清空”一致；
+- `iter_records` / `truncate_before` / `close` 按 `_flush_lock → _lock` 的
+  固定锁序执行；`flush_upto` 先查 `_size`，不在持 `_lock` 时调用 `flush`。
+
+实测（4 线程 × 300 行自动提交插入，基线来自 HEAD 的独立 worktree）：
+基线默认 786 / 817 ops/s、并发 785 / 788；改动后默认 782 / 799 / 803、
+并发 867 / 870 / 872。8 线程 × 200 行：默认 792 / 794，并发 884 / 852。
+并发插入首次稳定超过默认约 8%–10%；热点行更新仍由同行冲突主导（4 线程
+36 vs 默认 140，460 次 `40001`），没有改善，继续保留 opt-in。
+
+回归：默认 1404 passed，`LUMEN_CONCURRENT_DML=1` 1404 passed；门禁 6 项
+× 3 轮全 PASS；新增 `test_append_during_flush_is_not_blocked_or_lost` 用可控
+慢 fsync 验证刷盘期间 append 不阻塞且下一轮不丢记录。
+
 **2026-11-29 并发写基准（有了可复现脚本）**
 
 `bench/concurrent_dml.py`：2000 行、每行一个自动提交事务（`fsync` 提交 = 真实写入
@@ -723,62 +773,21 @@ begin/commit 协调、锁簿记、GIL）。这个量级和一次 fsync 相当。
 这条也修正了本文件前面那句"杠杆是组提交"：合并可以做，但**收益天花板低于并发本身
 引入的固定开销**，除非把语句路径的 Python 开销砍掉（那是另一个量级的工程）。
 
-**结论：杠杆是组提交窗口，不是锁。** 下一步要做的是让更多 COMMIT 合并进同一次
-fsync（提交排队 + 短延迟窗口 + 批量 flush），把"每 fsync 行数"从 1.4 抬到 5 以上；
-按上面的公式，那会把上限推到 1900 行/秒量级。逐把锁的争用剖面已经从待办里划掉。
+**当前结论（2026-12-04，取代上面两条互相矛盾的"下一步"）**
 
-结论不变：`concurrent_dml` 继续 opt-in。下一步是**逐把锁的争用剖面**（页 latch /
-缓冲池 / 组提交窗口），目标是把"每 fsync 行数"抬上去，而不是再加线程。
+写并发的性能主线到此**关闭为负结果**，不是"还没调优到"：
 
-**2026-11-22 缓冲池锁拆分（Linux / Python 3.12，单机）**
+- 单写者（默认模式）在这台机器上**更优**：1 线程 571 行/秒，2 线程反而只有 243；
+- `concurrent_dml` 保留为 opt-in，只用于"多事务长事务交错"的**正确性**场景，不用于吞吐；
+- **不要再做**这三件事：加组提交窗口（实测吞吐掉到 40%）、拆缓冲池锁/页 latch
+  （占墙钟 2–4%）、继续加线程（8/16 线程仍追不上一线程）——它们都在优化不构成
+  瓶颈的量；
+- 要真正翻案只有一条路：砍掉每条语句在 Python 路径上的固定开销（约 1.75ms/行）。
+  那是换执行模型（编译/原生扩展）量级的工程，不是调优。
 
-缓冲池探针显示 `BufferPoolManager._lock` 是并发插入的主要争用点之一：
-4 线程 × 300 行时累计等待 2.11s，占 wall 115.9%（跨线程累计可超过 wall）。
-本轮把 `log_page_update` 的临界区拆开：
-
-- `_lock` 内只做 fresh / dirty / undo / version 簿记，WAL append 与
-  `page.page_lsn` 推进放到 `page.latch` 内、`_lock` 外，避免不同页的写者在
-  WAL 磁盘等待上排成一队；
-- `undo_xid` / `undo_to` 在 `_lock` 内只弹出/切片撤销记录，页原像的应用移到
-  锁外，固定「页 latch → 缓冲池锁」的锁序，避免与 `log_page_update` 形成 ABBA；
-- `HeapFile.update` 的"选页 → `_insert_raw`"窗口补了最多 4 轮重选页：并发写者
-  可能在两步之间把页占满，不能把竞争导致的空间变化当成页损坏（新增
-  `tests/unit/test_heap.py::test_update_retries_when_chosen_page_fills_before_insert`）。
-
-探针复测：4 线程 × 300 行 `_lock` 累计等待从 2.11s 降到 0.118s，占 wall 从
-115.9% 降到 6.8%，wall 1.729s。但短事务吞吐没有实质变化：4 线程 × 300 行三轮
-默认 709 / 798 / 775 ops/s，并发 697 / 760 / 780；8 线程 × 200 行两轮默认
-789 / 787，并发 799 / 734。热点行更新仍显著退化（4 线程并发 37 ops/s vs 默认
-140，443 次 `40001` 重试；8 线程 15/12 vs 106/103，约 2000 次重试）。说明
-剩余瓶颈主要在每事务提交的 WAL fsync 与同行冲突重试，而不是缓冲池全局锁。
-
-回归：默认模式 1403 passed，`LUMEN_CONCURRENT_DML=1` 1403 passed；门禁 6 项
-× 3 轮全 PASS。结论不变：`concurrent_dml` 保持 opt-in，暂不切默认。
-
-**2026-11-22 WAL 分段刷盘锁拆分（Linux / Python 3.12，单机）**
-
-组提交本身已经在 `TransactionManager._run_commit_group` 里，但
-`SegmentedWAL.flush` 仍把 `_pending` 交换、分段轮转、文件写入和 fsync 全包在
-`_lock` 里：leader 刷盘时所有提交线程都无法追加 COMMIT，批次被压到约 1 个
-事务，测到 1200 次插入对应 930 次 flush。
-
-本轮把文件 I/O 拆到独立的 `_flush_lock`：
-
-- `flush` 只在 `_lock` 内交换 `_pending`，随后在 `_flush_lock` 下做轮转、
-  `write`、`fsync`，完成后只回写 `_size`；
-- 写失败时把这一批放回 `_pending` 队首，行为与旧实现“pending 不清空”一致；
-- `iter_records` / `truncate_before` / `close` 按 `_flush_lock → _lock` 的
-  固定锁序执行；`flush_upto` 先查 `_size`，不在持 `_lock` 时调用 `flush`。
-
-实测（4 线程 × 300 行自动提交插入，基线来自 HEAD 的独立 worktree）：
-基线默认 786 / 817 ops/s、并发 785 / 788；改动后默认 782 / 799 / 803、
-并发 867 / 870 / 872。8 线程 × 200 行：默认 792 / 794，并发 884 / 852。
-并发插入首次稳定超过默认约 8%–10%；热点行更新仍由同行冲突主导（4 线程
-36 vs 默认 140，460 次 `40001`），没有改善，继续保留 opt-in。
-
-回归：默认 1404 passed，`LUMEN_CONCURRENT_DML=1` 1404 passed；门禁 6 项
-× 3 轮全 PASS；新增 `test_append_during_flush_is_not_blocked_or_lost` 用可控
-慢 fsync 验证刷盘期间 append 不阻塞且下一轮不丢记录。
+> 读本文时注意：本文按时间**顺序**记录。11-22 的两节曾被追加在 11-29 之后，
+> 现已归位。若又看到"结论：杠杆是组提交"，那是 11-29 上午的判断，已被同一天
+> 下午的线程扫描推翻。
 
 ### 插入 crabbing 的协议（已按此实现，保留作契约）
 
