@@ -57,6 +57,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
         argv.append("--full")
     if args.out is not None:
         argv.extend(["--out", str(args.out)])
+    if getattr(args, "python", None) is not None:
+        argv.extend(["--python", str(args.python)])
     return audit_main(argv)
 
 
@@ -305,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--fast", action="store_true", help="跳过全量测试")
             p.add_argument("--full", action="store_true", help="追加真跑变异（分钟级）")
             p.add_argument("--out", type=Path, default=None, help="把报告写到文件")
+            p.add_argument(
+                "--python",
+                default=None,
+                help="跑 pytest 的解释器（默认自动挑能跑 pytest 的那个）",
+            )
         p.set_defaults(handler=handler)
 
     # 重新加入集群：不与上面三个共用 --fence-path / --node-id / --read-only

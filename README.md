@@ -295,6 +295,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ```bash
 python -m lumendb audit            # 自审计：测试 + 线程泄漏 + 变异清单 + 账本漂移/证据
+python -m lumendb audit --python /path/to/python   # 指定跑 pytest 的解释器
 python scripts/gates.py            # 质量门禁：全量测试 + 变异清单 + 文档/账本漂移
 python scripts/gates.py --full     # 追加变异检查（护栏改坏后必须有用例变红）
 python -m pytest tests -q          # 全部测试
@@ -302,6 +303,11 @@ python -m pytest tests/unit -q     # 单元测试
 python -m pytest tests/crash -q    # 崩溃恢复注入测试
 python -m pytest tests/stress -q   # 随机崩溃一致性测试（20 seeds）
 ```
+
+`audit` 会自动挑一个**装了 pytest** 的解释器（先用 `sys.executable`，再按
+`which pytest` 反推），因为一台机器上常有多个 Python，PATH 上的那个可能没有
+pytest。挑不到时这类检查记为「跳过、无法验证」，退出码 **3**——既不当成失败
+（假红会训练人无视门禁），也不当成通过；真失败仍是 **1**。
 
 CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 跑全量测试 + CLI 冒烟。

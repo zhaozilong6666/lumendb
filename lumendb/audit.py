@@ -19,12 +19,18 @@ python -m lumendb audit --out report.md
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
+
+
+# 需要 pytest 的检查项。它们可能因为"当前解释器里没有 pytest"而根本跑不起来，
+# 这和"跑了但失败"是两件事，报告里必须分开（见 ``resolve_interpreter``）。
+PYTEST_STEPS = ("全量测试", "线程泄漏不变量")
 
 
 @dataclass
@@ -36,6 +42,7 @@ class Step:
     seconds: float = 0.0
     output_tail: str = ""
     skipped: bool = False
+    skip_reason: str = ""
 
 
 @dataclass
@@ -51,6 +58,15 @@ class AuditReport:
     def failed(self) -> list[Step]:
         return [s for s in self.steps if not s.ok and not s.skipped]
 
+    @property
+    def skipped_steps(self) -> list[Step]:
+        return [s for s in self.steps if s.skipped]
+
+    @property
+    def complete(self) -> bool:
+        """全部检查都真的跑过（跳过 ≠ 通过）。"""
+        return self.ok and not self.skipped_steps
+
     def as_dict(self) -> dict:
         return {
             "root": str(self.root),
@@ -61,6 +77,7 @@ class AuditReport:
                     "command": s.command,
                     "ok": s.ok,
                     "skipped": s.skipped,
+                    "skip_reason": s.skip_reason,
                     "seconds": round(s.seconds, 2),
                     "note": s.note,
                     "output_tail": s.output_tail,
@@ -75,11 +92,86 @@ def _tail(text: str, lines: int = 6) -> str:
     return "\n".join(stripped[-lines:])
 
 
+def _probe_pytest(python: str) -> bool:
+    """这个解释器能不能 ``-m pytest``。"""
+    try:
+        result = subprocess.run(
+            [python, "-m", "pytest", "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _interpreter_candidates(preferred: Optional[str]) -> list[str]:
+    """按优先级给出候选解释器。
+
+    为什么不只用 ``sys.executable``：这台机器上 PATH 里的 `python` 是不带 pytest
+    的 3.13，而仓库测试一直用 3.12 跑；``pytest`` 命令本身通常指向"装了 pytest 的
+    那个解释器旁边"的 python，所以从 ``which pytest`` 反推更可靠。
+    """
+    candidates: list[str] = []
+    if preferred:
+        candidates.append(str(preferred))
+    candidates.append(sys.executable)
+    found = shutil.which("pytest")
+    if found:
+        scripts = Path(found).parent
+        for guess in (
+            scripts / "python.exe",
+            scripts / "python",
+            scripts.parent / "python.exe",
+            scripts.parent / "python",
+            scripts.parent / "bin" / "python",
+        ):
+            candidates.append(str(guess))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        ordered.append(candidate)
+    return ordered
+
+
+def resolve_interpreter(preferred: Optional[str] = None) -> tuple[str, bool]:
+    """挑一个能跑 pytest 的解释器，返回 ``(路径, 是否可用)``。
+
+    显式 ``--python`` 一旦给出就是权威：它跑不了 pytest 时不偷偷换一个，
+    而是返回 ``False``，让报告把"跑不了"写清楚。
+    """
+    if preferred:
+        return str(preferred), _probe_pytest(str(preferred))
+    for candidate in _interpreter_candidates(None):
+        if _probe_pytest(candidate):
+            return candidate, True
+    return sys.executable, False
+
+
+def _skip_reason(python: str, preferred: Optional[str]) -> str:
+    if preferred:
+        return f"--python 指定的解释器 {python} 跑不了 `-m pytest`（缺 pytest 或路径不对）"
+    return (
+        f"{python} 里没有 pytest。本机可能有多个 Python 版本，"
+        "用 `--python <装了 pytest 的解释器>` 指定，或先 `pip install pytest`"
+    )
+
+
 def plan_steps(
-    root: Path, *, fast: bool = False, full: bool = False
+    root: Path,
+    *,
+    fast: bool = False,
+    full: bool = False,
+    python: Optional[str] = None,
 ) -> list[tuple[str, list[str], str]]:
     """审计要跑哪些命令（顺序固定，便于对比历史报告）。"""
-    python = sys.executable
+    python = str(python or sys.executable)
     steps: list[tuple[str, list[str], str]] = []
 
     if not fast:
@@ -135,11 +227,22 @@ def run_audit(
     fast: bool = False,
     full: bool = False,
     timeout: float = 1800.0,
+    python: Optional[str] = None,
 ) -> AuditReport:
     root = Path(root or Path.cwd())
     report = AuditReport(root=root)
-    for name, command, note in plan_steps(root, fast=fast, full=full):
+    interpreter, pytest_ready = resolve_interpreter(python)
+    for name, command, note in plan_steps(
+        root, fast=fast, full=full, python=interpreter
+    ):
         step = Step(name=name, command=command, note=note)
+        if name in PYTEST_STEPS and not pytest_ready:
+            # [Review-Fix] 跑不了 ≠ 跑失败：这条不能计成红，否则每次都要有人去
+            # 追一个不存在的失败（实测：PATH 上的 python 是 3.13、无 pytest）。
+            step.skipped = True
+            step.skip_reason = _skip_reason(interpreter, python)
+            report.steps.append(step)
+            continue
         started = time.perf_counter()
         try:
             result = subprocess.run(
@@ -167,13 +270,27 @@ def run_audit(
 def render(report: AuditReport) -> str:
     lines = ["# LumenDB 自审计报告", ""]
     lines.append(f"- 仓库：`{report.root}`")
-    lines.append(f"- 结论：**{'通过' if report.ok else '未通过'}**")
+    if not report.ok:
+        verdict = "未通过"
+    elif report.complete:
+        verdict = "通过"
+    else:
+        verdict = f"通过（有 {len(report.skipped_steps)} 项无法验证）"
+    lines.append(f"- 结论：**{verdict}**")
     lines.append("")
     lines.append("| 检查 | 结果 | 耗时 | 说明 |")
     lines.append("|---|---|---:|---|")
     for step in report.steps:
         mark = "跳过" if step.skipped else ("✓" if step.ok else "✗")
         lines.append(f"| {step.name} | {mark} | {step.seconds:.1f}s | {step.note} |")
+    if report.skipped_steps:
+        lines.append("")
+        lines.append("## 无法验证的检查")
+        lines.append("")
+        lines.append("这些项**没有跑**，所以既不算通过也不算失败：")
+        for step in report.skipped_steps:
+            lines.append("")
+            lines.append(f"- **{step.name}**：{step.skip_reason}")
     failures = report.failed
     if failures:
         lines.append("")
@@ -222,17 +339,34 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     fast = "--fast" in args
     full = "--full" in args
     out: Optional[Path] = None
+    python: Optional[str] = None
     if "--out" in args:
         index = args.index("--out")
         if index + 1 < len(args):
             out = Path(args[index + 1])
-    report = run_audit(fast=fast, full=full)
+    if "--python" in args:
+        index = args.index("--python")
+        if index + 1 < len(args):
+            python = args[index + 1]
+    report = run_audit(fast=fast, full=full, python=python)
     text = render(report)
     print(text)
     if out is not None:
         out.write_text(text, encoding="utf-8")
         print(f"\n报告已写入 {out}")
-    return 0 if report.ok else 1
+    if not report.ok:
+        return 1
+    # 3 =「没失败，但有一项没跑」：既不谎报通过，也不谎报失败。
+    return 0 if report.complete else 3
 
 
-__all__ = ["AuditReport", "Step", "main", "plan_steps", "render", "run_audit"]
+__all__ = [
+    "AuditReport",
+    "PYTEST_STEPS",
+    "Step",
+    "main",
+    "plan_steps",
+    "render",
+    "resolve_interpreter",
+    "run_audit",
+]

@@ -98,3 +98,58 @@ def test_out_writes_the_report(tmp_path: Path, monkeypatch, capsys):
         code = 0 if report.ok else 1
     assert code == 0
     assert "自审计报告" in target.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 「跑不了」和「跑失败」必须分开
+#
+# 真实踩到的一次假红：PATH 上的 `python` 是不带 pytest 的 3.13，仓库测试一直用
+# 3.12 跑。`python -m lumendb audit` 于是把每一项 pytest 检查都算成失败，报告
+# 说"未通过"——但一条用例都没跑，谁也没失败。这类假红会训练人无视门禁。
+# ---------------------------------------------------------------------------
+
+
+def test_plan_uses_the_given_interpreter_everywhere(tmp_path: Path):
+    """不许再把 sys.executable 写死在某个分支里（那正是假红的根因）。"""
+    root = _root_with_tools(tmp_path)
+    for _name, command, _note in audit.plan_steps(root, fast=False, python="/opt/x/python"):
+        assert command[0] == "/opt/x/python", command
+
+
+def test_explicit_python_that_cannot_run_pytest_is_reported_not_swapped():
+    picked, ready = audit.resolve_interpreter(
+        r"C:\definitely\not\a\python.exe"
+    )
+    assert picked == r"C:\definitely\not\a\python.exe"
+    assert ready is False
+
+
+def test_missing_pytest_marks_the_steps_skipped_not_failed(tmp_path: Path, monkeypatch):
+    root = _root_with_tools(tmp_path)
+    monkeypatch.setattr(audit.subprocess, "run", _fake_run({}))
+    monkeypatch.setattr(
+        audit, "resolve_interpreter", lambda preferred=None: ("/no/pytest/python", False)
+    )
+    report = audit.run_audit(root, fast=False)
+    skipped = [s.name for s in report.skipped_steps]
+    assert skipped == ["全量测试", "线程泄漏不变量"]
+    # 跳过不是失败：其余项跑绿，结论仍是"通过"，但说清有几项没验证。
+    assert report.ok is True
+    assert report.complete is False
+    text = audit.render(report)
+    assert "未通过" not in text
+    assert "无法验证" in text
+    assert "/no/pytest/python" in text
+    assert all(step.skip_reason for step in report.skipped_steps)
+
+
+def test_main_exit_codes_separate_failure_from_untested(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit.subprocess, "run", _fake_run({}))
+    monkeypatch.setattr(
+        audit, "resolve_interpreter", lambda preferred=None: ("/no/pytest/python", False)
+    )
+    assert audit.main(["--fast"]) == 3, "有项没跑时应给独立的退出码，而不是 0 或 1"
+
+    monkeypatch.setattr(audit, "resolve_interpreter", lambda preferred=None: ("/x/python", True))
+    monkeypatch.setattr(audit.subprocess, "run", _fake_run({"mutation_check.py --check": 1}))
+    assert audit.main(["--fast"]) == 1, "真的跑失败必须仍是 1"
