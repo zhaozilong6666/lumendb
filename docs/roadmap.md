@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2775 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  2772 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：2776 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  2773 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -629,6 +629,19 @@ Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。V
 打开后什么都不写直接关库：17 页 / 16 版，水位 185，200 张表全在；同场景
 `CHECKPOINT` 当场从 100 版收到 16 版。仍然只收不放、至少留一版，读水位以下
 版本照旧报“已被裁剪”；只读副本与“预算没超”两种情况都是零动作。新增 6 例。
+
+2026-12-05 SHRINK 必须先排空读者：并发读的库上缩文件会打穿。写
+`CHECKPOINT SHRINK` 时顺着守卫链复核了一遍：`_STRUCTURAL_STATEMENTS` 只有
+`Vacuum`/`Truncate`/两个 `ALTER`，而 `VACUUM CATALOG ... SHRINK` 与
+`CHECKPOINT SHRINK` 都走轻门——并发写模式下 DML/读只登记 `read_guard`，
+于是“另一个线程正在扫页，这边已经 drop 缓存 + 搬迁 + 截短文件”是可能的：
+读者手里留着旧页号，轻则读到复用后的内容，重则在文件截短后越界。
+`_shrink_after_commit` 原来只挡 `active_xids`，而只读事务没有 xid，挡不住。
+修法是把“要搬页/截文件”的语句（`Vacuum`/`VacuumCatalog`/`Checkpoint` 的
+`SHRINK` 形态）统一按结构性写走 `exclusive_guard`：先置 `_no_readers` 挡住
+新读者，再等在途读者退出。新增一例用真线程验证：主线程握着 `read_guard`
+时 `VACUUM CATALOG TO 4 SHRINK` 不能开始（0.3s 内未完成），释放后 15s 内
+完成且无异常——这条用例在修之前是红的，修完才绿。
 
 2026-12-05 `CHECKPOINT SHRINK`：让维护动作当场缩文件。上一片把页预算挂到
 `CHECKPOINT` 与关库之后，剩下一处割裂：`CHECKPOINT` 收掉的页只进空闲表，

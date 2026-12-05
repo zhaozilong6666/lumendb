@@ -244,6 +244,22 @@ _STRUCTURAL_STATEMENTS = {
 }
 
 
+def _needs_reader_exclusive(statement) -> bool:
+    """这条语句是否会搬页/截文件——必须先把在途读者排空。
+
+    ``SHRINK`` 会驱逐缓存、把目录链搬到低页、截掉文件尾；读者手里若还拿着
+    旧页号，轻则读到复用后的内容，重则在文件截短后越界。``VACUUM`` 本来
+    就在结构性集合里，``VACUUM CATALOG`` 与 ``CHECKPOINT`` 不在——它们的
+    ``SHRINK`` 形态必须按同一把门走，否则并发读的库上缩一次就可能打穿。
+    """
+    name = type(statement).__name__
+    if name == "Checkpoint":
+        return bool(getattr(statement, "shrink", False))
+    if name in {"Vacuum", "VacuumCatalog"}:
+        return bool(getattr(statement, "shrink", False))
+    return False
+
+
 def _blocks_active_readers(statement) -> bool:
     """DDL 是否会让旧快照读到切换后的新结构。
 
@@ -933,14 +949,17 @@ class Database:
             if (
                 self._concurrent_dml
                 and type(statement).__name__ not in _STRUCTURAL_STATEMENTS
+                and not _needs_reader_exclusive(statement)
             ):
                 # 并发写模式：DML 只登记为"读者"，与 DDL/close 的独占门互斥；
-                # 真正的写冲突交给行/键锁与页 latch。
+                # 真正的写冲突交给行/键锁与页 latch。要搬页/截文件的语句
+                # 不能走这条轻门，否则读者正扫着页，文件就被截短了。
                 guard = self.read_guard()
             else:
                 guard = (
                     self.exclusive_guard()
                     if type(statement).__name__ in _STRUCTURAL_STATEMENTS
+                    or _needs_reader_exclusive(statement)
                     else self._write_lock
                 )
             with guard:

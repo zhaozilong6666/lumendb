@@ -94,3 +94,46 @@ class TestCheckpointShrink:
             assert db.execute("SELECT id FROM t7")[-1].rows == [(7,)]
         finally:
             db.close()
+
+
+class TestShrinkWaitsForReaders:
+    """``SHRINK`` 会截文件：必须先等在途读者退出，不能一边扫页一边截。"""
+
+    def test_shrink_blocks_while_reader_guard_is_held(self, tmp_path):
+        import threading
+        import time
+
+        path = tmp_path / "db"
+        build = Database(path, catalog_history_limit=1000)
+        for i in range(40):
+            build.execute_one(f"CREATE TABLE t{i} (id INT)")
+        build.close()
+
+        db = Database(
+            path,
+            catalog_history_bytes=64 * 1024,
+            catalog_history_limit=1000,
+            concurrent_dml=True,
+        )
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def run_shrink() -> None:
+            try:
+                db.execute("VACUUM CATALOG TO 4 SHRINK")
+            except BaseException as exc:  # noqa: BLE001 - 线程里收集后回主线程断言
+                errors.append(exc)
+            finally:
+                done.set()
+
+        try:
+            with db.read_guard():
+                worker = threading.Thread(target=run_shrink, daemon=True)
+                worker.start()
+                # 读者还握着门：缩文件不能开始。
+                time.sleep(0.3)
+                assert not done.is_set(), "读者未退出就开始缩文件"
+            assert done.wait(15.0), "读者退出后缩文件仍未完成"
+            assert not errors, errors
+        finally:
+            db.close()
