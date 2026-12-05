@@ -915,7 +915,7 @@ def test_election_watchdog_fires_when_leader_heartbeats_stop(tmp_path):
         node.start_election_watchdog()
 
         # 从未收到过心跳：集群可能还没有 leader，同样应超时触发。
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and not fired:
             time.sleep(0.02)
         assert fired, "从未收到心跳时看门狗也必须触发"

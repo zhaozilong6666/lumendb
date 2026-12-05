@@ -171,7 +171,7 @@ class TestReplicaSyncReplication:
             nodes[2].observe_applied(10**9)
             target = max(nodes[0].quorum_commit_lsn, nodes[0].state.last_lsn)
             assert target > 0
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 8.0
             while (
                 time.monotonic() < deadline
                 and nodes[0].verified_commit_lsn < target

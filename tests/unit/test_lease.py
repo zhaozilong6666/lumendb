@@ -241,7 +241,7 @@ def test_lease_keeper_uses_renew_callback(tmp_path):
     try:
         # 慢 runner 上 keeper 线程可能 0.12s 内还没轮到；等它真的续一次，
         # 而不是用固定 sleep 猜调度。
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while not calls and time.monotonic() < deadline:
             time.sleep(0.01)
         assert calls
@@ -265,7 +265,7 @@ def test_lease_keeper_calls_on_failure(tmp_path):
         on_failure=lambda item: failures.append(item.last_error),
     ).start()
     try:
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while not failures and time.monotonic() < deadline:
             time.sleep(0.01)
         assert failures
@@ -301,7 +301,7 @@ def test_promote_with_quorum_starts_lease_keeper(tmp_path):
         first = Lease(lease_path, "n0", ttl=0.4).read()["expires_at"]
         # keeper 线程间隔 0.05s，但 Linux CI 的调度抖动可能让 0.15s 内一次都没跑；
         # 等到真正续上为止，别把线程起不来当成 keeper 坏了。
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         renewed = first
         while time.monotonic() < deadline:
             time.sleep(0.02)
@@ -329,11 +329,20 @@ def test_promote_with_quorum_steps_down_on_lease_loss(tmp_path):
         )
         replica.execute_one("INSERT INTO t VALUES (1)")
         assert replica.db._read_only is False
+        keeper = replica._lease_keeper
+        assert keeper is not None, "提升后应当有续租线程"
+        assert "lease-keeper" in replica.services_status()["running"]
         Lease(lease_path, "n0", ttl=0.4).release()
-        deadline = time.monotonic() + 3.0
+        # 给续租线程留够时间：它每个周期才检查一次，而 renew 里抢租约锁
+        # 最长会等 lock_timeout(5s)——CI 的 Windows runner 上 3 秒会偶发不够，
+        # 失败信息里带上 last_error/服务状态，便于区分“没起来”和“太慢”。
+        deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline and replica.db._read_only is False:
             time.sleep(0.02)
-        assert replica.db._read_only is True
+        assert replica.db._read_only is True, (
+            f"租约释放后主库没有降级：last_error={keeper.last_error!r} "
+            f"services={replica.services_status()}"
+        )
         with pytest.raises(NotSupportedError, match="只读"):
             replica.execute_one("INSERT INTO t VALUES (2)")
     finally:
