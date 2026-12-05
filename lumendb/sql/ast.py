@@ -856,4 +856,27 @@ __all__ = [
     "Vacuum",
     "Truncate",
     "render_expr",
+    "PURE_READ_STATEMENTS",
 ]
+
+
+def _collect_pure_read_statements() -> frozenset[str]:
+    """从 AST 类里自动收集“纯读”语句名。
+
+    以前这份名单在 ``Database`` 和 ``Executor`` 里各抄一遍，结果
+    ``ShowStorage`` 只进了一处：只读副本上 ``SHOW STORAGE`` 被拒，提示却写着
+    “SHOW 可以执行”。改成从类名推导（``Query``/``Select``/``Explain`` 加所有
+    ``Show*``），新增 SHOW 语句就不必再同步第二份名单。
+    """
+    names = {"Query", "Select", "Explain"}
+    for obj in list(globals().values()):
+        if (
+            isinstance(obj, type)
+            and issubclass(obj, Statement)
+            and obj.__name__.startswith("Show")
+        ):
+            names.add(obj.__name__)
+    return frozenset(names)
+
+
+PURE_READ_STATEMENTS = _collect_pure_read_statements()

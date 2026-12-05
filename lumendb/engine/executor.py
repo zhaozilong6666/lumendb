@@ -39,6 +39,7 @@ from ..errors import (
     TypeMismatchError,
 )
 from ..sql.ast import (
+    PURE_READ_STATEMENTS,
     AlterTableAddColumn,
     AlterTableAddConstraint,
     AlterTableAlterConstraint,
@@ -111,21 +112,9 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 #: 不需要写者锁的语句：纯读、事务/会话控制，以及只读目录查询。
 #: ``SET CONSTRAINTS`` 只改事务内存状态，``CHECKPOINT`` 由显式调用方负责。
-_NON_WRITING_STATEMENTS = frozenset(
-    {
-        "Query",
-        "Select",
-        "Explain",
-        "ShowTables",
-        "ShowViews",
-        "ShowCatalogVersions",
-        "ShowColumns",
-        "ShowCommitLog",
-        "ShowHistoryWindow",
-        "ShowStatistics",
-        "SetConstraints",
-        "Checkpoint",
-    }
+# 只读副本能执行的语句：纯读名单（AST 自动收集）+ 两条只动会话/刷盘的动作。
+_NON_WRITING_STATEMENTS = PURE_READ_STATEMENTS | frozenset(
+    {"SetConstraints", "Checkpoint"}
 )
 from ..plan.binder import AggregateAccumulatorGroup, Binder, Schema, SchemaColumn
 from ..plan.nodes import (
