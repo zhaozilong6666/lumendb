@@ -1027,6 +1027,18 @@ class Database:
                 hint="先执行 BEGIN，再切换约束检查时机",
             )
 
+        if (
+            self._txn is not None
+            and type(statement).__name__ == "Checkpoint"
+            and getattr(statement, "shrink", False)
+        ):
+            # 缩文件要把页从缓存里驱逐再截断，事务里做会让“提交前”的库
+            # 突然换文件长度；和 VACUUM CATALOG ... SHRINK 一样只允许自动提交。
+            raise NotSupportedError(
+                "CHECKPOINT SHRINK 只能在自动提交下执行",
+                hint="提交或回滚当前事务后再执行，或去掉 SHRINK 只推进检查点",
+            )
+
         if self._txn is not None:
             return self.executor.run(statement, self._txn, params)
 
@@ -1061,6 +1073,23 @@ class Database:
                     f"{outcome['floor']}（预算 {outcome['budget']} 页）"
                 )
                 result.notice = f"{result.notice}；{note}" if result.notice else note
+            if getattr(statement, "shrink", False):
+                # 只有目录历史在涨的库本来没有“整表 VACUUM”可跑；SHRINK 让
+                # checkpoint 也能把刚回收的尾页真正还给文件系统。
+                before = self.disk.num_pages
+                result = self._shrink_after_commit(result)
+                if self.disk.num_pages >= before:
+                    tail_note = (
+                        "文件未缩：尾部没有连续空闲页"
+                        + (
+                            ""
+                            if self._catalog_history_page_budget
+                            else "（也没配 --catalog-history-bytes，目录历史不动）"
+                        )
+                    )
+                    result.notice = (
+                        f"{result.notice}；{tail_note}" if result.notice else tail_note
+                    )
         return result
 
     # ------------------------------------------------------------------

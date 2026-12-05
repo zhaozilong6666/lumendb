@@ -728,8 +728,11 @@ class ShowStatistics(Statement):
 
 
 @dataclass
+@dataclass
 class Checkpoint(Statement):
-    pass
+    """``CHECKPOINT [SHRINK]``；``SHRINK`` 让维护动作顺手把文件尾还给文件系统。"""
+
+    shrink: bool = False
 
 
 @dataclass

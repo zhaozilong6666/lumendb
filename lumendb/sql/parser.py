@@ -389,7 +389,9 @@ class Parser:
             )
         if kw == "CHECKPOINT":
             self._advance()
-            return Checkpoint()
+            # SHRINK 不是保留字（表/列可以叫 shrink），这里只在后接语句结束时
+            # 按“检查点并缩文件”解释。
+            return Checkpoint(shrink=self._match_word("SHRINK") is not None)
         if kw == "ANALYZE":
             self._advance()
             self._match_kw("TABLE")
