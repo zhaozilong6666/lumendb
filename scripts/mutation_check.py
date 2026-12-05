@@ -42,6 +42,19 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="页 diff 退化成逐字节扫满整页",
+        file="lumendb/storage/btree.py",
+        original="_DIFF_BLOCK = 32",
+        mutated="_DIFF_BLOCK = 1  # mutation: 回到逐字节扫描",
+        target="tests/unit/test_page_diff.py::test_large_equal_page_is_cheap",
+        why=(
+            "块级扫描是这条函数的全部性能来源：块大小退到 1，输出仍然逐字节等价"
+            "（对拍用例照旧全绿），但每次页写会重新扫满 4096 字节——改造前实测"
+            "0.36ms/次，占单条 INSERT 非 fsync CPU 的三分之一。"
+            "这条变异守的是**性能不变量**：等价性有对拍守着，变慢只能靠这条抓。"
+        ),
+    ),
+    Mutation(
         label="键锁失效",
         file="lumendb/engine/executor.py",
         original="            self._lock_key(table, idx, key, txn)",

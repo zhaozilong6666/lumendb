@@ -170,6 +170,9 @@ def test_large_equal_page_is_cheap():
     started = time.perf_counter()
     for _ in range(rounds):
         _diff_ranges(old, new)
-    per_call = (time.perf_counter() - started) / rounds
-    # 改造前实测 ~0.36ms/次；改造后本机 ~0.01ms。留足余量给慢机器。
-    assert per_call < 0.08, f"页 diff 又变慢了：{per_call * 1000:.3f} ms/次"
+    per_call_ms = (time.perf_counter() - started) / rounds * 1000.0
+    # 改造前实测 0.36ms/次（块大小退到 1 是 0.54ms），改造后本机 0.023ms。
+    # 阈值给 0.08ms：对正常实现留 3x 余量，对退化实现又足够敏感。
+    # [Review-Fix] 这里原来写成 `per_call < 0.08`，而 per_call 是**秒**——
+    # 等于把门槛放宽了 1000 倍，变异检查（块大小改成 1）打不红才发现。
+    assert per_call_ms < 0.08, f"页 diff 又变慢了：{per_call_ms:.3f} ms/次"
