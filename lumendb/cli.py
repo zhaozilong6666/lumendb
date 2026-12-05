@@ -178,6 +178,7 @@ def _open_database(args: argparse.Namespace) -> Database:
         vacuum_online_max_versions=int(
             getattr(args, "vacuum_online_max_versions", 250_000)
         ),
+        async_commit_interval_ms=int(getattr(args, "async_commit_ms", 0)),
         catalog_history_limit=int(
             getattr(args, "catalog_history_limit", 1000)
         ),
@@ -376,6 +377,15 @@ def build_parser() -> argparse.ArgumentParser:
             type=int,
             default=250_000,
             help="在线 VACUUM 允许的物理版本上限（默认 250000，超限失败关闭）",
+        )
+        p.add_argument(
+            "--async-commit-ms",
+            type=int,
+            default=0,
+            help=(
+                "异步提交：COMMIT 不等 fsync，后台最多每 N 毫秒刷一次"
+                "（默认 0 = 同步提交；掉电会丢最后 N 毫秒的已确认事务）"
+            ),
         )
         p.add_argument(
             "--catalog-history-limit",

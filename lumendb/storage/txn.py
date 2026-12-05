@@ -20,7 +20,11 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from ..errors import TransactionAbortedError, TransactionError
+from ..errors import (
+    NotSupportedError,
+    TransactionAbortedError,
+    TransactionError,
+)
 from .pager import DiskManager
 from .wal import WAL
 
@@ -153,6 +157,7 @@ class TransactionManager:
         locks: Optional["LockManager"] = None,
         write_fence: Optional[Callable[[], None]] = None,
         commit_barrier: Optional[Callable[[int], None]] = None,
+        async_commit_interval_ms: int = 0,
     ) -> None:
         self._disk = disk
         self._wal = wal
@@ -164,6 +169,22 @@ class TransactionManager:
         #: 提交屏障：本地 COMMIT 记录落盘后、返回成功前调用，参数是本事务
         #: COMMIT 记录的 LSN。同步复制用它等"多数派已持有该 LSN"。
         self._commit_barrier = commit_barrier
+        #: 异步提交：>0 时提交不等 fsync，由后台线程最多每 N 毫秒刷一次。
+        #: 0 时完全走原来的组提交路径（默认，语义不变）。
+        self._async_interval = max(0, int(async_commit_interval_ms)) / 1000.0
+        if self._async_interval and commit_barrier is not None:
+            raise NotSupportedError(
+                "异步提交与提交屏障不能同时启用",
+                hint="同步复制需要“已提交即已落到多数派”，与异步提交互斥",
+            )
+        self._flusher: Optional[threading.Thread] = None
+        #: 刷盘请求用一个**独立的** Condition：刷盘要花 1ms 量级，不能在
+        #: 持 TM 主锁时等它，否则又把所有提交串回去了。
+        self._flush_cv = threading.Condition()
+        self._flush_wanted = False
+        self._flusher_stop = False
+        #: 最后一次成功 fsync 覆盖到的 LSN。异步提交下只有它代表"真的落盘"。
+        self._durable_lsn = 0
         self._lock = threading.RLock()
         self._states: dict[int, TxnState] = {}
         #: 已提交事务的 COMMIT 记录 LSN。只保留当前 WAL 窗口（进程内新增 +
@@ -253,11 +274,29 @@ class TransactionManager:
                 self._write_fence()
             txn.last_lsn = self._wal.commit(txn.xid)
             txn.commit_record_written = True
-            self._commit_queue.append((txn, txn.last_lsn))
-            follower = self._commit_leader
-            if not follower:
-                self._commit_leader = True
+            if self._async_interval:
+                # [Review-Fix] 异步提交：不等 fsync，先把事务标成已提交（对
+                # 其它会话可见），再让后台线程分次刷盘。丢电只会丢掉
+                # “日志还没刷”的尾部提交，不会丢一致性：任何脏页落盘前都会
+                # 强制 ``wal.flush_upto(page_lsn)``（bufferpool 模块的不变量）。
+                if self._commit_error is not None:
+                    # 之前的刷盘已经失败过：WAL 状态未知，不能再接受新提交。
+                    raise TransactionError(
+                        f"事务 {txn.xid} 提交失败：WAL 刷盘错误"
+                    ) from self._commit_error
+                self._mark_committed(txn)
+                needs_flush = True
+            else:
+                needs_flush = False
+                self._commit_queue.append((txn, txn.last_lsn))
+                follower = self._commit_leader
+                if not follower:
+                    self._commit_leader = True
 
+        if needs_flush:
+            self._request_flush()
+            self._await_majority(txn)
+            return
         if follower:
             # 已有 leader 在刷盘；等它覆盖到自己的 LSN。
             with self._lock:
@@ -286,7 +325,84 @@ class TransactionManager:
         self, barrier: Optional[Callable[[int], None]]
     ) -> None:
         """替换提交屏障（None 表示关闭同步复制）。"""
+        if barrier is not None and self._async_interval:
+            raise NotSupportedError(
+                "异步提交与同步复制的提交屏障不能同时启用",
+                hint="先把 async_commit_interval_ms 设为 0",
+            )
         self._commit_barrier = barrier
+
+    # -- 异步提交 -----------------------------------------------------------
+
+    @property
+    def durable_lsn(self) -> int:
+        """最后一次成功 fsync 覆盖到的 LSN。
+
+        同步提交下它总是赶上已提交事务；异步提交下它可能落后最后几个提交——
+        掉电会丢掉这些。运维/测试要判“真的落盘”就只看它，不要看 "
+        ``last_lsn``。
+        """
+        with self._lock:
+            return self._durable_lsn
+
+    def flush_now(self) -> int:
+        """立即刷 WAL 并返回 durable_lsn（异步提交下幂等）。"""
+        durable = self._wal.flush()
+        with self._lock:
+            self._durable_lsn = durable
+        return durable
+
+    def _request_flush(self) -> None:
+        """叫醒后台刷盘线程（可能没有：第一次提交时才创建）。"""
+        if self._flusher is None:
+            with self._flush_cv:
+                if self._flusher is None:
+                    self._flusher = threading.Thread(
+                        target=self._flush_loop,
+                        name="lumendb-async-committer",
+                        daemon=True,
+                    )
+                    self._flusher.start()
+        with self._flush_cv:
+            self._flush_wanted = True
+            self._flush_cv.notify()
+
+    def _flush_loop(self) -> None:
+        """后台刷盘：被请求就刷，刷完再睡 interval，从而把 interval 内的
+        所有提交合并成一次 fsync。
+
+        顺序很关键：先刷再睡。反过来的话，最后一批提交会多等一个完整的
+        interval 才落盘，丢掉窗口里本来能拿到的合并收益。
+        """
+        while True:
+            with self._flush_cv:
+                while not self._flush_wanted and not self._flusher_stop:
+                    self._flush_cv.wait()
+                if self._flusher_stop and not self._flush_wanted:
+                    return
+                self._flush_wanted = False
+            try:
+                durable = self._wal.flush()
+            except BaseException as exc:
+                with self._lock:
+                    self._commit_error = exc
+                continue
+            with self._lock:
+                self._durable_lsn = durable
+                self._commit_error = None
+            if self._async_interval:
+                time.sleep(self._async_interval)
+
+    def stop_async_committer(self) -> None:
+        """停掉后台刷盘线程并做一次最终 fsync（关库路径，幂等）。"""
+        with self._flush_cv:
+            self._flusher_stop = True
+            self._flush_cv.notify_all()
+            flusher = self._flusher
+        if flusher is not None:
+            flusher.join(timeout=10.0)
+        self._flusher = None
+        self.flush_now()
 
     def _await_majority(self, txn: Transaction) -> None:
         barrier = self._commit_barrier

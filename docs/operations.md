@@ -158,6 +158,18 @@ except Exception as exc:
 - 不要当成失败回滚，先 `SELECT` 确认，再决定是否重试（重试要幂等）；
 - 大概率原因：副本掉线 / 心跳循环没跑 / 水位停滞。按 §5 的顺序查。
 
+### 4.2b 开了异步提交后，"掉电丢了几条"怎么看
+
+`--async-commit-ms N`（或 `Database(async_commit_interval_ms=N)`）是把持久性换成
+吞吐：`COMMIT` 返回时事务**已经可见**，但它的 WAL 记录可能最多 N 毫秒之后才 fsync。
+
+- **这不是故障**，是配置：掉电会丢掉"最后一次刷盘之后"的事务，且只丢尾部；
+- 想确认某一刻"到底哪些是真落盘的"，看 `db.txns.durable_lsn`（最后一次成功
+  fsync 覆盖到的 LSN），不要看 `last_lsn`；
+- 有必须先落盘的检查点（比如发版前的迁移），调 `db.txns.flush_now()`；
+- **与同步复制互斥**：`async_commit_interval_ms > 0` 且传了 `commit_barrier` 时
+  构造直接 `NotSupportedError`。要"提升不丢已提交"就别开异步提交。
+
 ### 4.3 写语句报 "节点已被提升副本 fence"
 
 旧主库发现了新主的 fence marker。它是**不可自动恢复**的：旧主库必须人工确认
@@ -209,4 +221,5 @@ except Exception as exc:
 | 旧 WAL 记录没有 CRC | 升级前写入的历史记录仍可能把介质位翻转当成合法记录 | 新写入记录自带 CRC32；完整记录校验失败会拒绝恢复而不是静默截尾 |
 | 基准备份是全量拷贝 | 大库首次同步慢 | 页级增量备份（`rebase_from_server`） |
 | witness 节点没有数据水位 | 只投票不带数据的 witness 没听过 leader 心跳时，`last_lsn=0`，会把票投给第一个候选——如果那是落后候选，它会带着旧数据当选；witness 的 `match_lsn` 恒为 0，**不计入**"多数派真正持有"的提交水位（`verified_commit_lsn` 只用 `match_lsn` 算，心跳与投票都如此） | witness 加入前必须让 leader 心跳先广播一轮水位；候选提升闸门 `candidate_lsn >= quorum_commit_lsn` 依赖心跳推进过的水位，水位为 0 的全新集群不受此限制 |
+| 异步提交会丢最后 N 毫秒的已确认事务 | 掉电/RST 后这些事务消失（客户端已经拿到 COMMIT OK）；一致性不受影响，恢复结果一定是提交顺序的前缀 | 默认关闭；对持久性敏感就设 `async_commit_interval_ms=0`；与 `sync_replication` 互斥（构造期拒绝） |
 | 旧主库重启后双写 | 旧主库进程重启、裸 `Database(path)` 打开时不知道 fence/租约 marker 的存在，恢复写入即成双主 | 重启时必须带 `fence_path`/`lease_path`（打开即检；租约场景旧主库还要重新 `acquire` 才能恢复写） |
