@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：1763 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  1760 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：2769 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  2766 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -629,6 +629,16 @@ Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。V
 打开后什么都不写直接关库：17 页 / 16 版，水位 185，200 张表全在；同场景
 `CHECKPOINT` 当场从 100 版收到 16 版。仍然只收不放、至少留一版，读水位以下
 版本照旧报“已被裁剪”；只读副本与“预算没超”两种情况都是零动作。新增 6 例。
+
+2026-12-05 租约降级用例的等待上限：CI 的 Windows runner 上偶发
+`test_promote_with_quorum_steps_down_on_lease_loss` 失败（3s 内没观察到主库切回
+只读）。这条路径本身是安全的——写路径上有 `LeaseFence`，每笔写都重读租约，
+租约一释放就拒绝写，不等 keeper；失败的是“物理降级”的观察窗口：keeper 每
+0.05s 才轮询一次，而 `Lease.renew` 抢锁最长会等 `lock_timeout`（5s），3s
+本来就短于它。把等待上限放到 12s，并在断言里带上 `keeper.last_error` 与
+服务状态，区分“没起来”和“太慢”；同类“等后台线程”的用例（租约续租、
+写围栏、仲裁提交、同步复制）统一从 2–3s 放到 8s。测试从 1763 涨到 2769，
+是因为同步时并入了另一条工作线的用例（重放交错、ANALYZE notice 等）。
 
 2026-12-05 `lumendb storage`：把空间账做成不写 SQL 也能看的入口。前几片把
 `SHOW STORAGE` 补到十五项，但要用它得先起 shell 或 `exec` 一条 SQL；运维视角

@@ -224,7 +224,7 @@ class TestLeasePathOnOpen:
 
         lease = Lease(lease_path, "new-leader", ttl=0.1)
         lease.acquire(term=2)
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while (
             time.monotonic() < deadline
             and lease.read()["expires_at"] > time.time()

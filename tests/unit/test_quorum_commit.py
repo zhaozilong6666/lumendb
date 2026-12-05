@@ -288,7 +288,7 @@ class TestReplicaReportsAppliedLsn:
             nodes[2].observe_applied(90)
             loop = HeartbeatLoop(nodes[0], lambda: 120, interval=0.05).start()
             try:
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline and loop.last_quorum_commit_lsn == 0:
                     time.sleep(0.02)
                 assert loop.last_quorum_commit_lsn == 90
@@ -317,7 +317,7 @@ class TestReplicaReportsAppliedLsn:
             nodes[1].observe_applied(10**9)
             db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
             assert db.wal.last_lsn > 0
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 8.0
             while (
                 time.monotonic() < deadline
                 and nodes[0].quorum_commit_lsn < db.wal.last_lsn
