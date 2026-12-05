@@ -446,7 +446,9 @@ SHOW STATISTICS [FROM table] [AT CATALOG VERSION n | AT TIME '...'];
                          -- 表/列/行数/n_distinct/null_frac/min/max/桶数/sample_rows；只读
                          -- sample_rows=0 表示全量统计，>0 表示抽样统计
                          -- AT 读取该目录版本的列统计，不代表旧数据页当前内容
-CHECKPOINT;
+CHECKPOINT;              -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
+                         -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
+                         -- notice 报“保留 N 版、回收 M 页、水位 F”
 ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
                          -- 行数仍精确；不写 SAMPLE 时全量统计

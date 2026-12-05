@@ -1050,6 +1050,17 @@ class Database:
             result = self._shrink_after_commit(result)
         if isinstance(statement, VacuumCatalog) and statement.shrink:
             result = self._shrink_after_commit(result)
+        if type(statement).__name__ == "Checkpoint":
+            # CHECKPOINT 是运维本来就会敲的维护动作：顺手按页预算收一次目录
+            # 历史，长期运行的库才不会“建完表再没人改结构”一直胖着。
+            outcome = self._enforce_catalog_page_budget()
+            if outcome and outcome.get("freed"):
+                note = (
+                    f"目录历史按页预算裁剪：保留 {outcome['kept']} 版，"
+                    f"回收 {outcome['freed']} 页，水位 "
+                    f"{outcome['floor']}（预算 {outcome['budget']} 页）"
+                )
+                result.notice = f"{result.notice}；{note}" if result.notice else note
         return result
 
     # ------------------------------------------------------------------
@@ -1077,6 +1088,50 @@ class Database:
                 break
             root = int(data.get("previous_root", 0) or 0)
         return pages
+
+    def _enforce_catalog_page_budget(self) -> Optional[dict[str, int]]:
+        """按页预算把目录历史收一次；返回裁剪结果（没动返回 None）。
+
+        进度条：``VACUUM CATALOG`` 是手动档，写入时的预算只管“下一版”，
+        而 ``CHECKPOINT`` 与关库是运维本来就会经过的两个点——在这两处顺手
+        收一次，长期运行的库就不会因为“建完表再没人改结构”一直胖着。
+
+        页预算平时只在“写下一版”时生效：批量建完表的库如果再也不做结构写，
+        历史目录就会一直停在超预算状态，直到有人手动 ``VACUUM CATALOG``。
+        关库是最自然的兜底点——此时已经 abort 掉所有活动事务、读者也排空了，
+        裁历史、冲脏页、搬目录、截尾可以一趟做完；不在这里收，用户下次打开
+        看到的还是那个胖文件。
+        """
+        if self._read_only or not self._catalog_history_page_budget:
+            return None
+        try:
+            report = self.catalog.storage_report()
+        except Exception:
+            _log.exception("读取目录空间账失败，跳过目录裁剪")
+            return None
+        budget = int(report.get("catalog_history_budget_pages", 0) or 0)
+        pages = int(report.get("catalog_history_pages", 0) or 0)
+        if budget <= 0 or pages <= budget:
+            return None
+        txn = self.txns.begin()
+        txn.statement_scoped = True
+        try:
+            outcome = self.catalog.trim_history(txn, target_pages=budget)
+            self.commit_transaction(txn, checkpoint=False)
+        except Exception:
+            _log.exception("按页预算裁剪目录历史失败，跳过")
+            try:
+                self.txns.abort(txn)
+            except Exception:
+                _log.exception("裁剪失败后回滚事务也失败")
+            return None
+        _log.info(
+            "按页预算裁剪目录历史：保留 %s 版、回收 %s 页、水位 %s",
+            outcome.get("kept"),
+            outcome.get("freed"),
+            outcome.get("floor"),
+        )
+        return outcome
 
     def _shrink_after_commit(self, result: Result) -> Result:
         """``VACUUM ... SHRINK``：提交后把文件尾的空闲页还给操作系统。
@@ -1487,6 +1542,9 @@ class Database:
             # 保存点写者锁，这里统一释放，避免 close 之后 no_readers 永久为真。
             if self._savepoint_txn is not None:
                 self._exit_savepoint_mode(self._savepoint_txn)
+            # 裁剪必须在 flush 之前：它要写新的目录链头，越晚写越可能被
+            # 已经冲掉的页盖住。异常只在日志里留痕，关库本身不因此失败。
+            self._enforce_catalog_page_budget()
             can_truncate = False
             try:
                 self.bp.flush_all()
