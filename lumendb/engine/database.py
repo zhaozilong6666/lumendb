@@ -214,12 +214,14 @@ def _contains_as_of(node: Any, seen: Optional[set[int]] = None) -> bool:
         seen = set()
     if id(node) in seen:
         return False
-    if is_dataclass(node) and not isinstance(node, type):
+    if hasattr(node, "__dataclass_fields__") and not isinstance(node, type):
         seen.add(id(node))
         if getattr(node, "as_of_lsn", None) is not None:
             return True
-        for item in fields(node):
-            if _contains_as_of(getattr(node, item.name), seen):
+        # 直接遍历实例 __dict__：``dataclasses.fields`` 每次都要建 Field 元组，
+        # 而这条路径在**每条语句**上都要走一遍（DDL 密集时能占到毫秒级）。
+        for value in vars(node).values():
+            if _contains_as_of(value, seen):
                 return True
         return False
     if isinstance(node, (list, tuple, set, frozenset)):
@@ -884,16 +886,15 @@ class Database:
         return True
 
     def _run_locked(self, statement, params: Optional[list[Any]]) -> Result:
-        if self._txn is not None and _contains_as_of(statement):
+        # 只扫一次 AST：这条检查每条语句都要走，DDL 密集时重复扫描是纯开销。
+        has_as_of = _contains_as_of(statement)
+        if self._txn is not None and has_as_of:
             raise NotSupportedError(
                 "AS OF SYSTEM TIME 不能在显式事务内使用",
                 detail="显式事务已有自己的当前快照；混用历史目标与未提交修改会得到无法解释的结果",
                 hint="在 BEGIN 之外单独执行 AS OF SELECT，或者只查当前快照",
             )
-        if (
-            _contains_as_of(statement)
-            and type(statement).__name__ not in _PURE_READ_STATEMENTS
-        ):
+        if has_as_of and type(statement).__name__ not in _PURE_READ_STATEMENTS:
             raise NotSupportedError(
                 "AS OF SYSTEM TIME 只支持只读查询",
                 detail="写语句、DDL 或 SHOW 不能把历史行当作当前输入",

@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2777 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  2774 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：2793 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  2790 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -603,6 +603,30 @@ ubuntu+windows、Concurrent DML ubuntu）没有新的失败面：`#407`(eae724c)
 `#412`(e42af10)、`#413`(d5b2544) 全部 conclusion=success；`#405`/`#404` 上那个
 Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。VM 侧无法下载 job
 日志（403，无 token），结论按 run 的 conclusion 与 annotations 记录。
+
+2026-12-05 每条语句的 AS OF 扫描：一次就够，而且能更便宜。`_run_locked` 用
+`_contains_as_of` 挡住“显式事务内 AS OF”与“写语句带 AS OF”，但同一条语句里
+它被**调了两次**，实现还是 `dataclasses.fields` + 逐字段 `getattr` 的老写法。
+改成先算一次、两个判断共用，扫描本身改为直接遍历实例 `__dict__`：`CREATE
+TABLE` 形态 12.9µs → 6.9µs，宽 `SELECT`（JOIN + 多条件）31.8µs → 15.5µs，
+再加上少扫一遍，每条语句在这条路径上的开销约为原来的四分之一。语义没动
+（嵌套子查询、CTE、集合运算、EXPLAIN、INSERT ... SELECT 里的 AS OF 仍能
+找到），新增 `tests/unit/test_as_of_scan.py` 16 例：8 种“没有 AS OF”的
+语句不许误报、7 种嵌套形态必须找到、外加一条“单次扫描 < 100µs”的开销预算。
+
+2026-12-05 两条被否掉的写路径提速（留档，避免重复试）。①**表 JSON 按对象
+身份缓存**：`_encode_payload` 每版把所有表重新 `to_json`，逐条建表时是
+O(表数 × 版本数)。缓存后编码 5.9ms → 2.8ms（一千张表），一千次建表手工
+基准 15.15s → 10.13s、页数不变。但 `TableDef.to_json` 里含 `root_page`/
+`last_page`/`row_count_hint`/`column_stats`/`stats_rows` 这些**非 DDL 也会
+在原地改**的字段，`ALTER` 又是原地改列对象（`table.columns.append`），身份
+判定根本不是新鲜度判据。补了“非纯新增 DDL 一律清缓存”后，`ANALYZE` 直接改
+`stats_rows`/`column_stats` 仍然绕过失效，全量跑出 144 个红（`stats_rows`
+持久化成 -1）。结论：要么让每次持久化都重算（等于没缓存），要么把表定义
+改成不可变对象——后者是结构性重构，不在这一片。**回退，不入库。**②**目录
+负载压缩从 zlib 9 档降到 6/7 档**：一千张表 525KB 负载 11.0ms → 7.2ms，但
+压缩后字节 12.9KB → 13.1KB，边界上的版本多占一页，一千版建表 2182 页 →
+2211 页（+1.3%）；7 档 2194 页。文件体积是本阶段的主指标，**保持 9 档**。
 
 2026-12-05 目录增量编码：量出“每版一页”的地板，放弃。`SHOW STORAGE` 已经能
 证明目录历史是主要膨胀源（300 表 300 版：325 页里 324 页是历史目录），下一步
