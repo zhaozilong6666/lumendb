@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2769 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  2766 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：2775 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  2772 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -629,6 +629,20 @@ Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。V
 打开后什么都不写直接关库：17 页 / 16 版，水位 185，200 张表全在；同场景
 `CHECKPOINT` 当场从 100 版收到 16 版。仍然只收不放、至少留一版，读水位以下
 版本照旧报“已被裁剪”；只读副本与“预算没超”两种情况都是零动作。新增 6 例。
+
+2026-12-05 `CHECKPOINT SHRINK`：让维护动作当场缩文件。上一片把页预算挂到
+`CHECKPOINT` 与关库之后，剩下一处割裂：`CHECKPOINT` 收掉的页只进空闲表，
+文件长度要等关库才降；而“目录历史在涨”的库往往没有大表可 `VACUUM FULL`，
+能缩的只有那条历史链。于是给 `CHECKPOINT` 加可选 `SHRINK`：先按预算裁历史
+（上一片的逻辑），再走 `VACUUM ... SHRINK` 同一条截尾路径——推进 checkpoint、
+把压在尾部的目录链搬到空闲表低页、截掉尾页。实测 100 表 / 100 版的库带
+64 KiB 预算：`CHECKPOINT SHRINK` 一次从 101 页降到 17 页（保留 16 版、水位
+85），notice 同时给出“保留/回收/水位”和“已物理回收 N 页”，不关库重开仍是
+17 页、100 张表齐全。没配预算时不做任何裁剪，notice 明说“文件未缩：尾部没有
+连续空闲页（也没配 --catalog-history-bytes，目录历史不动）”，不让人误以为
+命令没生效。事务里执行 `CHECKPOINT SHRINK` 直接 0A000：缩文件要在提交前换掉
+文件长度，和 `VACUUM CATALOG ... SHRINK` 一样只允许自动提交。语法上 `SHRINK`
+不是保留字（表和列照样能叫 shrink）。新增 6 例。
 
 2026-12-05 租约降级用例的等待上限：CI 的 Windows runner 上偶发
 `test_promote_with_quorum_steps_down_on_lease_loss` 失败（3s 内没观察到主库切回
