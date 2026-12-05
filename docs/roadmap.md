@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2793 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  2790 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
+- 全量测试：2802 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  2799 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -603,6 +603,20 @@ ubuntu+windows、Concurrent DML ubuntu）没有新的失败面：`#407`(eae724c)
 `#412`(e42af10)、`#413`(d5b2544) 全部 conclusion=success；`#405`/`#404` 上那个
 Windows 复制测试的失败已由 `475ddfe` 修掉，之后没有再复发。VM 侧无法下载 job
 日志（403，无 token），结论按 run 的 conclusion 与 annotations 记录。
+
+2026-12-05 `lumendb check`：把“结构有没有坏”做成只读一条命令。`storage` 回答
+空间去哪了，排障时下一个问题一定是“这些页还自洽吗”——目录版本链前后指针、
+空闲表有没有把在用页登记走、表和索引的根页还在不在文件里。新命令只读打开
+目录，跑五项检查：`file`（页数、page 0 的目录根）、`catalog-chain`（版本严格
+递减、`previous_root` 与下一版一致、链内页号在范围内、两版不共用页）、
+`catalog-payload`（默认只解当前版，`--deep` 解整窗）、`table-roots`（堆/索引
+根页要么 `INVALID_PAGE_ID` 要么在范围内）、`free-list`（空闲页不越界、不重复、
+不与目录链及表/索引根页重叠）。输出按项给 ✓/✗，失败时逐条列 `[code]` 与
+“哪一版、哪个页号”，退出码 0/1/2。一千张表、一千版目录的库约 0.6s；含空闲页
+的库（10 张表 + 11 个空闲页）不误报。实现放 `lumendb/engine/health.py`，CLI
+只负责开只读库和排版；测试 `tests/unit/test_cli_check.py` 9 例，正向、缺目录、
+JSON、`--deep`，以及四类注入损伤（表根页越界、空闲页是活根页且重复、两版共用
+目录页、`previous_root` 对不上）各自能报出对应失败码。运维手册新增第 6 节。
 
 2026-12-05 每条语句的 AS OF 扫描：一次就够，而且能更便宜。`_run_locked` 用
 `_contains_as_of` 挡住“显式事务内 AS OF”与“写语句带 AS OF”，但同一条语句里

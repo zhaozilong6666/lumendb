@@ -149,6 +149,51 @@ def cmd_storage(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    """``lumendb check``：只读自检目录版本链、空闲表与根页。"""
+    import json as _json
+
+    from .engine.health import check_database
+
+    path = Path(args.path)
+    if not path.exists():
+        print(f"数据目录不存在：{path}")
+        return 2
+    try:
+        db = Database(
+            path,
+            pool_size=int(args.pool_size),
+            read_only=True,
+        )
+    except LumenError as exc:
+        print(f"打不开 {path}：{exc}")
+        return 2
+    try:
+        report = check_database(db, deep=bool(args.deep))
+    finally:
+        db.close()
+    if args.json:
+        print(_json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    print(f"LumenDB 自检：{path}")
+    for check in report["checks"]:
+        mark = {"ok": "✓", "fail": "✗", "skip": "-"}[check["status"]]
+        print(f"  {check['name']:<20}{mark}  {check['detail']}")
+    counts = report["counts"]
+    print(
+        f"\n文件 {report['pages']} 页，{counts['tables']} 张表，"
+        f"{counts['versions']} 版目录（{counts['catalog_pages']} 页），"
+        f"空闲 {counts['free_pages']} 页"
+    )
+    if report["ok"]:
+        print("结论：通过")
+        return 0
+    print(f"结论：{len(report['failures'])} 项失败")
+    for failure in report["failures"]:
+        print(f"  - [{failure['code']}] {failure['detail']}")
+    return 1
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """自审计入口：委托给 lumendb.audit（只认子进程退出码）。"""
     from .audit import main as audit_main
@@ -426,6 +471,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
     p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
     p.set_defaults(handler=cmd_storage)
+
+    p = sub.add_parser(
+        "check", help="自检：目录版本链、空闲表、表/索引根页是否自洽"
+    )
+    p.add_argument("--path", type=Path, default=Path("lumendb_data"), help="数据目录")
+    p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
+    p.add_argument(
+        "--deep",
+        action="store_true",
+        help="把版本窗口里每一版负载都解压校验（默认只解当前版）",
+    )
+    p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
+    p.set_defaults(handler=cmd_check)
 
     p = sub.add_parser(
         "rejoin", help="归档本地目录并从新主库全量重建为只读副本"

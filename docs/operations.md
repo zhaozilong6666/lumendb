@@ -198,7 +198,37 @@ except Exception as exc:
 
 ---
 
-## 6. 已知限制（交付时必须说明）
+## 6. 单机结构自检（`lumendb check`）
+
+复制层的排障看水位，单机层的排障看结构。`lumendb check` 以只读方式打开数据
+目录，检查五件事，写完不动文件：
+
+| 检查项 | 内容 | 常见失败码 |
+|---|---|---|
+| `file` | 文件页数、page 0 里的目录根页是否在范围内 | `file.empty`、`catalog.root` |
+| `catalog-chain` | 版本窗口里版本号严格递减、`previous_root` 与下一版对得上、链内页号在范围内、不同版本不共用页 | `catalog.version.order` / `link` / `page` / `shared_page` |
+| `catalog-payload` | 负载能不能解出来（默认只解当前版，`--deep` 解整窗） | `catalog.payload` |
+| `table-roots` | 每张表/每个索引的 `root_page`、`last_page` 要么是 `INVALID_PAGE_ID`，要么在文件范围内 | `table.page`、`index.page` |
+| `free-list` | 空闲页不越界、不重复，且不与目录链、表/索引根页重叠 | `free.range` / `duplicate` / `catalog` / `live` |
+
+```bash
+python -m lumendb check --path lumendb_data            # 人读
+python -m lumendb check --path lumendb_data --json     # 脚本读（失败也返回报告）
+python -m lumendb check --path lumendb_data --deep     # 解整窗负载，查压缩页损坏
+```
+
+退出码：`0` 通过、`1` 有失败项、`2` 目录不存在或打不开。默认路径只读链头与
+空闲表，一千张表、一千版目录的库约 0.6s；`--deep` 会把窗口里每一版负载都
+解压，代价与版本数×表数成正比。
+
+看到失败码先别写库：`free.live` 说明空闲表里有页仍被表/索引当根页用，
+`catalog.version.shared_page` 说明两版目录链共用页（裁剪或搬迁发重过页），
+两者继续写都可能把旧内容盖到在用页上。先 `lumendb storage` 看空间账、
+备份目录，再决定是 `VACUUM` 修复还是从副本重建。
+
+---
+
+## 7. 已知限制（交付时必须说明）
 
 | 限制 | 影响 | 缓解 |
 |---|---|---|
