@@ -137,3 +137,46 @@ class TestShrinkWaitsForReaders:
             assert not errors, errors
         finally:
             db.close()
+
+
+class TestCheckpointTrimWaitsForReaders:
+    """按预算裁历史同样会释放目录页：不能和读者扫历史版本同时进行。"""
+
+    def test_trim_blocks_while_reader_guard_is_held(self, tmp_path):
+        import threading
+        import time
+
+        path = tmp_path / "db"
+        build = Database(path, catalog_history_limit=1000)
+        for i in range(40):
+            build.execute_one(f"CREATE TABLE t{i} (id INT)")
+        build.close()
+
+        db = Database(
+            path,
+            catalog_history_bytes=64 * 1024,
+            catalog_history_limit=1000,
+            concurrent_dml=True,
+        )
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def run_checkpoint() -> None:
+            try:
+                db.execute("CHECKPOINT")
+            except BaseException as exc:  # noqa: BLE001 - 线程里收集后回主线程断言
+                errors.append(exc)
+            finally:
+                done.set()
+
+        try:
+            with db.read_guard():
+                worker = threading.Thread(target=run_checkpoint, daemon=True)
+                worker.start()
+                time.sleep(0.3)
+                assert not done.is_set(), "读者未退出就开始裁目录历史"
+            assert done.wait(15.0), "读者退出后 CHECKPOINT 仍未完成"
+            assert not errors, errors
+            assert _report(db)["catalog_history_pages"] <= 16
+        finally:
+            db.close()

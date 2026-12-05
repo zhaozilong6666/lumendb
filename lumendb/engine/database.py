@@ -244,20 +244,7 @@ _STRUCTURAL_STATEMENTS = {
 }
 
 
-def _needs_reader_exclusive(statement) -> bool:
-    """这条语句是否会搬页/截文件——必须先把在途读者排空。
 
-    ``SHRINK`` 会驱逐缓存、把目录链搬到低页、截掉文件尾；读者手里若还拿着
-    旧页号，轻则读到复用后的内容，重则在文件截短后越界。``VACUUM`` 本来
-    就在结构性集合里，``VACUUM CATALOG`` 与 ``CHECKPOINT`` 不在——它们的
-    ``SHRINK`` 形态必须按同一把门走，否则并发读的库上缩一次就可能打穿。
-    """
-    name = type(statement).__name__
-    if name == "Checkpoint":
-        return bool(getattr(statement, "shrink", False))
-    if name in {"Vacuum", "VacuumCatalog"}:
-        return bool(getattr(statement, "shrink", False))
-    return False
 
 
 def _blocks_active_readers(statement) -> bool:
@@ -598,6 +585,24 @@ class Database:
         return results[-1]
 
     # ------------------------------------------------------------------
+
+    def _needs_reader_exclusive(self, statement) -> bool:
+        """这条语句是否会搬页/释放历史页——必须先把在途读者排空。
+
+        ``SHRINK`` 会驱逐缓存、把目录链搬到低页、截掉文件尾；读者手里若还
+        拿着旧页号，轻则读到复用后的内容，重则在文件截短后越界。
+        ``VACUUM`` 本来就在结构性集合里，``VACUUM CATALOG`` 与
+        ``CHECKPOINT`` 不在——它们的 ``SHRINK`` 形态必须按同一把门走。
+        配了目录页预算的 ``CHECKPOINT`` 也要：它会裁掉历史链（释放页）。
+        """
+        name = type(statement).__name__
+        if name == "Checkpoint":
+            return bool(getattr(statement, "shrink", False)) or bool(
+                self._catalog_history_page_budget
+            )
+        if name in {"Vacuum", "VacuumCatalog"}:
+            return bool(getattr(statement, "shrink", False))
+        return False
 
     @contextlib.contextmanager
     def exclusive_guard(self):
@@ -949,7 +954,7 @@ class Database:
             if (
                 self._concurrent_dml
                 and type(statement).__name__ not in _STRUCTURAL_STATEMENTS
-                and not _needs_reader_exclusive(statement)
+                and not self._needs_reader_exclusive(statement)
             ):
                 # 并发写模式：DML 只登记为"读者"，与 DDL/close 的独占门互斥；
                 # 真正的写冲突交给行/键锁与页 latch。要搬页/截文件的语句
@@ -959,7 +964,7 @@ class Database:
                 guard = (
                     self.exclusive_guard()
                     if type(statement).__name__ in _STRUCTURAL_STATEMENTS
-                    or _needs_reader_exclusive(statement)
+                    or self._needs_reader_exclusive(statement)
                     else self._write_lock
                 )
             with guard:
@@ -1161,6 +1166,10 @@ class Database:
         pages = int(report.get("catalog_history_pages", 0) or 0)
         if budget <= 0 or pages <= budget:
             return None
+        # 裁剪会把旧目录链整条放进空闲表；有读者正拿着某个历史版本扫页时，
+        # 那些页随时会被复用。派发时已把这条语句排进 exclusive_guard
+        # （见 _needs_reader_exclusive），这里不能再嵌套一层：并发模式下
+        # 本线程自己就是登记过的 reader，再等 "readers == 0" 会自锁。
         txn = self.txns.begin()
         txn.statement_scoped = True
         try:
