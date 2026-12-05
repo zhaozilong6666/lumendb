@@ -222,4 +222,5 @@ except Exception as exc:
 | 基准备份是全量拷贝 | 大库首次同步慢 | 页级增量备份（`rebase_from_server`） |
 | witness 节点没有数据水位 | 只投票不带数据的 witness 没听过 leader 心跳时，`last_lsn=0`，会把票投给第一个候选——如果那是落后候选，它会带着旧数据当选；witness 的 `match_lsn` 恒为 0，**不计入**"多数派真正持有"的提交水位（`verified_commit_lsn` 只用 `match_lsn` 算，心跳与投票都如此） | witness 加入前必须让 leader 心跳先广播一轮水位；候选提升闸门 `candidate_lsn >= quorum_commit_lsn` 依赖心跳推进过的水位，水位为 0 的全新集群不受此限制 |
 | 异步提交会丢最后 N 毫秒的已确认事务 | 掉电/RST 后这些事务消失（客户端已经拿到 COMMIT OK）；一致性不受影响，恢复结果一定是提交顺序的前缀 | 默认关闭；对持久性敏感就设 `async_commit_interval_ms=0`；与 `sync_replication` 互斥（构造期拒绝） |
+| 异步提交 + 流式复制：副本可能比主库"更durable" | 主库流出去的是 WAL 缓冲而不只是已 fsync 的部分，所以故障切换后新主可能持有旧主本地已丢的提交（数据变多而非变少，一致性不受影响） | 把异步提交只用在单机/可丢窗口部署；需要"提升不丢已提交"就保持 `async_commit_interval_ms=0` 并开 `sync_replication`（两者构造期互斥） |
 | 旧主库重启后双写 | 旧主库进程重启、裸 `Database(path)` 打开时不知道 fence/租约 marker 的存在，恢复写入即成双主 | 重启时必须带 `fence_path`/`lease_path`（打开即检；租约场景旧主库还要重新 `acquire` 才能恢复写） |
