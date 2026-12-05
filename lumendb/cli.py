@@ -46,6 +46,109 @@ def _print_result(result, *, show_tag: bool = True) -> None:
         print(result.tag)
 
 
+def _storage_advice(report: dict[str, int], tables: int) -> list[str]:
+    """按当前空间账给出下一步能做的事；没有可做的就给一句“已经够紧”。
+
+    只写“怎么把文件缩下去”，不猜用户想不想缩——`SHOW STORAGE` 的数字本身
+    是可读的，这里补的是把数字翻成命令。
+    """
+    advice: list[str] = []
+    budget = report.get("catalog_history_budget_pages", 0)
+    history = report.get("catalog_history_pages", 0)
+    versions = report.get("catalog_versions", 0)
+    if versions > 1 and history >= 8 and history > max(1, budget):
+        target = max(1, budget) if budget else max(1, history // 2)
+        advice.append(
+            f"目录版本历史占 {history} 页（{versions} 版，预算 "
+            f"{budget or '未设'}）：VACUUM CATALOG TO {target} SHRINK 可当场回收"
+        )
+    if report.get("tail_free_pages", 0) > 0:
+        advice.append(
+            f"文件尾有 {report['tail_free_pages']} 页空闲："
+            "VACUUM ... SHRINK（或下次关库）会把它们还给文件系统"
+        )
+    page_count = report.get("page_count", 0)
+    live = report.get("highest_live_page", 0)
+    if page_count and live and live * 2 < page_count:
+        advice.append(
+            f"最高活页 {live} / 文件 {page_count} 页：中段空洞不少，"
+            "大表可跑 VACUUM FULL <表> SHRINK 搬回低页"
+        )
+    if not advice:
+        advice.append("没有可回收的整页：文件大小已经贴着数据量")
+    return advice
+
+
+def cmd_storage(args: argparse.Namespace) -> int:
+    """``lumendb storage``：不写 SQL 也能看空间账与下一步建议。"""
+    import json as _json
+
+    path = Path(args.path)
+    if not path.exists():
+        print(f"数据目录不存在：{path}")
+        return 2
+    try:
+        db = Database(
+            path,
+            pool_size=int(args.pool_size),
+            read_only=True,
+        )
+    except LumenError as exc:
+        print(f"打不开 {path}：{exc}")
+        return 2
+    try:
+        report = {name: int(value) for name, value in db.execute("SHOW STORAGE")[-1].rows}
+        tables = len(db.execute("SHOW TABLES")[-1].rows)
+    finally:
+        db.close()
+    advice = _storage_advice(report, tables)
+    if args.json:
+        print(
+            _json.dumps(
+                {"path": str(path), "tables": tables, "storage": report, "advice": advice},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    page_size = report.get("page_size", 4096)
+    groups = (
+        (
+            "文件",
+            (
+                ("page_size", report.get("page_size", 0)),
+                ("page_count", report.get("page_count", 0)),
+                ("file_bytes", report.get("page_count", 0) * page_size),
+                ("highest_live_page", report.get("highest_live_page", 0)),
+                ("free_pages", report.get("free_pages", 0)),
+                ("overflow_pages", report.get("overflow_pages", 0)),
+                ("tail_free_pages", report.get("tail_free_pages", 0)),
+            ),
+        ),
+        (
+            "目录",
+            (
+                ("tables", tables),
+                ("catalog_pages", report.get("catalog_pages", 0)),
+                ("catalog_versions", report.get("catalog_versions", 0)),
+                ("catalog_history_pages", report.get("catalog_history_pages", 0)),
+                ("catalog_history_floor_version", report.get("catalog_history_floor_version", 0)),
+                ("catalog_history_limit", report.get("catalog_history_limit", 0)),
+                ("catalog_history_budget_pages", report.get("catalog_history_budget_pages", 0)),
+            ),
+        ),
+    )
+    print(f"LumenDB 空间账：{path}")
+    for title, rows in groups:
+        print(f"\n[{title}]")
+        for name, value in rows:
+            print(f"  {name:<32}{value}")
+    print("\n[建议]")
+    for line in advice:
+        print(f"  - {line}")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """自审计入口：委托给 lumendb.audit（只认子进程退出码）。"""
     from .audit import main as audit_main
@@ -309,6 +412,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 重新加入集群：不与上面三个共用 --fence-path / --node-id / --read-only
     # （重建之后本来就是一个只读副本，fence 由新主库持有）。
+    p = sub.add_parser(
+        "storage", help="看空间账：文件页数、空闲/尾页、目录版本账与建议"
+    )
+    p.add_argument("--path", type=Path, default=Path("lumendb_data"), help="数据目录")
+    p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
+    p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
+    p.set_defaults(handler=cmd_storage)
+
     p = sub.add_parser(
         "rejoin", help="归档本地目录并从新主库全量重建为只读副本"
     )

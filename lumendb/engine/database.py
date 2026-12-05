@@ -33,6 +33,7 @@ from ..errors import (
     TransactionError,
 )
 from ..sql.ast import (
+    PURE_READ_STATEMENTS,
     Begin,
     Commit,
     ReleaseSavepoint,
@@ -186,12 +187,12 @@ class _CrossThreadRLock:
             return self._owner == threading.get_ident()
 
 
-_READ_ONLY_STATEMENTS = {
-    "Query",
-    "Select",
-    "Explain",
-    "ShowTables",
-    "ShowViews",
+# 纯读语句：不开写者锁、不改任何页。名单由 AST 自动收集（见
+# ``lumendb/sql/ast.py``），Database 与 Executor 共用这一份，避免再漂。
+_PURE_READ_STATEMENTS = PURE_READ_STATEMENTS
+
+# 只读副本允许的语句 = 纯读 + 事务/保存点控制（它们只动本会话状态）。
+_READ_ONLY_STATEMENTS = _PURE_READ_STATEMENTS | {
     "Checkpoint",
     "Begin",
     "Commit",
@@ -205,20 +206,6 @@ _READ_ONLY_STATEMENTS = {
 
 def _is_read_only_statement(statement: object) -> bool:
     return type(statement).__name__ in _READ_ONLY_STATEMENTS
-
-
-_PURE_READ_STATEMENTS = {
-    "Query",
-    "Select",
-    "Explain",
-    "ShowTables",
-    "ShowViews",
-    "ShowCatalogVersions",
-    "ShowColumns",
-    "ShowStatistics",
-    "ShowCommitLog",
-    "ShowHistoryWindow",
-}
 
 
 def _contains_as_of(node: Any, seen: Optional[set[int]] = None) -> bool:
