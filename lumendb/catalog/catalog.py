@@ -770,32 +770,43 @@ class Catalog:
             data = self._load_payload(root, cache=False)
             if data is None:
                 break
+            # 投影与体积估算在同一遍里做：以前先建完整投影再交给
+            # ``_projection_size`` 走第二遍，一千张表 × 一百版时那第二遍
+            # 占到整窗构建的四分之一以上。
+            tables_projection: list[dict] = []
+            views_projection: list[dict] = []
+            size = 64
+            for table in data.get("tables", []):
+                name = table.get("name", "")
+                columns = [
+                    column.get("name", "") for column in table.get("columns", [])
+                ]
+                indexes = sorted(table.get("indexes", {}))
+                tables_projection.append(
+                    {"name": name, "columns": columns, "indexes": indexes}
+                )
+                size += 448 + len(name) + 48 * len(columns)
+                for index_name in indexes:
+                    size += 32 + len(index_name)
+            for view in data.get("views", []):
+                name = view.get("name", "")
+                columns = list(view.get("columns", []))
+                dependencies = sorted(view.get("dependencies", []))
+                views_projection.append(
+                    {"name": name, "columns": columns, "dependencies": dependencies}
+                )
+                size += 320 + len(name) + 48 * len(columns)
+                for dependency in dependencies:
+                    size += 32 + len(dependency)
             projection = {
                 "catalog_version": int(data.get("catalog_version", 1)),
                 "created_at": str(data.get("created_at", "")),
                 "root_page": root,
                 "pages": int(entry.get("pages", 0) or 0),
-                "tables": [
-                    {
-                        "name": table.get("name", ""),
-                        "columns": [
-                            column.get("name", "")
-                            for column in table.get("columns", [])
-                        ],
-                        "indexes": sorted(table.get("indexes", {})),
-                    }
-                    for table in data.get("tables", [])
-                ],
-                "views": [
-                    {
-                        "name": view.get("name", ""),
-                        "columns": list(view.get("columns", [])),
-                        "dependencies": sorted(view.get("dependencies", [])),
-                    }
-                    for view in data.get("views", [])
-                ],
+                "tables": tables_projection,
+                "views": views_projection,
             }
-            total += self._projection_size(projection)
+            total += size
             rows.append(projection)
             used.append(entry)
             if version == floor_version:
@@ -816,27 +827,6 @@ class Catalog:
         else:
             self._history_snapshot = snapshot
         return snapshot
-
-    @staticmethod
-    def _projection_size(projection: dict) -> int:
-        """估算一版投影占用的 Python 内存量级。
-
-        系数按实测校准过：一个 ``{"name", "columns", "indexes"}`` 表项连同
-        其字符串/列表对象约 450 字节，列名约 48 字节，索引名约 32 字节。
-        只求量级正确，用于判断整窗投影是否值得缓存。
-        """
-        size = 64
-        for table in projection["tables"]:
-            size += 448 + len(table["name"])
-            size += 48 * len(table["columns"])
-            for name in table["indexes"]:
-                size += 32 + len(name)
-        for view in projection["views"]:
-            size += 320 + len(view["name"])
-            size += 48 * len(view["columns"])
-            for name in view["dependencies"]:
-                size += 32 + len(name)
-        return size
 
     def _update_history_snapshot_head(
         self, root: int, pages: Optional[int] = None
