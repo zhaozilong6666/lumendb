@@ -42,6 +42,24 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="WAL 规则失效（页先落盘、日志不刷）",
+        file="lumendb/storage/bufferpool.py",
+        # 注意是 _apply_wal_rule（淘汰路径），不是 flush_page——实测工作负载里
+        # flush_page 一次都不走，淘汰走的是这里。打错地方等于没测。
+        original="            self._wal.flush_upto(page.page_lsn)",
+        mutated="            pass  # mutation: 淘汰页落盘前不刷日志",
+        target=(
+            "tests/stress/test_power_cut_fuzz.py"
+            "::test_uncommitted_dirty_pages_never_survive_power_cut"
+        ),
+        why=(
+            "这是整个崩溃恢复的支点：页可以比日志新，但磁盘上的页不能比**持久化**"
+            "的日志新。去掉它，未提交的脏页会带着一个日志里没有的 pageLSN 落盘，"
+            "恢复既 redo 不了也 undo 不了——未提交的行就活了。"
+            "（模糊测试抓不住这条：它要恰好撞上页淘汰窗口，所以改用定向用例。）"
+        ),
+    ),
+    Mutation(
         label="页 diff 退化成逐字节扫满整页",
         file="lumendb/storage/btree.py",
         original="_DIFF_BLOCK = 32",
@@ -189,6 +207,14 @@ def _run_mutation(mutation: Mutation, workdir: pathlib.Path) -> bool:
         return False
     if survived:
         print(f"[{mutation.label}] ✗ 变异后用例仍然通过：护栏没守住。{mutation.why}")
+        # 三种可能，按被踩到的频率排序——第三种我这一轮踩了三次：
+        # ① 目标用例没覆盖这条护栏；② 护栏本来冗余（该记 expected="pass"）；
+        # ③ **变异打在压根没被执行的代码上**（例如淘汰路径走 _apply_wal_rule
+        #    而不是 flush_page）。清单只校验"片段还在源码里"，校验不了"这行会被跑到"。
+        print(
+            "    先别急着改测试：确认这条变异在目标用例里**真的被执行**。"
+            "片段存在 ≠ 代码路径被走到。"
+        )
         tail = (result.stdout or "").strip().splitlines()[-3:]
         for line in tail:
             print(f"    {line}")
