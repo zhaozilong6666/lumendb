@@ -20,6 +20,7 @@ LumenDB 是一个**从零手写**的关系型数据库系统。它不依赖任�
 |---|---|---|
 | 存储格式 | 4096B slotted page，行内变长编码，RID 稳定寻址 | `tests/unit/test_page.py` 覆盖碎片、回收、compact |
 | 索引 | B+ 树：分裂 + 范围扫描 + 惰性删除（空节点塌陷） | 随机插入/删除与 `dict` 对照，`check_invariants()` 校验全树 |
+| 完整性 | `lumendb check`：B+ 树结构、索引↔堆一致、唯一键、外键、空闲表、提交账本六类不变量，可对崩溃后的目录直接跑；掉电模糊测试每次恢复后都会跑一遍 | `tests/unit/test_integrity.py`：逐项**先制造损坏**再看检查器是否指名报出来 |
 | 崩溃恢复 | WAL + ARIES 风格 redo/undo，pageLSN 幂等重放；**可选异步提交**（`async_commit_interval_ms`，等价 PG 的 `synchronous_commit=off`） | `tests/crash/test_recovery.py`：数据页不落盘直接"崩溃"，重开后校验；异步提交的掉电契约见 `tests/crash/test_async_commit_recovery.py` |
 | 并发控制 | MVCC 快照隔离（读并发）+ **行 / 唯一键 / DDL 三级写锁**（`row`、`ukey`、`ddl`、`catalog` 四类资源，冲突 `40001` 快速失败）+ first-updater-wins 版本冲突检测 | `tests/unit/test_concurrency.py`：不同行并行提交、同一行/同一唯一键冲突、外键并发、并发 DDL |
 | 查询执行 | 火山模型算子 + 哈希连接 + 等值/范围索引选择 | `EXPLAIN` 输出与实际执行路径对照 |
@@ -295,6 +296,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ```bash
 python -m lumendb storage          # 空间账：文件页数、空闲/尾页、目录版本账 + 下一步建议
+python -m lumendb check --path X   # 完整性检查（数据库版 fsck：B+树/索引/外键/空闲表/账本）
 python -m lumendb audit            # 自审计：测试 + 线程泄漏 + 变异清单 + 账本漂移/证据
 python -m lumendb audit --python /path/to/python   # 指定跑 pytest 的解释器
 python scripts/gates.py            # 质量门禁：全量测试 + 变异清单 + 文档/账本漂移

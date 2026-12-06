@@ -22,7 +22,20 @@ import pytest
 from lumendb.engine.database import Database
 from lumendb.errors import NotSupportedError
 
+from lumendb.integrity import check_open_database
 from tests.crash.power_cut import PowerCutController, detach
+
+
+def _assert_structurally_sound(path) -> None:
+    """掉电恢复之后，除了行数/前缀，结构也必须干净（B+树/索引/外键/空闲表/账本）。"""
+    db = Database(path)
+    try:
+        report = check_open_database(db, path=str(path))
+    finally:
+        db.close()
+    if not report.ok:
+        detail = " ；".join(f"[{f.code}] {f.detail}" for f in report.findings[:6])
+        raise AssertionError(f"掉电恢复后结构损坏：{detail}")
 
 
 @pytest.fixture
@@ -85,6 +98,7 @@ def test_power_cut_loses_only_the_unsynced_suffix(power_cut):
     assert len(_ids(db)) == 60
     detach(db, cut)
 
+    _assert_structurally_sound(root)
     reopened = Database(root)
     try:
         # 一次 fsync 都没发生，所以**连 CREATE TABLE 都不该活下来**——库回到
@@ -115,6 +129,7 @@ def test_power_cut_after_explicit_flush_keeps_a_prefix(power_cut):
         db.execute_one(f"INSERT INTO t VALUES ({i}, 'x{i}')")  # 这 30 条只进了缓冲
     detach(db, cut)
 
+    _assert_structurally_sound(root)
     reopened = Database(root)
     try:
         ids = _ids(reopened)
@@ -146,6 +161,7 @@ def test_power_cut_is_consistent_when_pages_were_written(power_cut):
     before = _ids(db)
     detach(db, cut)
 
+    _assert_structurally_sound(root)
     reopened = Database(root)
     try:
         ids = _ids(reopened)
@@ -269,6 +285,7 @@ def test_concurrent_async_commits_survive_power_cut(power_cut):
 
     detach(db, cut)
 
+    _assert_structurally_sound(root)
     reopened = Database(root)
     try:
         ids = sorted(row[0] for row in reopened.execute_one("SELECT id FROM t").rows)

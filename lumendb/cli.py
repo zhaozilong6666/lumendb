@@ -79,6 +79,40 @@ def _storage_advice(report: dict[str, int], tables: int) -> list[str]:
     return advice
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    """``lumendb check``：数据目录完整性检查（数据库版 fsck）。
+
+    退出码：0 = 干净，1 = 发现问题，2 = 打不开（目录不存在/魔数不对）。
+
+    注意：打开目录会先执行**崩溃恢复**（与正常启动完全一致，会写盘），所以它检查的
+    是"重启之后你会看到的状态"。要看崩溃瞬间的原始状态，先复制一份目录再查。
+    """
+    import json as _json
+
+    from .integrity import check_open_database, render
+
+    path = Path(args.path)
+    if not path.exists():
+        print(f"数据目录不存在：{path}")
+        return 2
+    try:
+        # 检查本身不写库（只开一个只读事务），但**打开目录会跑崩溃恢复**——
+        # 那是与正常启动一致的行为，也正因为如此，检查覆盖的是"恢复之后"的状态。
+        db = Database(path, pool_size=int(args.pool_size), read_only=True)
+    except LumenError as exc:
+        print(f"打不开数据目录：{exc}")
+        return 2
+    try:
+        report = check_open_database(db, path=str(path))
+    finally:
+        db.close()
+    if args.json:
+        print(_json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(render(report))
+    return 0 if report.ok else 1
+
+
 def cmd_storage(args: argparse.Namespace) -> int:
     """``lumendb storage``：不写 SQL 也能看空间账与下一步建议。"""
     import json as _json
@@ -429,6 +463,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 重新加入集群：不与上面三个共用 --fence-path / --node-id / --read-only
     # （重建之后本来就是一个只读副本，fence 由新主库持有）。
+    p = sub.add_parser(
+        "check", help="数据目录完整性检查（崩溃后跑一遍：B+树/索引/外键/空闲表/账本）"
+    )
+    p.add_argument("--path", type=Path, default=Path("lumendb_data"), help="数据目录")
+    p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
+    p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
+    p.set_defaults(handler=cmd_check)
+
     p = sub.add_parser(
         "storage", help="看空间账：文件页数、空闲/尾页、目录版本账与建议"
     )

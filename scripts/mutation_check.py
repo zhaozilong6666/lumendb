@@ -42,6 +42,17 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="完整性检查不再查索引↔堆一致",
+        file="lumendb/integrity.py",
+        original="                    if not found:",
+        mutated="                    if False:  # mutation: 不报索引缺失",
+        target="tests/unit/test_integrity.py::test_missing_index_entry_is_reported",
+        why=(
+            "检查器最怕的不是漏查，而是**永远报干净**——那比没有更糟，因为它给了"
+            "虚假保证。这条变异把'索引里查不到这一行'的分支关掉，用例必须红。"
+        ),
+    ),
+    Mutation(
         label="WAL 规则失效（页先落盘、日志不刷）",
         file="lumendb/storage/bufferpool.py",
         # 注意是 _apply_wal_rule（淘汰路径），不是 flush_page——实测工作负载里

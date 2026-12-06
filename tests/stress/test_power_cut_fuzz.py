@@ -30,6 +30,7 @@ import pytest
 
 from lumendb.engine.database import Database
 from lumendb.errors import TableNotFoundError
+from lumendb.integrity import check_open_database
 
 from tests.crash.power_cut import PowerCut, PowerCutController, detach
 
@@ -174,6 +175,27 @@ def _run_workload(path, seed: int, cut_at: int | None, fraction: float):
     return model, False, total
 
 
+def _assert_structurally_sound(path) -> None:
+    """掉电恢复之后，除了"行对得上"，结构也必须干净。
+
+    行级等式只说明**这张表**的数据对；它盖不住"页链断在中间""索引漏了一条"
+    "空闲表把活页登记成可复用"——这些能在库"看起来正常"的情况下潜伏很久，
+    直到某次分配写到那块空间上。所以每一次掉电恢复都跑一遍完整性检查。
+    """
+    db = Database(path)
+    try:
+        report = check_open_database(db, path=str(path))
+    finally:
+        db.close()
+    if not report.ok:
+        detail = " ；".join(
+            f"[{f.code}] {f.detail}" for f in report.findings[:8]
+        )
+        raise AssertionError(
+            f"掉电恢复后结构损坏（{len(report.findings)} 处）：{detail}"
+        )
+
+
 def _read(path) -> tuple[dict[int, str], dict[int, int]]:
     """读回两张表；表**可能合法地不存在**（断电点落在 CREATE TABLE 之前）。
 
@@ -236,6 +258,7 @@ def test_power_cut_at_any_fsync_matches_returned_commits(tmp_path, seed):
             assert not dangling, (
                 f"seed={seed} cut_at={cut_at}：掉电后出现悬空外键 {dangling}"
             )
+            _assert_structurally_sound(path)
             # 再开一次必须完全一样：恢复是幂等的
             p2, c2 = _read(path)
             assert (p2, c2) == (p, c), (
@@ -252,6 +275,7 @@ def test_torn_wal_tail_is_truncated_not_trusted(tmp_path):
     assert cut
     p, c = _read(path)
     assert p == model.p and c == model.c
+    _assert_structurally_sound(path)
     # 撕裂之后还能继续用这个库写（说明不是"读到哪儿算哪儿"）
     db = Database(path)
     try:
@@ -286,6 +310,7 @@ def test_uncommitted_dirty_pages_never_survive_power_cut(tmp_path):
             db.execute_one(f"INSERT INTO t VALUES ({i}, '{payload}')")
         detach(db, controller)
 
+    _assert_structurally_sound(path)
     db = Database(path)
     try:
         rows = db.execute_one("SELECT id FROM t").rows
