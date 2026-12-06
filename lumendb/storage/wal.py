@@ -257,6 +257,12 @@ class WAL:
             return self._next_lsn
 
     @property
+    def pending_bytes(self) -> int:
+        """还没 fsync 的记录字节数（异步提交用它做内存背压）。"""
+        with self._lock:
+            return len(self._pending)
+
+    @property
     def durable_lsn(self) -> int:
         """已经落盘的最后一条记录的 lsn（0 表示日志为空）。"""
         with self._lock:

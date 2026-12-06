@@ -37,6 +37,11 @@ _log = logging.getLogger(__name__)
 
 #: 事务号预留块大小。崩溃后重启时，下一个 xid 从这个块的边界继续，
 #: 保证不会复用已经写进记录头的事务号。
+#: 异步提交下"还没 fsync 的 WAL 字节数"上限。超过它就当场同步刷一次：
+#: 一旦 fsync 因为磁盘卡顿/网络盘抖动变慢，提交速率 × 卡顿时长会把内存撑爆。
+#: 用一个上限把"无界内存"换成"偶发的一次同步延迟"，这是唯一可接受的退路。
+ASYNC_COMMIT_MAX_PENDING_BYTES = 8 * 1024 * 1024
+
 XID_RESERVE_BLOCK = 1024
 
 #: 事务结局表保留的最近条目数。见 ``TransactionManager._prune_states``。
@@ -183,8 +188,9 @@ class TransactionManager:
         self._flush_cv = threading.Condition()
         self._flush_wanted = False
         self._flusher_stop = False
-        #: 最后一次成功 fsync 覆盖到的 LSN。异步提交下只有它代表"真的落盘"。
-        self._durable_lsn = 0
+        #: 异步提交的待刷盘字节上限（背压）。超过它就当场同步刷一次，
+        #: 把"fsync 卡住 → 内存无界增长"换成"多花一次延迟"。
+        self._async_max_pending_bytes = ASYNC_COMMIT_MAX_PENDING_BYTES
         self._lock = threading.RLock()
         self._states: dict[int, TxnState] = {}
         #: 已提交事务的 COMMIT 记录 LSN。只保留当前 WAL 窗口（进程内新增 +
@@ -285,7 +291,9 @@ class TransactionManager:
                         f"事务 {txn.xid} 提交失败：WAL 刷盘错误"
                     ) from self._commit_error
                 self._mark_committed(txn)
+                # 背压：待刷盘字节超过上限就当场同步刷一次，不让内存无界增长。
                 needs_flush = True
+                backpressure = self._wal.pending_bytes > self._async_max_pending_bytes
             else:
                 needs_flush = False
                 self._commit_queue.append((txn, txn.last_lsn))
@@ -294,7 +302,10 @@ class TransactionManager:
                     self._commit_leader = True
 
         if needs_flush:
-            self._request_flush()
+            if backpressure:
+                self.flush_now()
+            else:
+                self._request_flush()
             self._await_majority(txn)
             return
         if follower:
@@ -336,21 +347,27 @@ class TransactionManager:
 
     @property
     def durable_lsn(self) -> int:
-        """最后一次成功 fsync 覆盖到的 LSN。
+        """已经 fsync 覆盖到的最后一条记录的 LSN（0 表示日志为空）。
 
         同步提交下它总是赶上已提交事务；异步提交下它可能落后最后几个提交——
-        掉电会丢掉这些。运维/测试要判“真的落盘”就只看它，不要看 "
+        掉电会丢掉这些。运维/测试要判“真的落盘”就只看它，不要看
         ``last_lsn``。
+
+        [Review-Fix] 这里直接问 WAL，而不是在刷盘线程里自己维护一份。原因是
+        还有**第二条**能把日志变持久的路径：``BufferPool.flush_page`` 在任何
+        脏页落盘前调 ``wal.flush_upto(page_lsn)``。自己维护的那份看不见它，
+        会长期低报（保守但误导），运维照它排查会以为数据没落盘。
         """
-        with self._lock:
-            return self._durable_lsn
+        return self._wal.durable_lsn
 
     def flush_now(self) -> int:
         """立即刷 WAL 并返回 durable_lsn（异步提交下幂等）。"""
-        durable = self._wal.flush()
-        with self._lock:
-            self._durable_lsn = durable
-        return durable
+        return self._wal.flush()
+
+    @property
+    def pending_wal_bytes(self) -> int:
+        """还没 fsync 的 WAL 字节数（异步提交下用来做内存背压）。"""
+        return self._wal.pending_bytes
 
     def _request_flush(self) -> None:
         """叫醒后台刷盘线程（可能没有：第一次提交时才创建）。"""
@@ -382,13 +399,12 @@ class TransactionManager:
                     return
                 self._flush_wanted = False
             try:
-                durable = self._wal.flush()
+                self._wal.flush()
             except BaseException as exc:
                 with self._lock:
                     self._commit_error = exc
                 continue
             with self._lock:
-                self._durable_lsn = durable
                 self._commit_error = None
             if self._async_interval:
                 time.sleep(self._async_interval)

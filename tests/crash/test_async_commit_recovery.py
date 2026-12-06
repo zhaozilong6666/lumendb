@@ -152,12 +152,20 @@ def _ids(db: Database) -> list[int]:
 
 
 def test_default_is_synchronous(tmp_path):
-    """默认关着：不需要任何新语义，`durable_lsn` 也永远是 0（没有异步刷盘）。"""
-    db = Database(tmp_path / "db")
+    """默认关着：每条提交返回时，它的 COMMIT 记录已经 fsync。
+
+    判据是 ``durable_lsn`` 追上最后一条提交的 LSN——而不是"某本内部计数器等于 0"。
+    后者会把实现细节写成契约，实现一改测试就假红。
+    """
+    db = Database(tmp_path / "db", checkpoint_wal_bytes=0)
     try:
         db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
-        db.execute_one("INSERT INTO t VALUES (1)")
-        assert db.txns.durable_lsn == 0
+        for i in range(5):
+            db.execute_one(f"INSERT INTO t VALUES ({i})")
+            committed = db.txns.commit_log()[-1][1]
+            assert db.txns.durable_lsn >= committed, (
+                "同步提交必须是「返回即落盘」"
+            )
     finally:
         db.close()
 
@@ -272,5 +280,109 @@ def test_close_flushes_async_commits(tmp_path):
     reopened = Database(path)
     try:
         assert len(_ids(reopened)) == 25
+    finally:
+        reopened.close()
+
+
+# ---------------------------------------------------------------------------
+# 背压与并发：异步提交不能把"fsync 卡了"变成"内存爆了"
+# ---------------------------------------------------------------------------
+
+
+def test_pending_bytes_is_visible_and_bounded(tmp_path, monkeypatch):
+    """超过待刷盘字节上限时当场同步刷一次，把无界内存换成一次延迟。"""
+    db = Database(tmp_path / "db", async_commit_interval_ms=10_000, checkpoint_wal_bytes=0)
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        # 把上限压到很小：一条记录就超。
+        db.txns._async_max_pending_bytes = 32
+        before = db.txns.durable_lsn
+        for i in range(20):
+            db.execute_one(f"INSERT INTO t VALUES ({i})")
+        # 背压生效：不等 10s 的窗口，日志已经被刷下去了。
+        assert db.txns.durable_lsn > before
+        assert db.txns.pending_wal_bytes <= 32, "背压之后不该还积着超过上限的字节"
+    finally:
+        db.close()
+
+
+def test_durable_lsn_tracks_page_eviction(tmp_path):
+    """缓冲池刷页会顺手把日志推到 page_lsn；durable_lsn 必须如实反映。
+
+    这条守的是口径：如果自己维护一份 durable_lsn，就会漏掉
+    ``BufferPool.flush_page``（它调 wal.flush_upto）这条路径，长期低报。
+    """
+    db = Database(
+        tmp_path / "db", async_commit_interval_ms=10_000, checkpoint_wal_bytes=0
+    )
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        for i in range(10):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, 'x')")
+        committed_lsn = db.txns.current.last_lsn if db.txns.current else 0
+        assert db.txns.durable_lsn <= committed_lsn
+        db.checkpoint()  # 刷所有脏页 → 顺带把日志刷到 page_lsn
+        assert db.txns.durable_lsn >= committed_lsn, (
+            "checkpoint 之后日志必然已经覆盖到最后一个提交"
+        )
+    finally:
+        db.close()
+
+
+def test_concurrent_async_commits_survive_power_cut(power_cut):
+    """并发写 + 异步提交 + 掉电：存活集合仍须是每个会话的前缀，且库可用。
+
+    单线程的掉电用例盖不到并发路径：多个线程同时 ``commit()``、同时触发后台
+    刷盘、并且可能在别的线程刷页时被迫 ``flush_upto``。这里让四个会话各写一段
+    不相交的键区间，掉电后逐个区间检查前缀性。
+    """
+    import threading
+
+    from lumendb.server.pgwire import PGWireServer, Session
+    from lumendb.sql.parser import parse_sql
+
+    cut, root = power_cut
+    db = Database(
+        root, async_commit_interval_ms=10_000, checkpoint_wal_bytes=0,
+        concurrent_dml=True,
+    )
+    db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    server = PGWireServer(db)
+    stmt = parse_sql("INSERT INTO t VALUES ($1, 'x')")[0]
+    per_thread = 25
+    threads = 4
+    errors: list[str] = []
+
+    def work(index: int) -> None:
+        session = Session(database=db)
+        try:
+            for k in range(per_thread):
+                server._run_statement(session, stmt, [index * 1000 + k])
+        except BaseException as exc:  # pragma: no cover - 失败时给出证据
+            errors.append(repr(exc))
+
+    workers = [threading.Thread(target=work, args=(i,)) for i in range(threads)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join()
+
+    if errors:
+        db.close()
+        pytest.fail(f"并发写入本身失败了：{errors[:3]}")
+
+    _power_off(db, cut)
+
+    reopened = Database(root)
+    try:
+        ids = sorted(row[0] for row in reopened.execute_one("SELECT id FROM t").rows)
+        # 每个会话的存活前缀必须是自己的前 k 个键。
+        for index in range(threads):
+            mine = [i for i in ids if i // 1000 == index]
+            base = index * 1000
+            assert mine == list(range(base, base + len(mine))), (
+                f"会话 {index} 的存活集合不是前缀：{mine}"
+            )
+        reopened.execute_one("INSERT INTO t VALUES (9999, 'after')")
     finally:
         reopened.close()

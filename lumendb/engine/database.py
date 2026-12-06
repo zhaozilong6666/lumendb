@@ -889,16 +889,16 @@ class Database:
         return True
 
     def _run_locked(self, statement, params: Optional[list[Any]]) -> Result:
-        if self._txn is not None and _contains_as_of(statement):
+        # 一次语句只走一遍 AST：下面两条检查原先各调一次 _contains_as_of，
+        # 每次都要递归遍历整棵树（实测每条语句 18 次函数调用）。
+        has_as_of = _contains_as_of(statement)
+        if self._txn is not None and has_as_of:
             raise NotSupportedError(
                 "AS OF SYSTEM TIME 不能在显式事务内使用",
                 detail="显式事务已有自己的当前快照；混用历史目标与未提交修改会得到无法解释的结果",
                 hint="在 BEGIN 之外单独执行 AS OF SELECT，或者只查当前快照",
             )
-        if (
-            _contains_as_of(statement)
-            and type(statement).__name__ not in _PURE_READ_STATEMENTS
-        ):
+        if has_as_of and type(statement).__name__ not in _PURE_READ_STATEMENTS:
             raise NotSupportedError(
                 "AS OF SYSTEM TIME 只支持只读查询",
                 detail="写语句、DDL 或 SHOW 不能把历史行当作当前输入",
