@@ -169,6 +169,8 @@ except Exception as exc:
 - 有必须先落盘的检查点（比如发版前的迁移），调 `db.txns.flush_now()`；
 - **与同步复制互斥**：`async_commit_interval_ms > 0` 且传了 `commit_barrier` 时
   构造直接 `NotSupportedError`。要"提升不丢已提交"就别开异步提交。
+- **窗口不是内存上限**：待刷盘字节超过 8MiB 时，提交路径会当场同步刷一次
+  （背压）；所以 fsync 卡住时的表现是"偶发的一次长延迟"，不是内存一路涨。
 
 ### 4.3 写语句报 "节点已被提升副本 fence"
 
