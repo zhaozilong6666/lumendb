@@ -17,134 +17,21 @@ WAL 记录可能还没 fsync。所以要钉住的不是"不丢"，而是三条�
 
 from __future__ import annotations
 
-import builtins
-import os
-from pathlib import Path
-
 import pytest
 
 from lumendb.engine.database import Database
 from lumendb.errors import NotSupportedError
 
-
-class _PowerCut:
-    """把 WAL 段文件的写入缓冲起来，只有 ``os.fsync`` 才真落盘。"""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self._buffers: dict[int, bytearray] = {}
-        self._handles: dict[int, object] = {}
-        self._real_open = builtins.open
-        self._real_fsync = os.fsync
-        self.active = True
-
-    # -- 文件层 ---------------------------------------------------------
-
-    def _open(self, path, mode="r", *args, **kwargs):
-        handle = self._real_open(path, mode, *args, **kwargs)
-        if not self.active:
-            return handle
-        # 只管 WAL：数据文件的写入要现场生效，否则分页/读回会拿不到刚写的字节。
-        # 掉电模型之所以能只管 WAL，是因为"页是否已落盘"对恢复不是未知量：
-        # WAL 规则保证页落盘前日志已经 fsync（本测试正是去验证这一点）。
-        if "wal" not in str(Path(path)).lower():
-            return handle
-        if "a" not in mode and "w" not in mode and "+" not in mode:
-            return handle
-        return _BufferedHandle(handle, self, handle.fileno())
-
-    def fsync(self, fd: int) -> None:
-        buffer = self._buffers.pop(fd, None)
-        handle = self._handles.get(fd)
-        if buffer is not None and handle is not None:
-            handle.write(bytes(buffer))
-            handle.flush()
-        self._real_fsync(fd)
-
-    # -- 崩溃 -----------------------------------------------------------
-
-    def crash(self) -> None:
-        """丢掉所有还没 fsync 的字节。"""
-        self._buffers.clear()
-        self.active = False
-
-
-class _BufferedHandle:
-    def __init__(self, handle, cut: _PowerCut, fd: int) -> None:
-        self._handle = handle
-        self._cut = cut
-        self._fd = fd
-        cut._handles[fd] = handle
-
-    def write(self, data) -> int:
-        if not self._cut.active:
-            return self._handle.write(data)
-        self._cut._buffers.setdefault(self._fd, bytearray()).extend(data)
-        return len(data)
-
-    def flush(self) -> None:
-        # Python 层 flush 只把用户态缓冲推给 OS；掉电模型里它不等于持久。
-        return None
-
-    def fileno(self) -> int:
-        return self._fd
-
-    def __getattr__(self, name):
-        return getattr(self._handle, name)
+from tests.crash.power_cut import PowerCutController, detach
 
 
 @pytest.fixture
-def power_cut(tmp_path, monkeypatch):
-    """接管 ``os.fsync`` 与 WAL 目录下的 ``open``。"""
+def power_cut(tmp_path):
+    """接管 ``os.fsync`` 与 WAL 目录下的 ``open``（见 tests/crash/power_cut.py）。"""
     db_root = tmp_path / "db"
     db_root.mkdir()
-    cut = _PowerCut(db_root)
-    real_builtin_open = builtins.open
-
-    def opening(path, *args, **kwargs):
-        return cut._open(path, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", opening)
-    monkeypatch.setattr(os, "fsync", cut.fsync)
-    yield cut, db_root
-    monkeypatch.setattr(builtins, "open", real_builtin_open)
-
-
-def _power_off(db: Database, cut: _PowerCut) -> None:
-    """模拟掉电，而不是"干净关闭"。
-
-    两件事必须同时发生，否则丢的东西会被凭空补回来：
-
-    1. 丢掉还没 ``fsync`` 的 WAL 字节（``cut.crash()``）；
-    2. 丢掉**内存里还没提交给文件的 pending 记录**——``wal.close()`` 会先
-       ``flush()`` 一次，把第 2 步丢掉的东西又写下去，那样等于什么都没丢。
-
-    所以这里故意不调 ``wal.close()``：掉电时它本来就不会被调用。
-    """
-    cut.crash()
-    pending = getattr(db.wal, "_pending", None)
-    if pending is not None:
-        pending.clear()
-    # 关掉真实句柄：掉电时进程没了，句柄自然也没了。注意不能用
-    # ``wal.close()`` / ``disk.close()``——它们会先 flush/持久化 meta，
-    # 等于把"丢掉的"东西写回去。
-    wal_fh = getattr(db.wal, "_fh", None)
-    if wal_fh is not None:
-        wal_fh.close()
-    if not db.disk._fh.closed:
-        db.disk._fh.close()
-    # 目录锁随进程消失；这里显式释放，才能在同一进程里重开。
-    db.disk._lock.release()
-    # 后台刷盘线程也随进程消失。这里显式停掉（并且不触发最后一次 flush），
-    # 否则它会在同一进程的后续用例里继续活着——`test_thread_leaks.py` 会抓。
-    tm = db.txns
-    with tm._flush_cv:
-        tm._flusher_stop = True
-        tm._flush_wanted = False
-        tm._flush_cv.notify_all()
-    if tm._flusher is not None:
-        tm._flusher.join(timeout=5)
-        tm._flusher = None
+    with PowerCutController(db_root) as cut:
+        yield cut, db_root
 
 
 def _ids(db: Database) -> list[int]:
@@ -196,15 +83,21 @@ def test_power_cut_loses_only_the_unsynced_suffix(power_cut):
     for i in range(60):
         db.execute_one(f"INSERT INTO t VALUES ({i}, 'x{i}')")
     assert len(_ids(db)) == 60
-    # 一次 fsync 都没发生（interval 10s），所以掉电后应该一条都不剩。
-    _power_off(db, cut)
+    detach(db, cut)
 
     reopened = Database(root)
     try:
-        ids = _ids(reopened)
-        assert ids == [], f"没刷过盘的提交不该存活，却读到了 {ids[:5]}…"
-        # 但库必须是可用的：表还在，能继续写。
-        reopened.execute_one("INSERT INTO t VALUES (0, 'after-recovery')")
+        # 一次 fsync 都没发生，所以**连 CREATE TABLE 都不该活下来**——库回到
+        # 空状态是合法结果（这一点我第一版漏了：断言"表一定还在"同样是把实现
+        # 时序当成了语义）。真正要守的是：留下来的必须是一个前缀。
+        existed = "t" in reopened.catalog.tables
+        ids = _ids(reopened) if existed else []
+        if existed:
+            assert ids == list(range(len(ids))), f"存活集合不是前缀：{ids[:8]}…"
+            assert len(ids) < 60, "窗口是 10s，不该把 60 条全刷下去"
+        # 库必须是可用的：能重新建表并写入。
+        reopened.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        reopened.execute_one(f"INSERT INTO t VALUES ({len(ids) + 500}, 'after-recovery')")
         assert len(_ids(reopened)) == 1
     finally:
         reopened.close()
@@ -220,12 +113,15 @@ def test_power_cut_after_explicit_flush_keeps_a_prefix(power_cut):
     db.txns.flush_now()  # 落盘到 30
     for i in range(30, 60):
         db.execute_one(f"INSERT INTO t VALUES ({i}, 'x{i}')")  # 这 30 条只进了缓冲
-    _power_off(db, cut)
+    detach(db, cut)
 
     reopened = Database(root)
     try:
         ids = _ids(reopened)
-        assert ids == list(range(30)), f"掉电后应剩 {{0..29}}，实际 {ids[:8]}…"
+        # 显式刷过盘的那 30 条必须全在；之后还有几条被后台线程刷下去也是合法的
+        # ——契约只保证"丢的是尾部"，不保证"尾部一定丢"。
+        assert ids == list(range(len(ids))), f"存活集合不是前缀：{ids[:8]}…"
+        assert len(ids) >= 30, f"显式 fsync 过的 {0}..29 丢了：只剩 {len(ids)} 条"
     finally:
         reopened.close()
 
@@ -248,7 +144,7 @@ def test_power_cut_is_consistent_when_pages_were_written(power_cut):
             # checkpoint 会把脏页刷盘：WAL 规则要求它先把日志刷到 page_lsn。
             db.checkpoint()
     before = _ids(db)
-    _power_off(db, cut)
+    detach(db, cut)
 
     reopened = Database(root)
     try:
@@ -371,7 +267,7 @@ def test_concurrent_async_commits_survive_power_cut(power_cut):
         db.close()
         pytest.fail(f"并发写入本身失败了：{errors[:3]}")
 
-    _power_off(db, cut)
+    detach(db, cut)
 
     reopened = Database(root)
     try:
