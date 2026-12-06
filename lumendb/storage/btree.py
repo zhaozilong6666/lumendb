@@ -61,6 +61,13 @@ MIN_RID = (0, 0)
 MAX_RID = (2**31 - 1, 2**31 - 1)
 
 
+#: ``_diff_ranges`` 的扫描块大小。必须 ≥ 8：合并规则是"间隔 < 8 字节就当连续"，
+#: 所以一整块相同（≥8 字节）的区间永远不可能被合并跨越，可以整块跳过。
+#: 试过再加一层 512 字节粗筛（隔离测 17.3µs vs 29.3µs），但端到端落不进墙钟
+#: （A/B 三轮在噪声内），所以**不加**——多一层嵌套换不来可测收益。
+_DIFF_BLOCK = 32
+
+
 def _diff_ranges(old: bytes, new: bytes) -> list[tuple[int, int]]:
     """返回若干互不相连的 ``[first, last)`` 变化区间。
 
@@ -68,30 +75,54 @@ def _diff_ranges(old: bytes, new: bytes) -> list[tuple[int, int]]:
     可能同时变化，中间夹着成片未变化的空闲区。按“变化游程 + 间隔”拆成
     多条，比把中间零区一起写进 WAL 更省空间；间隔小于 8 字节时合并，
     避免一条插入产生过多小记录。
+
+    [Review-Fix] 旧实现逐字节扫满整页（4096 次 Python 级比较 + 回看循环），
+    实测每条 INSERT 吃掉 **0.36ms**，占非 fsync CPU 的三分之一。现按 32 字节
+    块用 C 层切片比较跳过整块相同区，只在真正变化的块内做字节级游程分析；
+    输出与原实现**逐字节等价**（见 ``tests/unit/test_page_diff.py`` 的
+    随机对拍）。
     """
     size = len(old)
+    if size == 0 or old == new:
+        return []
+    if len(new) != size:
+        # 页是定长 4096，长度不等只能是调用方 bug；保守起来整页都算变化，
+        # 宁可变大的 WAL 也不要漏写。
+        return [(0, size)]
+
     ranges: list[tuple[int, int]] = []
-    i = 0
-    while i < size:
-        if old[i] == new[i]:
-            i += 1
-            continue
-        start = i
-        end = i + 1
-        i += 1
-        while i < size:
-            if old[i] != new[i]:
-                end = i + 1
+
+    def add(start: int, end: int) -> None:
+        """追加一段变化；与上一段间隔 < 8 字节就合并（与原实现一致）。"""
+        if ranges and start - ranges[-1][1] < 8:
+            if end > ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], end)
+            return
+        ranges.append((start, end))
+
+    def scan(block_start: int, block_end: int) -> None:
+        """在一个已确认有变化的块内做字节级游程分析。"""
+        i = block_start
+        while i < block_end:
+            if old[i] == new[i]:
                 i += 1
                 continue
-            # 向后看一段相同区；短间隔合并，长间隔断开成两条区间。
-            j = i
-            while j < size and old[j] == new[j]:
-                j += 1
-            if j - i >= 8 or j >= size:
-                break
-            i = j
-        ranges.append((start, end))
+            start_i = i
+            end_i = i + 1
+            i += 1
+            while i < block_end and old[i] != new[i]:
+                end_i = i + 1
+                i += 1
+            add(start_i, end_i)
+
+    # 整块部分不用每轮算 min()（一个 4096B 页 128 次），尾巴单独处理。
+    full = size - size % _DIFF_BLOCK
+    for block_start in range(0, full, _DIFF_BLOCK):
+        block_end = block_start + _DIFF_BLOCK
+        if old[block_start:block_end] != new[block_start:block_end]:
+            scan(block_start, block_end)
+    if full < size and old[full:size] != new[full:size]:
+        scan(full, size)
     return ranges
 
 

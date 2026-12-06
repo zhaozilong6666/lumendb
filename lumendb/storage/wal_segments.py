@@ -291,6 +291,12 @@ class SegmentedWAL(WAL):
                 self._size = last_written
             return last_written
 
+    @property
+    def pending_bytes(self) -> int:
+        """还没 fsync 的记录字节数（异步提交用它做内存背压）。"""
+        with self._lock:
+            return sum(len(data) for _, data in self._pending)
+
     def flush_upto(self, lsn: int) -> None:
         """确保所有 lsn <= 目标值的记录都已落盘。
 

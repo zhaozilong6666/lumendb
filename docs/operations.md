@@ -158,6 +158,20 @@ except Exception as exc:
 - 不要当成失败回滚，先 `SELECT` 确认，再决定是否重试（重试要幂等）；
 - 大概率原因：副本掉线 / 心跳循环没跑 / 水位停滞。按 §5 的顺序查。
 
+### 4.2b 开了异步提交后，"掉电丢了几条"怎么看
+
+`--async-commit-ms N`（或 `Database(async_commit_interval_ms=N)`）是把持久性换成
+吞吐：`COMMIT` 返回时事务**已经可见**，但它的 WAL 记录可能最多 N 毫秒之后才 fsync。
+
+- **这不是故障**，是配置：掉电会丢掉"最后一次刷盘之后"的事务，且只丢尾部；
+- 想确认某一刻"到底哪些是真落盘的"，看 `db.txns.durable_lsn`（最后一次成功
+  fsync 覆盖到的 LSN），不要看 `last_lsn`；
+- 有必须先落盘的检查点（比如发版前的迁移），调 `db.txns.flush_now()`；
+- **与同步复制互斥**：`async_commit_interval_ms > 0` 且传了 `commit_barrier` 时
+  构造直接 `NotSupportedError`。要"提升不丢已提交"就别开异步提交。
+- **窗口不是内存上限**：待刷盘字节超过 8MiB 时，提交路径会当场同步刷一次
+  （背压）；所以 fsync 卡住时的表现是"偶发的一次长延迟"，不是内存一路涨。
+
 ### 4.3 写语句报 "节点已被提升副本 fence"
 
 旧主库发现了新主的 fence marker。它是**不可自动恢复**的：旧主库必须人工确认
@@ -185,6 +199,36 @@ except Exception as exc:
 
 ---
 
+## 4.9 崩溃/掉电之后：先跑完整性检查
+
+```bash
+python -m lumendb check --path /data/db     # 0=干净 1=有问题 2=打不开
+```
+
+检查本身不写库（只开一个只读事务），但**打开目录会先执行崩溃恢复**（与正常启动
+一致，会写盘）——所以它告诉你的是"重启之后你会看到什么"，不是崩溃瞬间的原始字节。
+要留证据，先把目录复制一份。它在报告里指名道姓：哪张表、哪个索引、哪一行。**先跑它再决定要不要让业务连上来**——行数对得上不代表页链没断、索引没漏、
+空闲表没把活页登记成可复用。
+
+报告里出现 `index.entry_missing` 的同时又出现 `fk.dangling`，通常意味着"有代码
+路径绕过了执行器写堆"（例如迁移脚本直接写页），而不是崩溃恢复出错：恢复只会
+把库带回某个已提交前缀。
+
+除数据层外，它还查**目录自己**有没有断（`--deep` 会把版本窗口里每一版目录负载
+都解压一遍）：
+
+| 代码 | 含义 |
+|---|---|
+| `catalog.root_range` | 目录根、表 `root_page`/`last_page`、索引 `root_page` 越界 |
+| `catalog.version_order` | 版本窗口里版本号不是严格递减 |
+| `catalog.version_link` | 某版 `previous_root` 与下一版根页对不上 |
+| `catalog.version_page` | 目录链里的页号越界或链读不出来 |
+| `catalog.version_shared_page` | 两个版本的目录链共用同一个页 |
+| `catalog.payload` | 目录负载解不出来（默认只解当前版，`--deep` 解整窗） |
+
+`catalog.version_shared_page` 与 `freelist.live_page` 一样属于"继续写就可能把旧
+内容盖到在用页上"：先备份目录，再决定是 `VACUUM` 修复还是从副本重建。
+
 ## 5. 排障顺序（水位为什么不前进）
 
 1. 对每个仲裁节点调 `QuorumClient.status(host, port)`：
@@ -198,37 +242,7 @@ except Exception as exc:
 
 ---
 
-## 6. 单机结构自检（`lumendb check`）
-
-复制层的排障看水位，单机层的排障看结构。`lumendb check` 以只读方式打开数据
-目录，检查五件事，写完不动文件：
-
-| 检查项 | 内容 | 常见失败码 |
-|---|---|---|
-| `file` | 文件页数、page 0 里的目录根页是否在范围内 | `file.empty`、`catalog.root` |
-| `catalog-chain` | 版本窗口里版本号严格递减、`previous_root` 与下一版对得上、链内页号在范围内、不同版本不共用页 | `catalog.version.order` / `link` / `page` / `shared_page` |
-| `catalog-payload` | 负载能不能解出来（默认只解当前版，`--deep` 解整窗） | `catalog.payload` |
-| `table-roots` | 每张表/每个索引的 `root_page`、`last_page` 要么是 `INVALID_PAGE_ID`，要么在文件范围内 | `table.page`、`index.page` |
-| `free-list` | 空闲页不越界、不重复，且不与目录链、表/索引根页重叠 | `free.range` / `duplicate` / `catalog` / `live` |
-
-```bash
-python -m lumendb check --path lumendb_data            # 人读
-python -m lumendb check --path lumendb_data --json     # 脚本读（失败也返回报告）
-python -m lumendb check --path lumendb_data --deep     # 解整窗负载，查压缩页损坏
-```
-
-退出码：`0` 通过、`1` 有失败项、`2` 目录不存在或打不开。默认路径只读链头与
-空闲表，一千张表、一千版目录的库约 0.6s；`--deep` 会把窗口里每一版负载都
-解压，代价与版本数×表数成正比。
-
-看到失败码先别写库：`free.live` 说明空闲表里有页仍被表/索引当根页用，
-`catalog.version.shared_page` 说明两版目录链共用页（裁剪或搬迁发重过页），
-两者继续写都可能把旧内容盖到在用页上。先 `lumendb storage` 看空间账、
-备份目录，再决定是 `VACUUM` 修复还是从副本重建。
-
----
-
-## 7. 已知限制（交付时必须说明）
+## 6. 已知限制（交付时必须说明）
 
 | 限制 | 影响 | 缓解 |
 |---|---|---|
@@ -239,4 +253,6 @@ python -m lumendb check --path lumendb_data --deep     # 解整窗负载，查�
 | 旧 WAL 记录没有 CRC | 升级前写入的历史记录仍可能把介质位翻转当成合法记录 | 新写入记录自带 CRC32；完整记录校验失败会拒绝恢复而不是静默截尾 |
 | 基准备份是全量拷贝 | 大库首次同步慢 | 页级增量备份（`rebase_from_server`） |
 | witness 节点没有数据水位 | 只投票不带数据的 witness 没听过 leader 心跳时，`last_lsn=0`，会把票投给第一个候选——如果那是落后候选，它会带着旧数据当选；witness 的 `match_lsn` 恒为 0，**不计入**"多数派真正持有"的提交水位（`verified_commit_lsn` 只用 `match_lsn` 算，心跳与投票都如此） | witness 加入前必须让 leader 心跳先广播一轮水位；候选提升闸门 `candidate_lsn >= quorum_commit_lsn` 依赖心跳推进过的水位，水位为 0 的全新集群不受此限制 |
+| 异步提交会丢最后 N 毫秒的已确认事务 | 掉电/RST 后这些事务消失（客户端已经拿到 COMMIT OK）；一致性不受影响，恢复结果一定是提交顺序的前缀 | 默认关闭；对持久性敏感就设 `async_commit_interval_ms=0`；与 `sync_replication` 互斥（构造期拒绝） |
+| 异步提交 + 流式复制：副本可能比主库"更durable" | 主库流出去的是 WAL 缓冲而不只是已 fsync 的部分，所以故障切换后新主可能持有旧主本地已丢的提交（数据变多而非变少，一致性不受影响） | 把异步提交只用在单机/可丢窗口部署；需要"提升不丢已提交"就保持 `async_commit_interval_ms=0` 并开 `sync_replication`（两者构造期互斥） |
 | 旧主库重启后双写 | 旧主库进程重启、裸 `Database(path)` 打开时不知道 fence/租约 marker 的存在，恢复写入即成双主 | 重启时必须带 `fence_path`/`lease_path`（打开即检；租约场景旧主库还要重新 `acquire` 才能恢复写） |

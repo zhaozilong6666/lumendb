@@ -54,8 +54,9 @@ def _insert_session(
         latencies.append(time.perf_counter() - started)
 
 
-def run_serial(path: Path, rows: int) -> dict:
-    db = Database(path, checkpoint_wal_bytes=0)
+def run_serial(path: Path, rows: int, *, async_commit_ms: int = 0) -> dict:
+    db = Database(path, checkpoint_wal_bytes=0,
+                  async_commit_interval_ms=async_commit_ms)
     counter = _count_flushes(db)
     try:
         started = time.perf_counter()
@@ -153,6 +154,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rows", type=int, default=2000)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--async-commit-ms", type=int, default=0,
+        help="异步提交窗口（0=每次提交都 fsync；>0 只测这一档）",
+    )
     args = parser.parse_args(argv)
 
     for round_index in range(args.repeat):
@@ -160,6 +165,14 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="bench-conc-") as tmp:
             root = Path(tmp)
             _report("serial（单线程）", run_serial(_prepare(root / "a"), args.rows))
+        if args.async_commit_ms > 0:
+            with tempfile.TemporaryDirectory(prefix="bench-conc-") as tmp:
+                root = Path(tmp)
+                _report(
+                    f"serial+async({args.async_commit_ms}ms)",
+                    run_serial(_prepare(root / "d"), args.rows,
+                               async_commit_ms=args.async_commit_ms),
+                )
         with tempfile.TemporaryDirectory(prefix="bench-conc-") as tmp:
             root = Path(tmp)
             _report(

@@ -42,6 +42,48 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="完整性检查不再查索引↔堆一致",
+        file="lumendb/integrity.py",
+        original="                    if not found:",
+        mutated="                    if False:  # mutation: 不报索引缺失",
+        target="tests/unit/test_integrity.py::test_missing_index_entry_is_reported",
+        why=(
+            "检查器最怕的不是漏查，而是**永远报干净**——那比没有更糟，因为它给了"
+            "虚假保证。这条变异把'索引里查不到这一行'的分支关掉，用例必须红。"
+        ),
+    ),
+    Mutation(
+        label="WAL 规则失效（页先落盘、日志不刷）",
+        file="lumendb/storage/bufferpool.py",
+        # 注意是 _apply_wal_rule（淘汰路径），不是 flush_page——实测工作负载里
+        # flush_page 一次都不走，淘汰走的是这里。打错地方等于没测。
+        original="            self._wal.flush_upto(page.page_lsn)",
+        mutated="            pass  # mutation: 淘汰页落盘前不刷日志",
+        target=(
+            "tests/stress/test_power_cut_fuzz.py"
+            "::test_uncommitted_dirty_pages_never_survive_power_cut"
+        ),
+        why=(
+            "这是整个崩溃恢复的支点：页可以比日志新，但磁盘上的页不能比**持久化**"
+            "的日志新。去掉它，未提交的脏页会带着一个日志里没有的 pageLSN 落盘，"
+            "恢复既 redo 不了也 undo 不了——未提交的行就活了。"
+            "（模糊测试抓不住这条：它要恰好撞上页淘汰窗口，所以改用定向用例。）"
+        ),
+    ),
+    Mutation(
+        label="页 diff 退化成逐字节扫满整页",
+        file="lumendb/storage/btree.py",
+        original="_DIFF_BLOCK = 32",
+        mutated="_DIFF_BLOCK = 1  # mutation: 回到逐字节扫描",
+        target="tests/unit/test_page_diff.py::test_large_equal_page_is_cheap",
+        why=(
+            "块级扫描是这条函数的全部性能来源：块大小退到 1，输出仍然逐字节等价"
+            "（对拍用例照旧全绿），但每次页写会重新扫满 4096 字节——改造前实测"
+            "0.36ms/次，占单条 INSERT 非 fsync CPU 的三分之一。"
+            "这条变异守的是**性能不变量**：等价性有对拍守着，变慢只能靠这条抓。"
+        ),
+    ),
+    Mutation(
         label="键锁失效",
         file="lumendb/engine/executor.py",
         original="            self._lock_key(table, idx, key, txn)",
@@ -176,6 +218,14 @@ def _run_mutation(mutation: Mutation, workdir: pathlib.Path) -> bool:
         return False
     if survived:
         print(f"[{mutation.label}] ✗ 变异后用例仍然通过：护栏没守住。{mutation.why}")
+        # 三种可能，按被踩到的频率排序——第三种我这一轮踩了三次：
+        # ① 目标用例没覆盖这条护栏；② 护栏本来冗余（该记 expected="pass"）；
+        # ③ **变异打在压根没被执行的代码上**（例如淘汰路径走 _apply_wal_rule
+        #    而不是 flush_page）。清单只校验"片段还在源码里"，校验不了"这行会被跑到"。
+        print(
+            "    先别急着改测试：确认这条变异在目标用例里**真的被执行**。"
+            "片段存在 ≠ 代码路径被走到。"
+        )
         tail = (result.stdout or "").strip().splitlines()[-3:]
         for line in tail:
             print(f"    {line}")
