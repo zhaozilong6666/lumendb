@@ -63,6 +63,8 @@ MAX_RID = (2**31 - 1, 2**31 - 1)
 
 #: ``_diff_ranges`` 的扫描块大小。必须 ≥ 8：合并规则是"间隔 < 8 字节就当连续"，
 #: 所以一整块相同（≥8 字节）的区间永远不可能被合并跨越，可以整块跳过。
+#: 试过再加一层 512 字节粗筛（隔离测 17.3µs vs 29.3µs），但端到端落不进墙钟
+#: （A/B 三轮在噪声内），所以**不加**——多一层嵌套换不来可测收益。
 _DIFF_BLOCK = 32
 
 
@@ -98,25 +100,29 @@ def _diff_ranges(old: bytes, new: bytes) -> list[tuple[int, int]]:
             return
         ranges.append((start, end))
 
-    for block_start in range(0, size, _DIFF_BLOCK):
-        block_end = min(block_start + _DIFF_BLOCK, size)
-        if old[block_start:block_end] == new[block_start:block_end]:
-            continue  # C 层比较，整块相同直接跳过
+    def scan(block_start: int, block_end: int) -> None:
+        """在一个已确认有变化的块内做字节级游程分析。"""
         i = block_start
         while i < block_end:
             if old[i] == new[i]:
                 i += 1
                 continue
-            start = i
-            end = i + 1
+            start_i = i
+            end_i = i + 1
             i += 1
-            while i < block_end:
-                if old[i] != new[i]:
-                    end = i + 1
-                    i += 1
-                    continue
-                break  # 块内遇到相同字节就收尾，间隔判断交给 add()
-            add(start, end)
+            while i < block_end and old[i] != new[i]:
+                end_i = i + 1
+                i += 1
+            add(start_i, end_i)
+
+    # 整块部分不用每轮算 min()（一个 4096B 页 128 次），尾巴单独处理。
+    full = size - size % _DIFF_BLOCK
+    for block_start in range(0, full, _DIFF_BLOCK):
+        block_end = block_start + _DIFF_BLOCK
+        if old[block_start:block_end] != new[block_start:block_end]:
+            scan(block_start, block_end)
+    if full < size and old[full:size] != new[full:size]:
+        scan(full, size)
     return ranges
 
 
