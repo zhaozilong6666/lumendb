@@ -247,8 +247,11 @@ def _count_fsyncs(tmp_path, seed: int) -> int:
 
 
 #: 已知会红的种子：带 VACUUM 的负载在掉电后丢已提交的行（表现为悬空外键）。
-#: 已经排除"掉电模型/事务内 VACUUM/回滚 undo/VACUUM 本身"，但没能收窄到最小
-#: 复现，所以先把这两个种子标出来，其余种子继续覆盖 VACUUM。
+#: 已经排除"掉电模型/事务内 VACUUM/回滚 undo/VACUUM 本身/跨页 compaction"，
+#: 但没能收窄到最小复现，所以先把这两个种子标出来，其余种子继续覆盖 VACUUM。
+#:
+#: 一键重放（失败时会打出模型、实际内容、fsck 发现与堆页链）：
+#:     python scripts/repro_power_cut.py --seed 4 --pages
 KNOWN_BAD_SEEDS = {4, 5}
 
 
