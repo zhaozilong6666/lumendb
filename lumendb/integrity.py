@@ -22,6 +22,8 @@
 | `freelist.bad_entry` | 空闲表里出现非法页号（0 / 越界 / 重复） |
 | `freelist.live_page` | 空闲表把目录根或表根登记成了可复用 |
 | `ledger.not_monotonic` | 提交账本的 LSN 不严格递增或超出 WAL 末尾 |
+| `page.lsn_zero` | 页里有条目却 `pageLSN=0` —— 页级增量备份会整片跳过它 |
+
 | `catalog.version_order` | 版本窗口里版本号不是严格递减 |
 | `catalog.version_link` | 某版的 `previous_root` 与下一版根页对不上 |
 | `catalog.version_page` | 目录链里的页号越界（文件范围之外） |
@@ -50,7 +52,7 @@ from typing import Any, Optional
 
 from .storage.btree import BPlusTree, KeyCodec
 from .storage.heap import HeapFile
-from .storage.page import INVALID_PAGE_ID, Page
+from .storage.page import INVALID_PAGE_ID, Page, PageType
 
 ERROR = "error"
 
@@ -228,6 +230,18 @@ def _check_catalog_chain(db: Any, report: Report, *, deep: bool = False) -> None
             )
 
 
+def _page_bytes(db: Any, page_id: int) -> bytes:
+    """取一页的当前内容：在缓冲池里就用内存里的，否则读磁盘。
+
+    不能一律读磁盘：脏页还没落盘时，磁盘上是旧内容，检查会看到"看起来对"的
+    页而漏掉内存里的问题（反过来也一样）。
+    """
+    frame = getattr(db.bp, "_frames", {}).get(page_id)
+    if frame is not None:
+        return bytes(frame.buf)
+    return db.disk.read_page(page_id)
+
+
 def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Report:
     """在已打开的库上跑完整检查；不写任何东西（只读事务）。
 
@@ -352,6 +366,39 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
             db.txns.commit(txn)
         except Exception:
             db.txns.abort(txn)
+
+    # ---- 5.5 页级 LSN --------------------------------------------------
+    #
+    # 这条检查是从一个真实 bug 反推出来的：B+ 树的整页赋值把 pageLSN 覆盖回旧值，
+    # 索引页的 pageLSN 恒为 0；而页级增量基准备份只传 `pageLSN > base_lsn` 的页，
+    # 于是重建出来的副本"有行、没索引"。测不到这一点的代价是：查询静默少行。
+    report.checks.append("page.lsn")
+    # 只查"有内容却 pageLSN=0"。
+    #
+    # 不查"pageLSN 超出 WAL 末尾"：这个比较**不成立**。checkpoint 会裁掉旧 WAL
+    # 段，掉电后幸存的 WAL 末尾可以低于页里记录的 LSN——那是被裁掉的历史，不是
+    # 错误。第一版加了这条，结果在掉电模糊测试里 12 条假红。宁可少查一条，
+    # 也不要留一条会喊狼来了的检查。
+    for page_id in range(int(db.disk.num_pages)):
+        try:
+            raw = _page_bytes(db, page_id)
+        except Exception as exc:
+            report.add(
+                "catalog.root_unreadable",
+                f"页 {page_id} 读不出来：{type(exc).__name__}: {exc}",
+            )
+            continue
+        page = Page(page_id, raw)
+        page_type = page.page_type
+        lsn = page.page_lsn
+        if page_type in (PageType.HEAP, PageType.BTREE_LEAF, PageType.BTREE_INTERNAL):
+            count = int.from_bytes(raw[2:4], "little")
+            if count > 0 and lsn == 0:
+                report.add(
+                    "page.lsn_zero",
+                    f"页 {page_id}（type={page_type}）有 {count} 个条目，"
+                    "但 pageLSN 是 0：页级增量备份会跳过它，重建后的副本会缺数据",
+                )
 
     # ---- 6. 空闲表 -----------------------------------------------------
     report.checks.append("freelist.bad_entry")

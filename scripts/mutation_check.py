@@ -42,6 +42,18 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="fsck 不再检查 pageLSN 是否推进",
+        file="lumendb/integrity.py",
+        original="            if count > 0 and lsn == 0:",
+        mutated="            if False:  # mutation: 不报 pageLSN 为零",
+        target="tests/unit/test_integrity.py::test_zeroed_page_lsn_is_reported",
+        why=(
+            "索引页 pageLSN 恒为 0 的那个 bug，查询侧完全看不出来（缓冲池内容是对的），"
+            "只有页级增量备份会静默跳过索引页。fsck 必须能抓到它，否则下一次同类"
+            "回归只能靠人去对比主库和副本。"
+        ),
+    ),
+    Mutation(
         label="B+ 树页 pageLSN 不再推进（增量备份跳过索引页）",
         file="lumendb/storage/btree.py",
         original="                page.page_lsn = lsn",

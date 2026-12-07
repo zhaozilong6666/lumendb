@@ -189,3 +189,25 @@ def test_check_on_a_replica_directory_is_clean(tmp_path):
     # 主库目录上的那条界不能被顺手放过
     primary_report = check_database(tmp_path / "primary")
     assert primary_report.ok, [f.detail for f in primary_report.findings]
+
+
+def test_zeroed_page_lsn_is_reported(db):
+    """页里有条目却 ``pageLSN=0``：页级增量备份会整片跳过它。
+
+    这条检查是从一个真实 bug 反推出来的（B+ 树整页赋值把 LSN 覆盖回旧值，
+    索引页 LSN 恒为 0 → 重建后的副本"有行、没索引"）。这里手工把根页 LSN
+    抹成 0，要求检查器指名报出来。
+    """
+    index = db.catalog.get_table("p").indexes["p_pkey"]
+    page = db.bp.fetch_page(index.root_page)
+    try:
+        page.page_lsn = 0
+    finally:
+        db.bp.unpin(index.root_page, dirty=True)
+
+    report = check_open_database(db)
+    assert not report.ok
+    zero = [f for f in report.findings if f.code == "page.lsn_zero"]
+    assert zero, [f.code for f in report.findings]
+    assert str(index.root_page) in zero[0].detail
+    assert "增量备份" in zero[0].detail
