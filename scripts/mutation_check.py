@@ -42,6 +42,21 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="checkpoint 不落盘提交账本（历史读丢删除）",
+        file="lumendb/storage/recovery.py",
+        original="            retained = self._commit_ledger.write(entries)",
+        mutated="            retained = None  # mutation: 账本不落盘",
+        target=(
+            "tests/crash/test_as_of_recovery.py"
+            "::test_history_survives_checkpoint_and_power_cut"
+        ),
+        why=(
+            "checkpoint 会裁掉 WAL，所以「某行在水位之前被删了」这个事实只剩账本记得。"
+            "账本不落盘之后，历史读遇到一个结局不明的 xmax 只能报错或者猜——"
+            "猜错就是复活已删除的行。只删账本写入不改 WAL 截断，才测得出这一条。"
+        ),
+    ),
+    Mutation(
         label="副本先推 marker 后刷页（掉电后永久分叉）",
         file="lumendb/replication/replica.py",
         original="""                    self.db.bp.flush_all()
