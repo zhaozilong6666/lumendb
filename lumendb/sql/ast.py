@@ -698,7 +698,7 @@ class ShowCatalogVersions(Statement):
 
 @dataclass
 class ShowCatalogDiff(Statement):
-    """``SHOW CATALOG DIFF BETWEEN <a> AND <b>``：两版 schema 的差异。
+    """``SHOW CATALOG DIFF BETWEEN <a> AND <b> [AS MIGRATION]``：两版 schema 的差异。
 
     ``None`` 表示 ``HEAD``（当前版本）。只比 DDL 形状：ANALYZE / TRUNCATE /
     REINDEX 改写的页号与统计不算差异。
@@ -706,6 +706,8 @@ class ShowCatalogDiff(Statement):
 
     base_version: Optional[int] = None
     target_version: Optional[int] = None
+    #: ``AS MIGRATION``：输出可执行的迁移语句而不是差异行。
+    as_migration: bool = False
 
 
 @dataclass

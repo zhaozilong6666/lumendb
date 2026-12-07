@@ -416,11 +416,17 @@ SHOW CATALOG VERSIONS [LIMIT n | LIMIT ALL];
                          -- notice）；LIMIT ALL 才要整窗——每行都要解压那一版
                          -- 目录，代价是版本数×表数
                          -- 窗口本身只保留最近 1000 个版本，更老的已裁剪回收
-SHOW CATALOG DIFF BETWEEN <a> AND <b>;
+SHOW CATALOG DIFF BETWEEN <a> AND <b> [AS MIGRATION];
                          -- 两版 schema 的差异：object_kind / object_name /
                          -- change(added|removed|changed) / detail；HEAD 表示当前版
                          -- 只比 DDL 形状：ANALYZE / TRUNCATE / REINDEX 改写的
                          -- 页号与统计不算差异；版本必须在可读窗口内（否则报错）
+                         -- AS MIGRATION：改为输出可执行的迁移语句（单列 statement），
+                         -- 按依赖排序：删视图 → 删约束/索引 → 删列 → 加列 → 改列 →
+                         -- 加约束/索引 → 删表（子表先删）→ 建表（父表先建）→ 视图
+                         -- 只生成解析器支持的 DDL 形态；做不到的输出
+                         -- “-- 需要人工处理：...” 注释，需要复核的输出
+                         -- “-- 需要人工确认：...” 注释（语句已生成）
 SHOW COMMIT LOG [LIMIT n];
                          -- 跨 checkpoint 的持久提交账本；只读
                          -- LIMIT 0 返回空；只保留最近 commit_ledger_max_entries 条

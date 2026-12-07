@@ -344,7 +344,16 @@ class Parser:
                     if not self._match_kw("AND") and not self._match_word("AND"):
                         raise self._error("SHOW CATALOG DIFF BETWEEN <a> 之后期望 AND")
                     target = self._parse_diff_version()
-                    return ShowCatalogDiff(base_version=base, target_version=target)
+                    as_migration = False
+                    if self._match_kw("AS") or self._match_word("AS"):
+                        if not self._match_word("MIGRATION"):
+                            raise self._error("SHOW CATALOG DIFF 的 AS 之后期望 MIGRATION")
+                        as_migration = True
+                    return ShowCatalogDiff(
+                        base_version=base,
+                        target_version=target,
+                        as_migration=as_migration,
+                    )
                 if not self._match_word("VERSIONS"):
                     raise self._error("SHOW CATALOG 之后期望 VERSIONS 或 DIFF")
                 limit = None

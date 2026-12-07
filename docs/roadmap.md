@@ -1086,6 +1086,20 @@ AND <b>` 直接回答“这两版之间 schema 变了什么”。实现放在 `l
 写 200 行逼出驱逐，不做任何 checkpoint 也要求 durable_lsn > 0——这才是
 `flush_page → wal.flush_upto` 那条路径的直接证据。
 
+2026-12-07 迁移脚本生成（`SHOW CATALOG DIFF ... AS MIGRATION`）：把两版差异直接
+渲染成可执行 DDL。实现放在 `lumendb/catalog/migration.py`，取向是「宁可少做、
+不可做错」——只生成解析器确实支持的语句形态，主键属性变化、需要 USING 的类型
+转换、带列级动作的外键一律输出 `-- 需要人工处理` 注释，类型转换额外给
+`-- 需要人工确认` 提示，绝不猜语法。顺序按依赖排：删视图 → 删约束/索引 → 删列 →
+加列 → 改列 → 加约束/索引 → 删表（子表先删）→ 建表（父表先建）→ 重建视图。
+CHECK 与视图定义在 catalog 里存的是 token，渲染时字符串字面量补回引号并转义。
+验证方式是**重放等价性**：`tests/unit/test_catalog_migration.py` 8 例里有一条把
+脚本逐条重放到旧版 schema 的库上，再断言新旧 catalog 的 `diff_catalogs` 为空；
+另有「每条语句都能被 `parse_sql` 接受」「删表先删子表 / 建表先建父表」「主键变更
+标人工处理」「同版本为空」「AS 之后只接受 MIGRATION」「字符串字面量渲染」。
+过程中修掉自己一个方向写反的排序 bug（删表顺序要看「别人是否引用我」，
+而不是「我引用了谁」）。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

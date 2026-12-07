@@ -18,6 +18,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 from ..catalog.catalog import Catalog
 from ..catalog.diff import diff_catalogs
+from ..catalog.migration import MANUAL_PREFIX, REVIEW_PREFIX, render_migration
 from ..catalog.schema import (
     CheckDef,
     Column,
@@ -4096,12 +4097,32 @@ class Executor:
                     ),
                     hint="用 SHOW CATALOG VERSIONS 确认版本号，或调大 catalog_history_limit",
                 )
-        rows = diff_catalogs(
-            self._catalog.tables_at(base),
-            self._catalog.views_at(base),
-            self._catalog.tables_at(target),
-            self._catalog.views_at(target),
-        )
+        base_tables = self._catalog.tables_at(base)
+        base_views = self._catalog.views_at(base)
+        target_tables = self._catalog.tables_at(target)
+        target_views = self._catalog.views_at(target)
+        if stmt.as_migration:
+            statements = render_migration(
+                base_tables, base_views, target_tables, target_views
+            )
+            manual = sum(
+                1 for line in statements if line.startswith(MANUAL_PREFIX)
+            )
+            review = sum(
+                1 for line in statements if line.startswith(REVIEW_PREFIX)
+            )
+            return Result(
+                columns=[ColumnMeta("statement", TypeSpec(DataType.TEXT))],
+                rows=[(line,) for line in statements],
+                tag=f"CATALOG MIGRATION {base} -> {target} ({len(statements)})",
+                notice=(
+                    f"其中 {manual} 行必须人工处理、{review} 行需要人工确认；"
+                    "脚本只生成当前支持的 DDL 形态，不猜语法"
+                    if manual or review
+                    else "脚本只生成当前支持的 DDL 形态，不猜语法"
+                ),
+            )
+        rows = diff_catalogs(base_tables, base_views, target_tables, target_views)
         return Result(
             columns=[
                 ColumnMeta("object_kind", TypeSpec(DataType.TEXT)),
