@@ -1061,6 +1061,19 @@ CI #393 在 `3992f7a` 上 Success，6m54s，4 个 job 全部完成。
 `mutation_check.py` 4/4（3 条必须变红，行锁 1 条已知冗余保持绿）。HeapPage/目录页
 锁纪律还缺逐路径审计清单，因此第 4 层仍只能标 "MVP 验收"，不能标 "生产就绪"。
 
+2026-12-07 目录版本 diff（schema 演进可读化）：`SHOW CATALOG DIFF BETWEEN <a>
+AND <b>` 直接回答“这两版之间 schema 变了什么”。实现放在 `lumendb/catalog/diff.py`
+（纯函数，可单测），比较前把每个对象收敛成只含 DDL 语义的签名字符串——
+`root_page` / `last_page` / `row_count_hint` / `column_stats` / `stats_rows`
+这些会被 ANALYZE / TRUNCATE / REINDEX 原地改写的字段天然不参与，因此“页号变了”
+不会被误报成 schema 变化。输出是扁平的
+`object_kind / object_name / change / detail`（表、列、索引、CHECK、外键、视图，
+按类别 + 名字稳定排序），`detail` 对 `changed` 给 `before -> after`。
+两端版本都可以写 `HEAD`；超出可读窗口（水位以下或当前版本以上）明确报错而不是
+悄悄回退到当前版。新增 `tests/unit/test_catalog_diff.py` 10 例：增删对象、列类型
+变更、DROP TABLE、视图变更、非 DDL 改动不产生差异、同版本为空 + notice、窗口外
+报错、水位以下报错、语法错误、排序稳定。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

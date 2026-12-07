@@ -60,6 +60,7 @@ from .ast import (
     Select,
     SelectItem,
     SetConstraints,
+    ShowCatalogDiff,
     ShowCatalogVersions,
     ShowColumns,
     ShowCommitLog,
@@ -336,8 +337,16 @@ class Parser:
                 version, timestamp = self._parse_show_history()
                 return ShowViews(catalog_version=version, catalog_time=timestamp)
             if self._match_word("CATALOG"):
+                if self._match_word("DIFF"):
+                    if not self._match_kw("BETWEEN") and not self._match_word("BETWEEN"):
+                        raise self._error("SHOW CATALOG DIFF 之后期望 BETWEEN")
+                    base = self._parse_diff_version()
+                    if not self._match_kw("AND") and not self._match_word("AND"):
+                        raise self._error("SHOW CATALOG DIFF BETWEEN <a> 之后期望 AND")
+                    target = self._parse_diff_version()
+                    return ShowCatalogDiff(base_version=base, target_version=target)
                 if not self._match_word("VERSIONS"):
-                    raise self._error("SHOW CATALOG 之后期望 VERSIONS")
+                    raise self._error("SHOW CATALOG 之后期望 VERSIONS 或 DIFF")
                 limit = None
                 all_versions = False
                 if self._match_kw("LIMIT") or self._match_word("LIMIT"):
@@ -1924,6 +1933,12 @@ class Parser:
             self._advance()
             return tok.value
         raise self._error(f"期望{what}")
+
+    def _parse_diff_version(self) -> Optional[int]:
+        """``SHOW CATALOG DIFF`` 的版本参数：``HEAD`` 或非负整数。"""
+        if self._match_word("HEAD"):
+            return None
+        return self._expect_int()
 
     def _expect_int(self) -> int:
         tok = self._cur

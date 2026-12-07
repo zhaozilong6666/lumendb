@@ -17,6 +17,7 @@ from collections import Counter
 from typing import Any, Iterable, Iterator, Optional
 
 from ..catalog.catalog import Catalog
+from ..catalog.diff import diff_catalogs
 from ..catalog.schema import (
     CheckDef,
     Column,
@@ -75,6 +76,7 @@ from ..sql.ast import (
     Vacuum,
     VacuumCatalog,
     Truncate,
+    ShowCatalogDiff,
     ShowCatalogVersions,
     ShowColumns,
     ShowCommitLog,
@@ -364,6 +366,8 @@ class Executor:
                 return self._show_views(stmt)
             if isinstance(stmt, ShowCatalogVersions):
                 return self._show_catalog_versions(stmt)
+            if isinstance(stmt, ShowCatalogDiff):
+                return self._show_catalog_diff(stmt)
             if isinstance(stmt, ShowCommitLog):
                 return self._show_commit_log(stmt)
             if isinstance(stmt, ShowHistoryWindow):
@@ -4069,6 +4073,51 @@ class Executor:
             ],
             rows=rows,
             tag=f"COLUMNS {len(rows)}",
+        )
+
+    def _show_catalog_diff(self, stmt: ShowCatalogDiff) -> Result:
+        """两版 catalog 的 schema 差异；只比 DDL 形状。"""
+        current = int(self._catalog.catalog_version)
+        base = current if stmt.base_version is None else int(stmt.base_version)
+        target = current if stmt.target_version is None else int(stmt.target_version)
+        floor = int(self._catalog.history_floor_version)
+        for label, version in (("起点", base), ("终点", target)):
+            if version < 0:
+                raise BinderError(
+                    f"SHOW CATALOG DIFF 的{label}版本不能为负数",
+                    hint="版本号用 SHOW CATALOG VERSIONS 查看；HEAD 表示当前版本",
+                )
+            if not self._catalog.version_exists(version):
+                raise BinderError(
+                    f"SHOW CATALOG DIFF 的{label}版本 {version} 不在可读窗口内",
+                    detail=(
+                        f"可读窗口是 [{floor}, {current}]；"
+                        "更早的版本已被裁剪水位回收"
+                    ),
+                    hint="用 SHOW CATALOG VERSIONS 确认版本号，或调大 catalog_history_limit",
+                )
+        rows = diff_catalogs(
+            self._catalog.tables_at(base),
+            self._catalog.views_at(base),
+            self._catalog.tables_at(target),
+            self._catalog.views_at(target),
+        )
+        return Result(
+            columns=[
+                ColumnMeta("object_kind", TypeSpec(DataType.TEXT)),
+                ColumnMeta("object_name", TypeSpec(DataType.TEXT)),
+                ColumnMeta("change", TypeSpec(DataType.TEXT)),
+                ColumnMeta("detail", TypeSpec(DataType.TEXT)),
+            ],
+            rows=rows,
+            tag=f"CATALOG DIFF {base} -> {target} ({len(rows)})",
+            notice=(
+                "两版 schema 相同"
+                if not rows
+                else (
+                    "只比 DDL 形状：ANALYZE / TRUNCATE / REINDEX 改写的页号与统计不算差异"
+                )
+            ),
         )
 
     def _show_catalog_versions(self, stmt: ShowCatalogVersions) -> Result:

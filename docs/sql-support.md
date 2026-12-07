@@ -416,6 +416,11 @@ SHOW CATALOG VERSIONS [LIMIT n | LIMIT ALL];
                          -- notice）；LIMIT ALL 才要整窗——每行都要解压那一版
                          -- 目录，代价是版本数×表数
                          -- 窗口本身只保留最近 1000 个版本，更老的已裁剪回收
+SHOW CATALOG DIFF BETWEEN <a> AND <b>;
+                         -- 两版 schema 的差异：object_kind / object_name /
+                         -- change(added|removed|changed) / detail；HEAD 表示当前版
+                         -- 只比 DDL 形状：ANALYZE / TRUNCATE / REINDEX 改写的
+                         -- 页号与统计不算差异；版本必须在可读窗口内（否则报错）
 SHOW COMMIT LOG [LIMIT n];
                          -- 跨 checkpoint 的持久提交账本；只读
                          -- LIMIT 0 返回空；只保留最近 commit_ledger_max_entries 条

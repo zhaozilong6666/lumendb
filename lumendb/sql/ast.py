@@ -697,6 +697,18 @@ class ShowCatalogVersions(Statement):
 
 
 @dataclass
+class ShowCatalogDiff(Statement):
+    """``SHOW CATALOG DIFF BETWEEN <a> AND <b>``：两版 schema 的差异。
+
+    ``None`` 表示 ``HEAD``（当前版本）。只比 DDL 形状：ANALYZE / TRUNCATE /
+    REINDEX 改写的页号与统计不算差异。
+    """
+
+    base_version: Optional[int] = None
+    target_version: Optional[int] = None
+
+
+@dataclass
 class ShowCommitLog(Statement):
     limit: Optional[int] = None
 
