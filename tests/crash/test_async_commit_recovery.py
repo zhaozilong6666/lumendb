@@ -227,6 +227,13 @@ def test_durable_lsn_tracks_page_eviction(tmp_path):
 
     这条守的是口径：如果自己维护一份 durable_lsn，就会漏掉
     ``BufferPool.flush_page``（它调 wal.flush_upto）这条路径，长期低报。
+
+    断言只写**语义**，不写时序：``durable_lsn`` 永远不会超过已经写进 WAL 的
+    位置（``wal.last_lsn``），而 checkpoint 之后必然覆盖到最后一个提交。
+    早先这里写的是 ``durable_lsn <= committed_lsn``，而 ``committed_lsn`` 取自
+    ``db.txns.current``——自动提交语句执行完之后 ``current`` 是 None，于是这条
+    断言实际是 ``durable_lsn <= 0``：没有发生刷页的机器上恒真（空转），只要
+    缓冲池因为内存压力驱逐过页就必红（CI 的 ubuntu runner 就是这样，12426 <= 0）。
     """
     db = Database(
         tmp_path / "db", async_commit_interval_ms=10_000, checkpoint_wal_bytes=0
@@ -235,12 +242,40 @@ def test_durable_lsn_tracks_page_eviction(tmp_path):
         db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
         for i in range(10):
             db.execute_one(f"INSERT INTO t VALUES ({i}, 'x')")
-        committed_lsn = db.txns.current.last_lsn if db.txns.current else 0
-        assert db.txns.durable_lsn <= committed_lsn
+        entries = db.txns.commit_log()
+        committed_lsn = max((lsn for _xid, lsn in entries), default=0)
+        assert db.txns.durable_lsn <= int(db.wal.last_lsn), (
+            "durable_lsn 不能超过已经写入 WAL 的位置"
+        )
         db.checkpoint()  # 刷所有脏页 → 顺带把日志刷到 page_lsn
         assert db.txns.durable_lsn >= committed_lsn, (
             "checkpoint 之后日志必然已经覆盖到最后一个提交"
         )
+    finally:
+        db.close()
+
+
+def test_durable_lsn_advances_on_page_eviction_without_checkpoint(tmp_path):
+    """小缓冲池逼出驱逐：没有任何 checkpoint，durable_lsn 也必须跟着页写走。
+
+    这是 ``flush_page`` → ``wal.flush_upto`` 那条路径的直接证据：池子只有 8 页，
+    写 200 行必然淘汰脏页，而 WAL 规则要求脏页落盘前先把日志推到 page_lsn。
+    """
+    db = Database(
+        tmp_path / "db",
+        async_commit_interval_ms=10_000,
+        checkpoint_wal_bytes=0,
+        pool_size=8,
+    )
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        pad = "x" * 200
+        for i in range(200):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, '{pad}')")
+        assert db.txns.durable_lsn > 0, (
+            "小池必然发生驱逐刷页，durable_lsn 却还是 0：flush_page 没有推日志"
+        )
+        assert db.txns.durable_lsn <= int(db.wal.last_lsn)
     finally:
         db.close()
 

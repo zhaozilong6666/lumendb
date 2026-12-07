@@ -1074,6 +1074,18 @@ AND <b>` 直接回答“这两版之间 schema 变了什么”。实现放在 `l
 变更、DROP TABLE、视图变更、非 DDL 改动不产生差异、同版本为空 + notice、窗口外
 报错、水位以下报错、语法错误、排序稳定。
 
+2026-12-07 修掉 CI #420/#421 的红：`test_durable_lsn_tracks_page_eviction` 把
+时序当语义。断言写的是 `durable_lsn <= committed_lsn`，而 `committed_lsn` 取自
+`db.txns.current`——自动提交语句执行完后 `current` 是 None，于是这条断言退化成
+`durable_lsn <= 0`：没有发生刷页的机器上恒真（空转），只要缓冲池因内存压力驱逐
+过页就必红。ubuntu runner 上 CREATE TABLE + 10 行 INSERT 就驱逐了页，
+`durable_lsn=12426`，五个 job 里三个 ubuntu 全红（Windows 两个 job 恰好没驱逐，
+所以绿）。改成只断言语义：durable_lsn 永不超过 `wal.last_lsn`，checkpoint 之后
+必然覆盖最后一个提交（提交 LSN 从提交账本取，不再依赖 `current`）。同时补
+`test_durable_lsn_advances_on_page_eviction_without_checkpoint`：池子压到 8 页
+写 200 行逼出驱逐，不做任何 checkpoint 也要求 durable_lsn > 0——这才是
+`flush_page → wal.flush_upto` 那条路径的直接证据。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。
