@@ -247,8 +247,11 @@ def _count_fsyncs(tmp_path, seed: int) -> int:
 
 
 #: 已知会红的种子：带 VACUUM 的负载在掉电后丢已提交的行（表现为悬空外键）。
-#: 已经排除"掉电模型/事务内 VACUUM/回滚 undo/VACUUM 本身/跨页 compaction"，
-#: 但没能收窄到最小复现，所以先把这两个种子标出来，其余种子继续覆盖 VACUUM。
+#: 已经排除"掉电模型/事务内 VACUUM/回滚 DELETE 的 undo/VACUUM 本身/跨页
+#: compaction"，并已定位到**版本链断了**（`scripts/repro_power_cut.py --seed 5
+#: --pages` 可见：新版本 xmin 属于已回滚事务、prev=INVALID，旧的已提交版本
+#: 不可达），但还没能做出一行断言的最小复现——所以先把这两个种子标出来，
+#: 其余种子继续覆盖 VACUUM。下一个方向是"回滚 UPDATE 的 undo 持久性"。
 #:
 #: 一键重放（失败时会打出模型、实际内容、fsck 发现与堆页链）：
 #:     python scripts/repro_power_cut.py --seed 4 --pages

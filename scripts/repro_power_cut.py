@@ -55,6 +55,25 @@ def _describe_pages(db) -> list[str]:
         )
         current = page.next_page
     lines.append(f"  页链：{seen}")
+
+    # 逐个槽位的记录头：判断"行是被删了(MVCC)、被搬走了，还是版本链断了"。
+    from lumendb.storage.heap import HeapFile
+
+    heap = HeapFile(db.bp, table, db.txns)
+    for slot in range(8):
+        try:
+            got = heap._read_rid((table.root_page, slot))
+        except Exception:
+            got = None
+        if got is None:
+            continue
+        _page, record = got
+        header = record.header
+        lines.append(
+            f"    slot {slot}: values={record.values} xmin={header.xmin} "
+            f"xmax={header.xmax} flags={header.flags} "
+            f"prev=({header.prev_page},{header.prev_slot})"
+        )
     return lines
 
 
