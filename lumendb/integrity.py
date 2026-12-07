@@ -398,9 +398,19 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
                 )
                 break
             last = lsn
-        # 副本（只读打开）不写自己的 WAL：账本里记的是**主库**的提交 LSN，
-        # 拿它跟本地空 WAL 比必然"超出"。这条界只对主库成立。
-        if not getattr(db, "_read_only", False):
+        # 副本不写自己的 WAL：账本里记的是**主库**的提交 LSN，拿它跟本地空
+        # WAL 比必然"超出"。这条界只对主库成立。
+        #
+        # 判"是不是副本"不能只看 ``read_only``：``lumendb check`` 默认以可写
+        # 方式打开（这样看到的才是"重启之后"的状态），于是 `_read_only` 为假，
+        # 副本目录照样误报。真正可靠的信号是目录里的 ``replica.lsn``——只有副本
+        # 会写它。
+        is_replica = bool(getattr(db, "_read_only", False)) or (
+            Path(report.path).joinpath("replica.lsn").exists()
+            if report.path
+            else False
+        )
+        if not is_replica:
             wal_end = int(db.wal.last_lsn)
             if entries and entries[-1][1] > wal_end:
                 report.add(

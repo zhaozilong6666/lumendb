@@ -156,3 +156,36 @@ def test_ledger_wal_bound_is_skipped_for_read_only_replicas(tmp_path):
     finally:
         db._read_only = False
         db.close()
+
+
+def test_check_on_a_replica_directory_is_clean(tmp_path):
+    """运维最需要 ``lumendb check`` 的时刻就是副本崩了——它必须能用、且不误报。
+
+    ``check_database`` 默认以**可写**方式打开目录（为了看到"重启之后"的状态），
+    所以不能靠 ``db._read_only`` 判断副本；可靠信号是副本目录里的 ``replica.lsn``。
+    没有这个判定时，副本会被误报成"账本超出本地 WAL 末尾"。
+    """
+    from lumendb.replication.replica import Replica
+
+    primary = Database(tmp_path / "primary")
+    try:
+        primary.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        for i in range(10):
+            primary.execute_one(f"INSERT INTO t VALUES ({i}, 'x')")
+        replica = Replica.bootstrap(primary, tmp_path / "replica")
+        try:
+            for i in range(10, 20):
+                primary.execute_one(f"INSERT INTO t VALUES ({i}, 'x')")
+            replica.apply_from_primary(primary)
+            assert replica.execute_one("SELECT count(*) FROM t").rows == [(20,)]
+        finally:
+            replica.db.close()
+    finally:
+        primary.close()
+
+    report = check_database(tmp_path / "replica")
+    assert report.ok, [f.detail for f in report.findings]
+    assert report.rows == 20
+    # 主库目录上的那条界不能被顺手放过
+    primary_report = check_database(tmp_path / "primary")
+    assert primary_report.ok, [f.detail for f in primary_report.findings]
