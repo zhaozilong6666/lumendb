@@ -42,6 +42,26 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="副本先推 marker 后刷页（掉电后永久分叉）",
+        file="lumendb/replication/replica.py",
+        original="""                    self.db.bp.flush_all()
+                    self.db.catalog.load()
+                    self._write_marker()""",
+        mutated="""                    self._write_marker()
+                    self.db.bp.flush_all()
+                    self.db.catalog.load()""",
+        target=(
+            "tests/crash/test_replica_power_cut.py"
+            "::test_power_cut_at_every_fsync_converges"
+        ),
+        why=(
+            "副本的持久性支点就是这条顺序：页先落盘，replica.lsn 后推进。反过来的话，"
+            "崩溃后副本会从「声称已应用」的位置继续，那一段的页却从没落过盘——永久"
+            "分叉且没有任何报错。注意不能只删掉 flush_all：那样 fsync 次数一起变了，"
+            "断电点全落在 rename 之前，反而测不出来。"
+        ),
+    ),
+    Mutation(
         label="迁移脚本丢失依赖顺序（外键到期删除）",
         file="lumendb/catalog/migration.py",
         original="    out.extend(drop_fk)",

@@ -127,3 +127,32 @@ def test_check_database_opens_and_closes(tmp_path):
     # 报告要能读：结论 + 明细都在
     text = render(report)
     assert "干净" in text and str(path) in text
+
+
+def test_ledger_wal_bound_is_skipped_for_read_only_replicas(tmp_path):
+    """副本不写本地 WAL，账本里记的是**主库**的 LSN，不能拿本地 WAL 末尾去卡它。
+
+    这条是实测踩出来的：副本掉电用例跑 fsck 时，报
+    `提交账本的最后提交点 70260 超出 WAL 末尾 0`——对主库是真理，对副本是假阳性。
+    """
+    path = tmp_path / "db"
+    db = Database(path)
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        # 造一条"远超本地 WAL"的提交点，模拟副本账本里的主库 LSN
+        db.txns.install_commit_lsns({999: 10**9})
+
+        report = check_open_database(db)
+        assert "ledger.not_monotonic" in _codes(report), (
+            "主库上这条界必须成立"
+        )
+
+        db._read_only = True  # 与副本的打开方式一致
+        replica_report = check_open_database(db)
+        assert "ledger.not_monotonic" not in _codes(replica_report), (
+            f"副本上不该报账本越界：{replica_report.findings}"
+        )
+    finally:
+        db._read_only = False
+        db.close()

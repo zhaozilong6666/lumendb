@@ -398,12 +398,15 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
                 )
                 break
             last = lsn
-        wal_end = int(db.wal.last_lsn)
-        if entries and entries[-1][1] > wal_end:
-            report.add(
-                "ledger.not_monotonic",
-                f"提交账本的最后提交点 {entries[-1][1]} 超出 WAL 末尾 {wal_end}",
-            )
+        # 副本（只读打开）不写自己的 WAL：账本里记的是**主库**的提交 LSN，
+        # 拿它跟本地空 WAL 比必然"超出"。这条界只对主库成立。
+        if not getattr(db, "_read_only", False):
+            wal_end = int(db.wal.last_lsn)
+            if entries and entries[-1][1] > wal_end:
+                report.add(
+                    "ledger.not_monotonic",
+                    f"提交账本的最后提交点 {entries[-1][1]} 超出 WAL 末尾 {wal_end}",
+                )
     except Exception as exc:
         report.add(
             "ledger.not_monotonic", f"读提交账本失败：{type(exc).__name__}: {exc}"
