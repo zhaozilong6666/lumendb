@@ -199,6 +199,29 @@ except Exception as exc:
 
 ---
 
+## 4.8b schema 变了什么：目录版本差异与迁移脚本
+
+发版前想知道“这两版之间 schema 到底差在哪”，或者要把一个库的 schema 迁到
+另一个库的形状，不用连 SQL：
+
+```bash
+python -m lumendb diff --path /data/db                      # 默认上一版 → 当前版
+python -m lumendb diff --path /data/db --from 12 --to HEAD  # 指定版本（HEAD = 当前版）
+python -m lumendb diff --path /data/db --from 12 --migration > migrate.sql
+python -m lumendb diff --path /data/db --from HEAD --to HEAD --fail-on-diff   # CI 漂移检查
+```
+
+差异只比 **DDL 形状**：ANALYZE / TRUNCATE / REINDEX 改写的页号与统计不算差异。
+`--migration` 输出按依赖排序的可执行脚本（删视图 → 删约束/索引 → 删列 → 加列 →
+改列 → 加约束/索引 → 删表（子表先删）→ 建表（父表先建）→ 重建视图）。做不到的
+变更会输出 `-- 需要人工处理：...` 注释，需要复核的输出 `-- 需要人工确认：...`
+（语句已经生成，例如类型转换可能需要 `USING`）——**先读注释再执行脚本**。
+
+版本必须在可读窗口内（水位以下已被裁剪回收），否则直接报错，不会悄悄回退到
+当前版。打开目录同样会先跑崩溃恢复（与 `check` 一致）。
+
+---
+
 ## 4.9 崩溃/掉电之后：先跑完整性检查
 
 ```bash

@@ -298,6 +298,9 @@ python -m bench.replication --rows 2000 --repeat 3
 python -m lumendb storage          # 空间账：文件页数、空闲/尾页、目录版本账 + 下一步建议
 python -m lumendb check --path X   # 完整性检查（fsck：B+树/索引/外键/空闲表/账本/目录版本链）
 python -m lumendb check --path X --deep   # 同上，另把版本窗口里每一版目录负载都解压校验
+python -m lumendb diff --path X           # 两版 schema 差异（默认上一版 → 当前版）
+python -m lumendb diff --path X --from 3 --to HEAD --migration   # 导出可重放的迁移脚本
+python -m lumendb diff --path X --from HEAD --to HEAD --fail-on-diff   # CI schema 漂移检查
 python -m lumendb audit            # 自审计：测试 + 线程泄漏 + 变异清单 + 账本漂移/证据
 python -m lumendb audit --python /path/to/python   # 指定跑 pytest 的解释器
 python scripts/gates.py            # 质量门禁：全量测试 + 变异清单 + 文档/账本漂移

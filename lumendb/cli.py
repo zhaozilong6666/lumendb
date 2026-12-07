@@ -183,6 +183,109 @@ def cmd_storage(args: argparse.Namespace) -> int:
     return 0
 
 
+class _DiffUsageError(Exception):
+    """``lumendb diff`` 的参数错误（不是数据库错误）。"""
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """``lumendb diff``：不写 SQL 也能看两版 schema 差异，或导出迁移脚本。
+
+    默认比较「上一版 → 当前版」，也就是最近一次 schema 变更；``--from`` /
+    ``--to`` 可以写版本号或 ``HEAD``。``--migration`` 输出可直接重放的 DDL
+    脚本（注释行以 ``--`` 开头），``--json`` 给机器读，``--fail-on-diff``
+    在有差异时返回 1（适合放进 CI 的 schema 漂移检查）。
+
+    与 ``check`` 一样：打开数据目录会先跑崩溃恢复（会写盘），看到的是
+    “重启之后”的状态。
+    """
+    import json as _json
+
+    path = Path(args.path)
+    if not path.exists():
+        print(f"数据目录不存在：{path}")
+        return 2
+
+    def _version(value: Optional[str]) -> Optional[int]:
+        """版本参数：整数或 ``HEAD``（None）；格式不对返回错误字符串。"""
+        if value is None:
+            return None
+        text = str(value).strip().upper()
+        if text in ("", "HEAD"):
+            return None
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise _DiffUsageError(f"版本号必须是整数或 HEAD，收到：{value}") from exc
+
+    try:
+        db = Database(path, pool_size=int(args.pool_size), read_only=True)
+    except LumenError as exc:
+        print(f"打不开 {path}：{exc}")
+        return 2
+    try:
+        current = int(db.catalog.catalog_version)
+        floor = int(db.catalog.history_floor_version)
+        if current <= 0:
+            print("这个数据目录还没有任何 schema 版本（没有建过表）")
+            return 0
+        # 没给 --from / --to 才走默认值：起点=上一版，终点=当前版。
+        # 显式写 HEAD 必须等于当前版，不能被当成“没给”。
+        base = (
+            max(floor, current - 1)
+            if args.from_version is None
+            else _version(args.from_version)
+        )
+        target = current if args.to_version is None else _version(args.to_version)
+        base = current if base is None else base
+        target = current if target is None else target
+        sql = f"SHOW CATALOG DIFF BETWEEN {base} AND {target}"
+        if args.migration:
+            sql += " AS MIGRATION"
+        result = db.execute(sql)[-1]
+    except _DiffUsageError as exc:
+        print(str(exc))
+        return 2
+    except LumenError as exc:
+        _report(exc)
+        return 2
+    finally:
+        db.close()
+
+    if args.json:
+        print(
+            _json.dumps(
+                {
+                    "path": str(path),
+                    "base": base,
+                    "target": target,
+                    "columns": [c.name for c in result.columns],
+                    "rows": [list(row) for row in result.rows],
+                    "tag": result.tag,
+                    "notice": result.notice,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif args.migration:
+        print(f"-- LumenDB schema 迁移：版本 {base} -> {target}（{path}）")
+        for (statement,) in result.rows:
+            if statement.startswith("--"):
+                print(statement)
+            else:
+                print(f"{statement};")
+        if result.notice:
+            print(f"-- {result.notice}")
+    else:
+        print(f"LumenDB schema 差异：版本 {base} -> {target}（{path}）")
+        _print_result(result, show_tag=False)
+        if result.notice:
+            print(result.notice)
+    if args.fail_on_diff and result.rows:
+        return 1
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """自审计入口：委托给 lumendb.audit（只认子进程退出码）。"""
     from .audit import main as audit_main
@@ -484,6 +587,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
     p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
     p.set_defaults(handler=cmd_storage)
+
+    p = sub.add_parser(
+        "diff",
+        help="两版 schema 的差异；--migration 导出可重放的迁移脚本",
+    )
+    p.add_argument("--path", type=Path, default=Path("lumendb_data"), help="数据目录")
+    p.add_argument("--pool-size", type=int, default=64, help="缓冲池页数")
+    p.add_argument(
+        "--from",
+        dest="from_version",
+        default=None,
+        help="起点版本号或 HEAD（默认上一版）",
+    )
+    p.add_argument(
+        "--to",
+        dest="to_version",
+        default=None,
+        help="终点版本号或 HEAD（默认当前版）",
+    )
+    p.add_argument(
+        "--migration",
+        action="store_true",
+        help="输出可执行的迁移脚本而不是差异表",
+    )
+    p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本处理）")
+    p.add_argument(
+        "--fail-on-diff",
+        action="store_true",
+        help="有差异时退出码 1（用于 CI 的 schema 漂移检查）",
+    )
+    p.set_defaults(handler=cmd_diff)
 
     p = sub.add_parser(
         "rejoin", help="归档本地目录并从新主库全量重建为只读副本"
