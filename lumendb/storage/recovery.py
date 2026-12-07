@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import threading
+import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -39,11 +40,24 @@ from .wal import (
 )
 
 
+_log = logging.getLogger(__name__)
+
+
 @dataclass
 class RecoveryReport:
     scanned: int = 0
     redo_applied: int = 0
     undo_applied: int = 0
+    #: 条件 undo 因为"页面已不是本记录的 after image"而**跳过**的次数。
+    #: 这个分支以前是完全静默的：跳过之后 loser 的修改会留在页上，读者只能靠
+    #: xmin/xmax 可见性把它挡掉，一旦同时有 VACUUM 收走了旧版本，整行就不可达
+    #: （表现为"掉电后已提交的行消失"）。计数 + 日志是把那种现场变成证据的最小
+    #: 代价；它不改变任何行为。
+    undo_skipped: int = 0
+    #: 被跳过的 (lsn, xid, page_id, offset)，最多留 16 条，够定位问题即可。
+    undo_skipped_detail: list[tuple[int, int, int, int]] = field(default_factory=list)
+    #: 逻辑回滚记录（old_len 哨兵）跳过的次数：那类记录按设计不做物理 undo。
+    undo_logical: int = 0
     losers: list[int] = field(default_factory=list)
     committed: list[int] = field(default_factory=list)
     #: 当前 WAL 窗口内每个已提交事务的 COMMIT 记录 LSN。
@@ -51,10 +65,17 @@ class RecoveryReport:
     checkpoint_lsn: int = 0
 
     def summary(self) -> str:
+        tail = ""
+        if self.undo_skipped or self.undo_logical:
+            tail = (
+                f"；跳过 undo {self.undo_skipped} 段（页面已被改写）"
+                f"、逻辑回滚 {self.undo_logical} 段"
+            )
         return (
             f"扫描 {self.scanned} 条日志，redo {self.redo_applied} 段，"
             f"undo {self.undo_applied} 段；"
             f"未提交事务 {len(self.losers)} 个"
+            + tail
         )
 
 
@@ -157,6 +178,7 @@ class RecoveryManager:
                 if not old:
                     # 逻辑回滚记录（old_len 哨兵）：DML 的堆页/B+ 树页不参与
                     # 物理 undo，死行靠 xmin/xmax 可见性与 VACUUM 回收。
+                    report.undo_logical += 1
                     continue
                 page = self._bp.fetch_page(page_id)
                 try:
@@ -167,6 +189,22 @@ class RecoveryManager:
                     # 更新同一行，loser 的 undo 把赢家的 newest 指针改回去，
                     # 已提交的更新直接消失）。
                     if bytes(page.buf[offset : offset + len(new)]) != new:
+                        # 跳过是**安全**的（这条修改已经被人覆盖），但它意味着
+                        # "loser 的这处改动没有被撤销"，需要留证据：以前这里
+                        # 完全静默，出问题时只能靠人肉反推版本链。
+                        report.undo_skipped += 1
+                        if len(report.undo_skipped_detail) < 16:
+                            report.undo_skipped_detail.append(
+                                (rec.lsn, rec.xid, page_id, offset)
+                            )
+                        _log.warning(
+                            "条件 undo 跳过：lsn=%s xid=%s page=%s offset=%s "
+                            "的 after image 已不在页上（被更高 LSN 的写覆盖）",
+                            rec.lsn,
+                            rec.xid,
+                            page_id,
+                            offset,
+                        )
                         continue
                     page.buf[offset : offset + len(old)] = old
                     # 关键：推进 pageLSN，防止下次 redo 把撤销结果覆盖回去

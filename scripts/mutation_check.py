@@ -42,6 +42,21 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="fsck 不再检查版本可达性",
+        file="lumendb/integrity.py",
+        original="                if header.prev_page != INVALID_PAGE_ID:",
+        mutated="                if True:  # mutation: 不报版本不可达",
+        target=(
+            "tests/crash/test_recovery_undo_skip.py"
+            "::test_fsck_names_the_row_when_undo_was_skipped"
+        ),
+        why=(
+            "掉电后一行可能只剩「已中止事务的版本、且 prev=INVALID」——谁都看不见它。"
+            "这个状态以前对 fsck 是隐形的（当时的检查全绿），只有人工对比主库才能"
+            "发现少了一行。"
+        ),
+    ),
+    Mutation(
         label="fsck 不再检查 pageLSN 是否推进",
         file="lumendb/integrity.py",
         original="            if count > 0 and lsn == 0:",

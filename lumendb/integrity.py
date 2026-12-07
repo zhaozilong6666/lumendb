@@ -23,6 +23,7 @@
 | `freelist.live_page` | 空闲表把目录根或表根登记成了可复用 |
 | `ledger.not_monotonic` | 提交账本的 LSN 不严格递增或超出 WAL 末尾 |
 | `page.lsn_zero` | 页里有条目却 `pageLSN=0` —— 页级增量备份会整片跳过它 |
+| `mvcc.unreachable_row` | 一行的**唯一**物理版本属于未提交/已中止的事务，且没有 `prev` 可回退 → 这行谁都看不到 |
 
 | `catalog.version_order` | 版本窗口里版本号不是严格递减 |
 | `catalog.version_link` | 某版的 `previous_root` 与下一版根页对不上 |
@@ -366,6 +367,57 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
             db.txns.commit(txn)
         except Exception:
             db.txns.abort(txn)
+
+    # ---- 5.4 版本链可达性 ----------------------------------------------
+    #
+    # 一个逻辑行只要"最新的物理版本不可见、又没有 prev 可回退"，就整行消失。
+    # 这条检查来自实测：一次掉电之后，一条已回滚 UPDATE 的版本留在了页上
+    # （xmin 属于 aborted 事务、flags=ROOT、prev=INVALID），而旧的已提交版本已经
+    # 被 VACUUM 收走——`SELECT` 看不到这一行，fsck 当时却报"干净"。
+    report.checks.append("mvcc.unreachable_row")
+    for table in tables:
+        heap = HeapFile(db.bp, table, db.txns)
+        try:
+            page_ids = heap.collect_pages()
+        except Exception:
+            continue
+        for page_id in page_ids:
+            try:
+                page = db.bp.fetch_page(page_id)
+            except Exception:
+                continue
+            try:
+                # 缓冲池只缓存原始字节，槽位数在页头偏移 2（u16）。
+                nslots = int.from_bytes(bytes(page.buf)[2:4], "little")
+            finally:
+                db.bp.unpin(page_id)
+            for slot in range(nslots):
+                try:
+                    got = heap._read_rid((page_id, slot))
+                except Exception:
+                    continue
+                if got is None:
+                    continue
+                _page, record = got
+                header = record.header
+                if not header.flags & 0x02:  # FLAG_ROOT：只有根记录代表一个逻辑行
+                    continue
+                if header.xmin == 0:
+                    continue
+                # 只看**插入这个版本的事务**是否可见：xmax 传 0，否则"正常删除的
+                # 行"（xmax 已提交、prev=INVALID）会被误报成不可达——第一版就是
+                # 这么写的，结果在其它种子上立刻假红。
+                if db.txns.is_visible(txn, header.xmin, 0, header.flags, ri=True):
+                    continue
+                if header.prev_page != INVALID_PAGE_ID:
+                    continue
+                report.add(
+                    "mvcc.unreachable_row",
+                    f"表 {table.name} 的行 {tuple(record.values)}"
+                    f"（rid=({page_id}, {slot})）唯一版本来自未提交/已中止事务 "
+                    f"xid={header.xmin}，且 prev 是 INVALID：这条逻辑行对任何读者"
+                    "都不可见（通常是 loser 的 undo 被跳过、旧版本又被回收）",
+                )
 
     # ---- 5.5 页级 LSN --------------------------------------------------
     #
