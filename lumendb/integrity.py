@@ -375,6 +375,14 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
     # （xmin 属于 aborted 事务、flags=ROOT、prev=INVALID），而旧的已提交版本已经
     # 被 VACUUM 收走——`SELECT` 看不到这一行，fsck 当时却报"干净"。
     report.checks.append("mvcc.unreachable_row")
+    # 只在**物理 undo** 模式下查这一条。
+    #
+    # 并发模式（``bp.logical_abort``）下，中止事务的 DML **按设计不做物理 undo**：
+    # 记录留在页上、读者靠 xmin 可见性跳过、由 VACUUM 回收。那种"中止的插入"
+    # 与"真损坏"在形状上完全一样（都是 ROOT + 未提交 xmin + prev=INVALID），
+    # 所以在这种模式下报它只会制造假阳性——实测就是这样：并发掉电用例里两条
+    # 从未提交的插入被当成了损坏。
+    check_unreachable = not getattr(db.bp, "logical_abort", False)
     for table in tables:
         heap = HeapFile(db.bp, table, db.txns)
         try:
@@ -410,6 +418,8 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
                 if db.txns.is_visible(txn, header.xmin, 0, header.flags, ri=True):
                     continue
                 if header.prev_page != INVALID_PAGE_ID:
+                    continue
+                if not check_unreachable:
                     continue
                 report.add(
                     "mvcc.unreachable_row",
