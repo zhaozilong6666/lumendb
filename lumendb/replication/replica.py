@@ -85,6 +85,15 @@ class Replica:
         #: 提升成主库时下一条 WAL 记录应使用的 LSN。基准备份后是
         #: checkpoint_lsn + 1；每 apply 一批后推进到“最后一条记录 + 其编码长度”。
         self._next_lsn = max(applied_lsn + 1, int(next_lsn))
+
+        # [Review-Fix] 重建（rebase）在"数据文件已换、marker 还没写"处崩溃时，
+        # marker 会落后于数据镜像。此时若主库已经把那段 WAL 回收掉（重建本来
+        # 就是为了绕开这件事），副本会卡死在"取不到那条记录"上。
+        #
+        # 判定"数据文件到底换没换"不能看 ``meta.checkpoint_lsn``——主库不跑
+        # checkpoint 时它根本不推进（实测踩过）。可靠的事实是 **staged 文件还在不在**：
+        # ``atomic_replace(staged, data)`` 成功会把 staged 吃掉，失败/没执行则还在。
+        self.recovered_from_rebase = self._reconcile_rebase_intent()
         # 上一批最后一条记录之后的字节边界；用于拒绝中间有洞的复制流。
         # 0 表示还没有在本进程内建立连续视图（首次 apply 允许从任意 LSN 开始，
         # 例如基准备份之后的第一条记录）。
@@ -668,6 +677,59 @@ class Replica:
         finally:
             self.db.bp.unpin(page_id)
 
+    def _reconcile_rebase_intent(self) -> bool:
+        """重启时收拾"重建做到一半"的现场；返回是否抬高了断点。
+
+        重建的写序是：
+
+            写 rebase.intent（含目标 LSN，fsync） → 原子替换数据文件
+            → 替换账本 → 重开 → 写 marker → 删 intent
+
+        崩在中间任何一步，重启时都能从"staged 文件还在不在"判断出交换是否发生：
+        替换成功会把 staged 吃掉。于是：
+
+        * staged 还在 → 数据文件没换 → 断点保持不动，删掉 staged 与 intent；
+        * staged 不在 → 数据文件已经换成新镜像 → 断点抬到 intent 里的 LSN。
+
+        抬高是安全的：staged 文件在替换前已经 ``sync`` 过，它就是那个 LSN 的
+        完整镜像；不抬高反而会让副本去要一段可能已被回收的 WAL。
+        """
+        intent = self.path / "rebase.intent"
+        if not intent.exists():
+            return False
+        try:
+            target = int(intent.read_text(encoding="utf-8").split()[0] or "0")
+        except (OSError, ValueError, IndexError):
+            _log.warning("重建意图文件损坏，按“未开始重建”处理：%s", intent)
+            try:
+                intent.unlink()
+            except OSError:
+                pass
+            return False
+        staged = self.path / "lumendb.data.rebase.tmp"
+        swapped = not staged.exists()
+        if swapped and target > self._applied_lsn:
+            _log.warning(
+                "重建在替换数据文件之后、写 marker 之前中断：断点从 %s 抬到 %s",
+                self._applied_lsn,
+                target,
+            )
+            self._applied_lsn = target
+            self._next_lsn = target + 1
+            self._expected_end_lsn = 0
+            self._write_marker()
+        else:
+            # 没换成：把 staged 清掉，断点保持不动（重放是幂等的）。
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+        try:
+            intent.unlink()
+        except OSError:
+            pass
+        return bool(swapped and target > 0)
+
     def _write_marker(self) -> None:
         marker = self.path / "replica.lsn"
         tmp = self.path / "replica.lsn.tmp"
@@ -1142,6 +1204,7 @@ class Replica:
                     )
                 data_path = self.path / "lumendb.data"
                 staged_path = self.path / "lumendb.data.rebase.tmp"
+                intent_path = self.path / "rebase.intent"
                 shutil.copyfile(data_path, staged_path)
                 disk = DiskManager(staged_path)
                 try:
@@ -1151,6 +1214,15 @@ class Replica:
                     disk.sync()
                 finally:
                     disk.close()
+                # 先把"我要换到哪个 LSN"落盘，再换文件。崩在两步之间时，
+                # 重启靠"staged 文件是否还在"判断交换有没有发生（见
+                # _reconcile_rebase_intent）。
+                intent_tmp = self.path / "rebase.intent.tmp"
+                with open(intent_tmp, "w", encoding="utf-8") as fh:
+                    fh.write(str(checkpoint_lsn) + chr(10))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                atomic_replace(intent_tmp, intent_path)
                 atomic_replace(staged_path, data_path)
                 ledger_staged = temp / "commit-ledger.bin"
                 if ledger_staged.exists():
@@ -1170,6 +1242,10 @@ class Replica:
                 # 已经不再对应新的 WAL 位置。
                 self._expected_end_lsn = 0
                 self._write_marker()
+                try:
+                    intent_path.unlink()
+                except OSError:
+                    pass
                 if replica_id is not None:
                     client.ack(checkpoint_lsn)
                 return checkpoint_lsn

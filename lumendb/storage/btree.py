@@ -41,7 +41,7 @@ from ..errors import (
     StorageError,
 )
 from .bufferpool import BufferPoolManager
-from .page import INVALID_PAGE_ID, PAGE_SIZE, Page, PageType
+from .page import OFF_PAGE_LSN, INVALID_PAGE_ID, PAGE_SIZE, Page, PageType
 from .record import RID
 from .txn import Transaction
 
@@ -670,6 +670,21 @@ class BPlusTree:
             old = bytes(page.buf)
             if old == newb:
                 return
+            # [Review-Fix] 页头里的 pageLSN 从 diff 里排除，最后再显式盖上。
+            #
+            # 调用方给的 ``new_buf`` 是"提交前"的页拷贝，页头带的是**旧 LSN**
+            # （新页就是 0）。如果让它参与 diff + 整页赋值，会出现两件事：
+            #   1. 日志里多一条"把 LSN 改回旧值"的记录；
+            #   2. 末尾 ``page.buf[:] = newb`` 把 ``log_page_update`` 刚推进的
+            #      pageLSN 覆盖回旧值——索引页的 pageLSN 于是**永远停在初始值**
+            #      （实测：根页用了 100 行之后 pageLSN 仍是 0）。
+            # 后者会让"页级增量基准备份（pageLSN > base_lsn 才传）"整片跳过
+            # 索引页，重建后的副本索引缺条目：点查不到、顺序扫描却能扫到。
+            newb = (
+                newb[:OFF_PAGE_LSN]
+                + old[OFF_PAGE_LSN : OFF_PAGE_LSN + 8]
+                + newb[OFF_PAGE_LSN + 8 :]
+            )
             ranges = _diff_ranges(old, newb)
             if len(ranges) > 32:
                 # 变化过于零碎时退回单区间，避免一条插入产生几十条日志。
@@ -680,11 +695,14 @@ class BPlusTree:
                 while last > first and old[last - 1] == newb[last - 1]:
                     last -= 1
                 ranges = [(first, last)]
+            lsn = 0
             for first, last in ranges:
-                self._bp.log_page_update(
+                lsn = self._bp.log_page_update(
                     txn.xid, page, first, old[first:last], newb[first:last]
                 )
-            page.buf[:] = new_buf
+            page.buf[:] = newb
+            if lsn:
+                page.page_lsn = lsn
             self._bp.mark_dirty(page)
 
     # ------------------------------------------------------------------

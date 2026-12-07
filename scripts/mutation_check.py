@@ -42,6 +42,18 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="B+ 树页 pageLSN 不再推进（增量备份跳过索引页）",
+        file="lumendb/storage/btree.py",
+        original="                page.page_lsn = lsn",
+        mutated="                pass  # mutation: 不盖 pageLSN",
+        target="tests/unit/test_btree.py::TestPageLSN::test_index_page_lsn_advances_with_new_writes",
+        why=(
+            "索引页的 pageLSN 曾经恒为 0（整页赋值把刚推进的 LSN 覆盖回旧值），"
+            "结果是页级增量备份「只传 pageLSN > base_lsn 的页」整片跳过索引页，"
+            "重建出来的副本点查不到、顺序扫描却能扫到。这条变异守的是那条不变量。"
+        ),
+    ),
+    Mutation(
         label="checkpoint 不落盘提交账本（历史读丢删除）",
         file="lumendb/storage/recovery.py",
         original="            retained = self._commit_ledger.write(entries)",
