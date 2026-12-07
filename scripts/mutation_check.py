@@ -42,6 +42,21 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="迁移脚本丢失依赖顺序（外键到期删除）",
+        file="lumendb/catalog/migration.py",
+        original="    out.extend(drop_fk)",
+        mutated="    pass  # mutation: 外键删除不再提前",
+        target=(
+            "tests/unit/test_catalog_migration.py"
+            "::test_migration_drops_dependent_foreign_key_before_unique_constraint"
+        ),
+        why=(
+            "依赖顺序是迁移脚本的全部价值。外键是\"依赖者\"，晚删就会挡住被引用一侧"
+            "的唯一约束；新增一侧反过来，被依赖的表必须先建。这条变异把外键删除"
+            "挪回原位，重放会报 `仍被外键依赖`。"
+        ),
+    ),
+    Mutation(
         label="完整性检查不再查索引↔堆一致",
         file="lumendb/integrity.py",
         original="                    if not found:",
