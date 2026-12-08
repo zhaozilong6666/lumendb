@@ -293,7 +293,8 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 `WITH TIES` 在前 n 行之后继续输出与最后一行排序键相同的行；没有 `ORDER BY`
 时所有行互为并列，因此会返回偏移之后的所有行。计数仍然受 `OFFSET` 影响。
 
-`AS OF SYSTEM TIME LSN n` 是只读历史快照：只接受 LSN，不支持时间字面量；
+`AS OF SYSTEM TIME LSN n` 与 `AS OF SYSTEM TIME '<时间>'` 都是只读历史快照；
+时间字面量在绑定阶段映射到"目标时刻及以前最后一次提交"的 LSN（UTC 解释）；
 只允许直接作用于基表，视图 / CTE / 派生表数据源、显式事务内使用都会明确报错。
 同一查询里的多个 AS OF 数据源必须使用同一个 LSN；索引扫描可作为候选入口，
 但必须回堆按目标 LSN 解析版本并复核键，不做索引-only 历史扫描。

@@ -14,10 +14,12 @@ import struct
 import time
 from collections import deque
 from dataclasses import fields, is_dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..catalog.catalog import Catalog
+from ..storage.commit_ledger import format_commit_time
 from ..catalog.recoverable import choose_recoverable_root
 from ..catalog.store import (
     CatalogStore,
@@ -27,6 +29,7 @@ from ..catalog.store import (
     split_chain_blob,
 )
 from ..errors import (
+    BinderError,
     CatalogError,
     NotSupportedError,
     SerializationError,
@@ -471,6 +474,13 @@ class Database:
         # 先装持久账本，再叠加 WAL 窗口内的提交：两者按 LSN 合并排序，
         # 同 xid 取更大的 LSN，避免 checkpoint 与裁剪之间的重复条目。
         self.txns.install_commit_lsns(dict(self.commit_ledger.entries()))
+        self.txns.install_commit_times(
+            {
+                xid: stamp
+                for xid, _lsn, stamp in self.commit_ledger.stamped_entries()
+                if stamp
+            }
+        )
         self.recovery_report = self.recovery.recover()
         # 恢复 redo 之后再复核空闲表：持久表可能落后于最后一次分配，
         # 已被重新分配的页现在页头不是 FREE，必须从表中剔除。
@@ -502,6 +512,7 @@ class Database:
             concurrent_dml=self._concurrent_dml,
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
+            commit_clock=self.commit_lsn_at_time,
         )
 
         self._txn: Optional[Transaction] = None
@@ -510,6 +521,95 @@ class Database:
         self._savepoint_txn: Optional[Transaction] = None
 
     # ------------------------------------------------------------------
+
+    #: ``AS OF SYSTEM TIME '<时间>'`` 解析失败时的统一提示。
+    _TIME_FORMAT_HINT = (
+        "支持 'YYYY-MM-DD'、'YYYY-MM-DD HH:MM:SS'、带小数秒，或以 Z / +08:00 "
+        "结尾的 ISO-8601；不带时区的按 UTC 解释"
+    )
+
+    @staticmethod
+    def _parse_commit_time(text: str) -> int:
+        """把时间字面量解析成微秒时间戳（与 ``time.time_ns() // 1000`` 同基）。
+
+        不带时区的一律按 UTC：数据库没有会话时区概念，固定 UTC 才不会让
+        同一条 SQL 在不同机器上读到不同的历史点。
+        """
+        raw = text.strip()
+        if not raw:
+            raise BinderError("AS OF 的时间字面量不能为空",
+                              hint=Database._TIME_FORMAT_HINT)
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise BinderError(
+                f"无法解析 AS OF 的时间 {text!r}",
+                detail=str(exc),
+                hint=Database._TIME_FORMAT_HINT,
+            ) from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1_000_000)
+
+    def commit_timeline(self) -> list[tuple[int, int, int]]:
+        """合并持久账本与内存账本，返回 ``(xid, lsn, time_us)`` 升序序列。
+
+        两边的保留窗口不同：账本覆盖 checkpoint 之前的提交，内存账本覆盖
+        WAL 窗口内最近的提交。同一 xid 取更大的 LSN；时间取非零的那个。
+        """
+        merged: dict[int, tuple[int, int, int]] = {}
+        sources = list(self.commit_ledger.stamped_entries())
+        sources.extend(self.txns.commit_log_with_time())
+        for xid, lsn, stamp in sources:
+            xid, lsn, stamp = int(xid), int(lsn), int(stamp or 0)
+            previous = merged.get(xid)
+            if previous is None:
+                merged[xid] = (lsn, stamp)
+                continue
+            if lsn > previous[0]:
+                merged[xid] = (lsn, stamp or previous[1])
+            elif stamp and not previous[1]:
+                merged[xid] = (previous[0], stamp)
+        ordered = sorted(
+            ((xid, lsn, stamp) for xid, (lsn, stamp) in merged.items()),
+            key=lambda item: (item[1], item[0]),
+        )
+        return ordered
+
+    def commit_lsn_at_time(self, when: str) -> int:
+        """把墙钟时间解析成“该时刻最后一次提交”的 LSN。
+
+        语义与 ``AS OF SYSTEM TIME LSN`` 一致：读到目标时刻已经提交的状态。
+        时间早于账本里最老的已知提交时明确报错，而不是猜一个 LSN；时间晚于
+        最新提交时取最新提交（此后没有新提交，状态不变）。
+        """
+        target = self._parse_commit_time(when)
+        timeline = self.commit_timeline()
+        known = [item for item in timeline if item[2] > 0]
+        if not known:
+            raise BinderError(
+                "提交账本里没有提交时间，无法按时间回溯",
+                detail="账本仍是 v1 格式（只有 xid 与 LSN）",
+                hint="用 AS OF SYSTEM TIME LSN n，或让数据库产生新的提交后再试",
+            )
+        if target < known[0][2]:
+            raise BinderError(
+                f"目标时间 {when} 早于提交账本能回溯的最早时刻",
+                detail=(
+                    "最早已知提交 "
+                    f"LSN={known[0][1]} @ {format_commit_time(known[0][2])}"
+                ),
+                hint="换一个更晚的时间，或用 AS OF SYSTEM TIME LSN n 指定确切提交点",
+            )
+        chosen = known[0]
+        for item in known:
+            if item[2] <= target:
+                chosen = item
+            else:
+                break
+        return int(chosen[1])
 
     def _persist_history_floor(self, lsn: int) -> None:
         """把 VACUUM/DDL 的结构下界写进元数据页并 fsync。
@@ -550,6 +650,7 @@ class Database:
             concurrent_dml=self._concurrent_dml,
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
+            commit_clock=self.commit_lsn_at_time,
         )
 
     def assert_writable(self) -> None:

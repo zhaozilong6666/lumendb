@@ -201,6 +201,9 @@ class TransactionManager:
         #: 启动恢复时从 WAL 重建）；checkpoint 截断前的更早提交不在这里。
         self._commit_lsns: dict[int, int] = {}
         self._commit_order: list[tuple[int, int]] = []
+        #: 提交时刻（微秒，``time.time_ns() // 1000``）。与 ``_commit_order``
+        #: 同步维护，供 ``AS OF SYSTEM TIME '<时间>'`` 把墙钟映射成提交点。
+        self._commit_times: dict[int, int] = {}
         self._active: set[int] = set()
         #: 活跃事务集合变化时唤醒等待者。VACUUM 用它等一个"没有别的活跃
         #: 事务"的窗口，避免空闲显式事务把维护操作直接拒掉。
@@ -475,6 +478,9 @@ class TransactionManager:
             if txn.xid not in self._commit_lsns:
                 self._commit_lsns[txn.xid] = lsn
                 self._commit_order.append((txn.xid, lsn))
+                # 时间只在第一次登记时记：同一 xid 的重复标记（恢复重放、
+                # follower 唤醒）不应该把提交时刻往后推。
+                self._commit_times.setdefault(txn.xid, time.time_ns() // 1000)
         self._states[txn.xid] = TxnState.COMMITTED
         self._active.discard(txn.xid)
         self._active_starts.pop(txn.xid, None)
@@ -505,24 +511,33 @@ class TransactionManager:
                 merged.items(), key=lambda item: (item[1], item[0])
             )
 
-    def replace_commit_log(self, entries: list[tuple[int, int]] | dict[int, int]) -> None:
+    def replace_commit_log(self, entries: list[tuple] | dict[int, int]) -> None:
         """用持久账本中实际保留的条目重建内存账本。
 
-        checkpoint 之后 WAL 会裁掉旧段，但提交账本仍保留最近若干条；这里
-        把内存账本对齐到磁盘账本，避免“账本文件有、SHOW COMMIT LOG 没有”。
-        checkpoint 生成账本快照与替换内存账本之间可能有新提交：它们的
-        COMMIT LSN 大于快照里最大的条目，必须保留，不能被这次对齐误删。
+        条目可带第三列提交时刻；不带则沿用内存里已有的时间。checkpoint 之后
+        WAL 会裁掉旧段，但提交账本仍保留最近若干条；这里把内存账本对齐到
+        磁盘账本，避免“账本文件有、SHOW COMMIT LOG 没有”。checkpoint 生成
+        账本快照与替换内存账本之间可能有新提交：它们的 COMMIT LSN 大于快照
+        里最大的条目，必须保留，不能被这次对齐误删。
         """
         if isinstance(entries, dict):
             items = list(entries.items())
         else:
             items = list(entries)
         retained: dict[int, int] = {}
-        for xid, lsn in items:
+        stamps: dict[int, int] = {}
+        for item in items:
+            values = tuple(item)
+            if len(values) >= 3:
+                xid, lsn, stamp = values[0], values[1], values[2]
+            else:
+                (xid, lsn), stamp = values, 0
             value = int(lsn)
             previous = retained.get(int(xid))
             if previous is None or value > previous:
                 retained[int(xid)] = value
+            if stamp:
+                stamps[int(xid)] = int(stamp)
         with self._lock:
             cutoff = max(retained.values()) if retained else None
             for xid, lsn in self._commit_lsns.items():
@@ -534,6 +549,24 @@ class TransactionManager:
             self._commit_order = sorted(
                 retained.items(), key=lambda item: (item[1], item[0])
             )
+            for xid, stamp in stamps.items():
+                self._commit_times.setdefault(xid, stamp)
+            # 被裁掉的 xid 连同提交时刻一起清掉，避免时间表随长跑无限增长。
+            self._commit_times = {
+                xid: stamp
+                for xid, stamp in self._commit_times.items()
+                if xid in retained
+            }
+
+    def install_commit_times(self, times: dict[int, int]) -> None:
+        """装入持久账本里的提交时刻（微秒）；0/缺失表示时间未知。"""
+        if not times:
+            return
+        with self._lock:
+            for xid, stamp in times.items():
+                stamp = int(stamp or 0)
+                if stamp > 0:
+                    self._commit_times.setdefault(int(xid), stamp)
 
     def prune_commit_log_before(self, lsn: int) -> None:
         """checkpoint 截断 WAL 后，丢掉已经不在 WAL 窗口里的提交记录。"""
@@ -544,6 +577,11 @@ class TransactionManager:
                 if commit_lsn >= lsn
             ]
             self._commit_lsns = dict(self._commit_order)
+            self._commit_times = {
+                xid: stamp
+                for xid, stamp in self._commit_times.items()
+                if xid in self._commit_lsns
+            }
 
     def commit_log(self, limit: Optional[int] = None) -> list[tuple[int, int]]:
         """返回 ``(xid, commit_lsn)``，按提交 LSN 升序；limit 取最近 N 条。"""
@@ -552,6 +590,23 @@ class TransactionManager:
             if limit is not None and limit >= 0:
                 entries = entries[-limit:] if limit else []
             return list(entries)
+
+    def commit_log_with_time(
+        self, limit: Optional[int] = None
+    ) -> list[tuple[int, int, int]]:
+        """返回 ``(xid, commit_lsn, commit_time_us)``，按提交 LSN 升序。
+
+        时间未知（早于 v2 账本的条目、恢复重放前的旧记录）为 0；调用方
+        必须把它们当作“不知道”，不能当成“很久以前”。
+        """
+        with self._lock:
+            entries = self._commit_order
+            if limit is not None and limit >= 0:
+                entries = entries[-limit:] if limit else []
+            return [
+                (xid, lsn, self._commit_times.get(xid, 0))
+                for xid, lsn in entries
+            ]
 
     def _reclaim_allocated_pages(self, txn: Transaction) -> None:
         """回滚后把本事务新分配、且确定无人引用的页还给空闲表。

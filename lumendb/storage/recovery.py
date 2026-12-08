@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import threading
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -376,7 +377,7 @@ class RecoveryManager:
         # 账本必须先于元数据页里的 checkpoint_lsn 落盘。若账本写入失败，
         # checkpoint_lsn 保持旧值，WAL 不裁剪，恢复仍能从 WAL 重建全部提交；
         # 反过来先推进 checkpoint_lsn 再写账本，崩溃就可能同时失去两条路径。
-        retained: Optional[list[tuple[int, int]]] = None
+        retained: Optional[list[tuple[int, int, int]]] = None
         if self._commit_ledger is not None:
             entries = self._durable_commit_entries(lsn)
             retained = self._commit_ledger.write(entries)
@@ -412,7 +413,9 @@ class RecoveryManager:
                     self._history.observe_ledger(lsn)
         return lsn
 
-    def _durable_commit_entries(self, checkpoint_lsn: int) -> dict[int, int]:
+    def _durable_commit_entries(
+        self, checkpoint_lsn: int
+    ) -> list[tuple[int, int, int]]:
         """收集 checkpoint 记录之前已经落盘的 COMMIT 条目。
 
         不能只读 ``TransactionManager.commit_log()``：一个提交可能已经把
@@ -420,15 +423,28 @@ class RecoveryManager:
         此时内存账本还没有它。checkpoint 已经把 WAL flush 到 ``lsn``，所以
         直接扫当前 WAL 里的 COMMIT 记录是唯一没有竞态的取证方式。WAL 窗口
         通常只有几 MB，且 checkpoint 本身就是维护动作，这个扫描可以接受。
+
+        返回值带提交时刻（微秒）；仅存在于 WAL、内存账本还没登记的提交取
+        当前时间——它确实就是刚刚提交的，误差在 checkpoint 的执行窗口内。
         """
-        entries = dict(self._txns.commit_log())
+        entries: dict[int, tuple[int, int]] = {}
+        for xid, lsn, stamp in self._txns.commit_log_with_time():
+            entries[xid] = (lsn, stamp)
+        now_stamp = time.time_ns() // 1000
         for rec in self._wal.read_all():
             if rec.rtype != LogType.COMMIT or rec.lsn > checkpoint_lsn:
                 continue
             previous = entries.get(rec.xid)
-            if previous is None or rec.lsn > previous:
-                entries[rec.xid] = rec.lsn
-        return entries
+            if previous is None:
+                entries[rec.xid] = (rec.lsn, now_stamp)
+            elif rec.lsn > previous[0]:
+                entries[rec.xid] = (rec.lsn, previous[1] or now_stamp)
+        return [
+            (xid, lsn, stamp)
+            for xid, (lsn, stamp) in sorted(
+                entries.items(), key=lambda item: (item[1][0], item[0])
+            )
+        ]
 
 
 __all__ = ["RecoveryManager", "RecoveryReport"]

@@ -1116,6 +1116,14 @@ CHECK 与视图定义在 catalog 里存的是 token，渲染时字符串字面�
 漂移检查；目录还没有任何版本时直接说明并返回 0，版本越界/打不开返回 2。
 新增 `tests/unit/test_cli_diff.py` 8 例。
 
+2026-12-08 `AS OF SYSTEM TIME '<时间>'`：提交账本升到 v2，每条记录多一个微秒级
+`commit_time`（UTC）。时间字面量在**绑定阶段**解析成 LSN，语义是"目标时刻及以前
+最后一次提交"；不带时区按 UTC 解释；早于账本最老提交报错并给出最早的 LSN/时间，
+晚于最新提交取最新。`SHOW COMMIT LOG` 增加 `commit_time` 列（v1 条目显示
+`unknown`，升级无需迁移）。多表 JOIN 共用一次解析，避免拼出"半新半旧"的行。
+实现见 `Database.commit_lsn_at_time` / `commit_timeline`、`Binder._resolve_as_of`；
+新增 `tests/unit/test_as_of_time.py` 9 例。
+
 2026-12-08 掉电后的目录一致性：修掉两个"目录还在、页没了"的窗口——旧目录根页在
 新链与 page 0 落盘前就被放进空闲表（打开库报「页 N 不是目录页（类型 0）」），
 以及目录已经指向表根/索引根、那几页却还停在缓冲池里（checkpoint 一截 WAL 就

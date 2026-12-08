@@ -287,6 +287,9 @@ class TableRef:
     alias: Optional[str] = None
     #: ``AS OF SYSTEM TIME LSN n`` 的目标提交点；None 表示当前读。
     as_of_lsn: Optional[int] = None
+    #: ``AS OF SYSTEM TIME '<时间>'`` 的原始字面量；绑定阶段解析成 LSN。
+    #: 与 ``as_of_lsn`` 互斥（同时出现时绑定阶段会报错）。
+    as_of_time: Optional[str] = None
     joins: list[Join] = field(default_factory=list)
     #: FROM 里的派生表 ``(SELECT ...) AS alias``；普通表为 None。
     query: Optional[Union[Select, CompoundSelect, Query]] = None

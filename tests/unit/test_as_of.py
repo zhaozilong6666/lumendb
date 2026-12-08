@@ -254,11 +254,16 @@ def test_as_of_join_requires_same_target(tmp_path):
         db.close()
 
 
-def test_as_of_parser_only_accepts_lsn():
-    with pytest.raises(NotSupportedError, match="只支持 LSN"):
-        parse_sql("SELECT * FROM t AS OF SYSTEM TIME '2026-01-01'")
+def test_as_of_parser_accepts_lsn_and_time_literal():
+    # 时间字面量在语法层完全可以解析，映射到提交点发生在绑定阶段。
+    query = parse_sql("SELECT * FROM t AS OF SYSTEM TIME '2026-01-01'")[0]
+    ref = query.select.from_[0]
+    assert ref.as_of_time == "2026-01-01"
+    assert ref.as_of_lsn is None
     with pytest.raises(SQLSyntaxError, match="非负整数"):
         parse_sql("SELECT * FROM t AS OF SYSTEM TIME LSN")
+    with pytest.raises(NotSupportedError, match="只支持 LSN n 或时间字面量"):
+        parse_sql("SELECT * FROM t AS OF SYSTEM TIME 42")
 
 
 def test_as_of_survives_reopen_with_pre_checkpoint_rows(tmp_path):

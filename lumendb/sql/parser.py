@@ -1615,11 +1615,10 @@ class Parser:
         return names
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
-        """解析可选的 ``AS OF SYSTEM TIME LSN n``。
+        """解析可选的 ``AS OF SYSTEM TIME LSN n`` 或 ``TIME '<时间>'``。
 
-        目前只接受 commit LSN。时间字面量需要先把时间映射到提交点；在提交
-        账本还没有提交时间的阶段，静默把时间当成 LSN 是错误的，所以这里
-        明确拒绝并给出替代写法。
+        两种目标点都在这里收进 AST：LSN 直接可用，时间字面量由绑定阶段
+        通过提交账本映射成 LSN（账本没有提交时间时明确报错，绝不猜）。
         """
         if not (self._cur.is_keyword("AS") and self._peek_word("OF")):
             return
@@ -1627,16 +1626,19 @@ class Parser:
         self._expect_word("OF")
         self._expect_word("SYSTEM")
         self._expect_word("TIME")
-        if not self._match_word("LSN"):
+        if self._match_word("LSN"):
+            target = self._expect_int()
+            if target < 0:
+                raise self._error("AS OF 的 LSN 不能为负数")
+            ref.as_of_lsn = target
+        elif self._cur.kind == "string":
+            ref.as_of_time = self._advance().value
+        else:
             raise NotSupportedError(
-                "AS OF SYSTEM TIME 目前只支持 LSN 目标点",
-                detail="时间字面量尚未映射到持久提交点",
-                hint="先用 SHOW COMMIT LOG 找到目标提交 LSN，再写 AS OF SYSTEM TIME LSN n",
+                "AS OF SYSTEM TIME 只支持 LSN n 或时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 AS OF SYSTEM TIME LSN 42 或 AS OF SYSTEM TIME '2026-12-08 10:00:00'",
             )
-        target = self._expect_int()
-        if target < 0:
-            raise self._error("AS OF 的 LSN 不能为负数")
-        ref.as_of_lsn = target
         # 允许 ``... AS OF SYSTEM TIME LSN 7 AS t1`` 这种后置别名；别名
         # 必须放在历史子句之后，避免和 AS OF 的 AS 混淆。
         if self._match_kw("AS"):

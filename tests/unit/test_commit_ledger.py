@@ -11,16 +11,23 @@ from lumendb.storage.commit_ledger import CommitLedger
 def test_commit_ledger_roundtrip_and_retention(tmp_path):
     path = tmp_path / "commit-ledger.bin"
     ledger = CommitLedger(path, max_entries=3)
+    # v2 起 write() 返回带提交时刻的三元组；这里没给时间，按 0 记。
     retained = ledger.write([(xid, xid * 10) for xid in range(1, 6)])
-    assert retained == [(3, 30), (4, 40), (5, 50)]
+    assert retained == [(3, 30, 0), (4, 40, 0), (5, 50, 0)]
 
     reopened = CommitLedger(path, max_entries=3)
-    assert reopened.entries() == retained
+    assert reopened.entries() == [(xid, lsn) for xid, lsn, _stamp in retained]
 
     # dict 入口与 list 等价；重复 xid 取更大的 LSN。
     retained = reopened.write({1: 5, 3: 33, 6: 60, 7: 70})
-    assert retained == [(3, 33), (6, 60), (7, 70)]
-    assert CommitLedger(path, max_entries=3).entries() == retained
+    assert [(xid, lsn) for xid, lsn, _stamp in retained] == [
+        (3, 33),
+        (6, 60),
+        (7, 70),
+    ]
+    assert CommitLedger(path, max_entries=3).entries() == [
+        (xid, lsn) for xid, lsn, _stamp in retained
+    ]
 
     # 备份导出的账本必须裁到数据文件的 checkpoint，不能把领先数据的新提交
     # 一起发给副本；to_bytes(max_lsn) 仍保持完整文件头，可直接落盘重开。

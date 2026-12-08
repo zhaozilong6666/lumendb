@@ -373,8 +373,12 @@ class Binder:
         outer_schemas: Optional[list[Schema]] = None,
         history: Optional[HistoryWindow] = None,
         as_of_targets: Optional[set[int]] = None,
+        clock: Optional[Callable[[str], int]] = None,
     ) -> None:
         self.catalog = catalog
+        #: 把 ``AS OF SYSTEM TIME '<时间>'`` 解析成提交 LSN 的钩子。None 表示
+        #: 当前调用方没有提交账本，此时按时间回溯必须明确报错。
+        self.clock = clock
         #: 历史读下界；只有 ``AS OF SYSTEM TIME LSN`` 需要。
         self.history = history
         #: 同一条查询（含 CTE / 派生表 / 子查询）出现过的 AS OF 目标点。
@@ -864,6 +868,7 @@ class Binder:
             outer_schemas=[schema] + self.outer_schemas,
             history=self.history,
             as_of_targets=self.as_of_targets,
+            clock=self.clock,
         )
         binder.subquery_runner = self.subquery_runner
         binder.ctes = dict(self.ctes)
@@ -1064,7 +1069,7 @@ class Binder:
             [Token(kind, value, 0, 0) for kind, value in tokens]
             + [Token("eof", "", 0, 0)]
         ).parse_view_expression()
-        binder = Binder(self.catalog, self.params)
+        binder = Binder(self.catalog, self.params, clock=self.clock)
         binder.view_stack = frozenset({name.lower()})
         if isinstance(view_query, Query):
             binder.bind_query(view_query)
@@ -2041,7 +2046,7 @@ class Binder:
                 [Token(kind, value, 0, 0) for kind, value in tokens]
                 + [Token("eof", "", 0, 0)]
             ).parse_view_expression()
-            view_binder = Binder(self.catalog, self.params)
+            view_binder = Binder(self.catalog, self.params, clock=self.clock)
             view_binder.subquery_runner = self.subquery_runner
             view_binder.view_stack = self.view_stack | {view_key}
             self.source_dependencies.add(view_key)
@@ -2130,8 +2135,9 @@ class Binder:
 
     def _bind_relation(self, ref) -> tuple[PlanNode, Schema]:
         """绑定一个 FROM 数据源；派生表复用 CteScan 执行其子计划。"""
+        as_of_lsn = self._resolve_as_of(ref)
         if ref.query is not None:
-            if getattr(ref, "as_of_lsn", None) is not None:
+            if as_of_lsn is not None:
                 raise NotSupportedError(
                     "AS OF SYSTEM TIME 只能直接作用于基表",
                     detail="派生表是一段子查询，历史目标点必须写进它内部的基表",
@@ -2140,9 +2146,32 @@ class Binder:
             node, schema = self._bind_derived(ref)
         else:
             node, schema, _cols = self._source_for(
-                ref.name, ref.alias, getattr(ref, "as_of_lsn", None)
+                ref.name, ref.alias, as_of_lsn
             )
         return self._apply_column_aliases(ref, node, schema)
+
+    def _resolve_as_of(self, ref) -> Optional[int]:
+        """把 ``AS OF`` 的两种写法统一成 LSN；时间字面量在这里解析。
+
+        解析放在绑定阶段而不是执行阶段，是为了让同一查询的多表 JOIN 都拿
+        到同一个 LSN：两次独立解析可能跨过一个新提交，拼出“半新半旧”的行。
+        """
+        as_of_lsn = getattr(ref, "as_of_lsn", None)
+        as_of_time = getattr(ref, "as_of_time", None)
+        if as_of_lsn is not None and as_of_time is not None:
+            raise BinderError(
+                "同一个数据源不能同时给出 AS OF 的 LSN 与时间",
+                hint="只保留一个目标点：LSN n 或 '时间' 字面量",
+            )
+        if as_of_time is None:
+            return as_of_lsn
+        if self.clock is None:
+            raise NotSupportedError(
+                "当前执行器没有接入提交账本，无法按时间回溯",
+                detail="AS OF SYSTEM TIME '<时间>' 需要提交账本里的提交时刻",
+                hint="改用 AS OF SYSTEM TIME LSN n，或用 Database 打开的连接执行",
+            )
+        return int(self.clock(as_of_time))
 
     def _apply_column_aliases(
         self, ref, node: PlanNode, schema: Schema
@@ -2185,6 +2214,7 @@ class Binder:
             outer_schemas=list(self.outer_schemas),
             history=self.history,
             as_of_targets=self.as_of_targets,
+            clock=self.clock,
         )
         binder.subquery_runner = self.subquery_runner
         binder.ctes = dict(self.ctes)

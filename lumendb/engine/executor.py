@@ -14,9 +14,10 @@ import re
 import time
 import weakref
 from collections import Counter
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from ..catalog.catalog import Catalog
+from ..storage.commit_ledger import format_commit_time
 from ..catalog.diff import diff_catalogs
 from ..catalog.migration import MANUAL_PREFIX, REVIEW_PREFIX, render_migration
 from ..catalog.schema import (
@@ -202,6 +203,7 @@ class Executor:
         concurrent_dml: bool = False,
         vacuum_online_max_versions: int = VACUUM_ONLINE_MAX_VERSIONS,
         history: Optional[HistoryWindow] = None,
+        commit_clock: Optional[Callable[[str], int]] = None,
     ) -> None:
         self._bp = buffer_pool
         self._catalog = catalog
@@ -210,6 +212,9 @@ class Executor:
         #: 历史读水位；直接构造 Executor 的旧测试可以传 None，此时 AS OF
         #: 会明确报"未接入历史窗口"，而不是退回当前读。
         self._history = history
+        #: 把 ``AS OF`` 的时间字面量解析成提交 LSN 的钩子；由 Database 注入。
+        #: 直接构造 Executor 的旧测试拿不到它，此时按时间回溯会明确报错。
+        self._commit_clock = commit_clock
         self._locks = locks if locks is not None else LockManager()
         #: 写并发模式：DML 不拿数据库写者锁，由行/键锁 + 页 latch 保护。
         self._concurrent_dml = concurrent_dml
@@ -655,7 +660,12 @@ class Executor:
         )
 
     def _new_binder(self) -> Binder:
-        binder = Binder(self._catalog, self._params, history=self._history)
+        binder = Binder(
+            self._catalog,
+            self._params,
+            history=self._history,
+            clock=self._commit_clock,
+        )
         binder.subquery_runner = self._run_subquery
         return binder
 
@@ -3997,15 +4007,23 @@ class Executor:
                 "SHOW COMMIT LOG LIMIT 必须是非负整数",
                 hint="LIMIT 0 返回空结果；省略 LIMIT 查看全部",
             )
-        rows = self._txns.commit_log(stmt.limit)
+        entries = self._txns.commit_log_with_time(stmt.limit)
+        rows = [
+            (xid, lsn, format_commit_time(stamp))
+            for xid, lsn, stamp in entries
+        ]
         return Result(
             columns=[
                 ColumnMeta("xid", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("commit_lsn", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("commit_time", TypeSpec(DataType.TEXT)),
             ],
             rows=rows,
             tag=f"COMMITS {len(rows)}",
-            notice="进程内新增提交 + 启动时从当前 WAL 窗口重建；更早的持久提交历史尚未保留",
+            notice=(
+                "commit_time 是 UTC 的提交时刻，可直接用于 "
+                "AS OF SYSTEM TIME '<时间>'；unknown 表示该条早于账本 v2"
+            ),
         )
 
     def _show_history_window(self, stmt: ShowHistoryWindow) -> Result:
