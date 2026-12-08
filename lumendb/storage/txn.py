@@ -127,6 +127,10 @@ class Transaction:
     #: 本事务已经摘链/重建后不再被任何结构引用的页号。只在 COMMIT 后交给
     #: DiskManager 复用；ROLLBACK 时直接丢弃，页面仍由 WAL undo 指回旧结构。
     freed_pages: set[int] = field(default_factory=set)
+    #: 本事务写进目录、并被目录指针（表根 / 链尾 / 索引根）引用到的页号。
+    #: COMMIT 返回前必须把这些页真正写出：目录已经说"表根是这页"，页本身
+    #: 就不能还停在缓冲池里，否则掉电后目录会指向 FREE 页。
+    structure_pages: set[int] = field(default_factory=set)
     #: 本事务通过 ``BufferPool.new_page`` 新分配的页号。回滚时只有"没有别的
     #: 事务与它重叠"才敢放回空闲表：其他写事务可能已经把这些页挂进自己的
     #: 页链，提前复用会让已提交结构指向被覆盖的页。重叠场景宁可泄漏。

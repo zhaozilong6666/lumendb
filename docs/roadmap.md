@@ -1116,6 +1116,16 @@ CHECK 与视图定义在 catalog 里存的是 token，渲染时字符串字面�
 漂移检查；目录还没有任何版本时直接说明并返回 0，版本越界/打不开返回 2。
 新增 `tests/unit/test_cli_diff.py` 8 例。
 
+2026-12-08 掉电后的目录一致性：修掉两个"目录还在、页没了"的窗口——旧目录根页在
+新链与 page 0 落盘前就被放进空闲表（打开库报「页 N 不是目录页（类型 0）」），
+以及目录已经指向表根/索引根、那几页却还停在缓冲池里（checkpoint 一截 WAL 就
+再也补不回来）。现在：释放页前先钉目录链与 page 0；事务提交返回后刷
+`txn.structure_pages`（表根/链尾/索引根）；页写改成写完即 flush。另外新增恢复期
+**目录根回退**（`lumendb/catalog/recoverable.py`）：最新一版引用了页型不对的
+根页时，沿 `previous_root` 找到第一版"根页都能用"的目录并把 page 0 指过去，
+日志里明说回退了几版。新增 `tests/unit/test_catalog_recoverable.py` 9 例；
+`test_power_cut_ddl` 在 Linux 上从稳定红转绿。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

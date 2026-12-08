@@ -688,7 +688,15 @@ class DiskManager:
     def _write_page_locked(
         self, page_id: int, data: bytes | bytearray
     ) -> None:
-        """已持 ``_io_lock`` 的页写底层；故障注入与 torn 语义集中在这里。"""
+        """已持 ``_io_lock`` 的页写底层；故障注入与 torn 语义集中在这里。
+
+        写完必须 ``flush``：``write`` 只把字节放进 Python 的用户态缓冲，
+        掉电模型（以及真实进程崩溃后"页已经写出去了"的直觉）都要求这次
+        页写真正交给操作系统。留在缓冲里意味着崩溃后既没有页、也没有
+        任何可重放的证据；而 checkpoint 又可能已经把对应 WAL 记录截掉，
+        于是元数据里的 root 指向一页零字节。``flush`` 到操作系统不等于
+        持久（那要 ``fsync``），但足以让"已写"与"未写"在崩溃后分得清。
+        """
         cut = _fault_torn("disk.write_page", len(data))
         if cut is not None:
             # torn write：前半页新内容、后半页旧内容，然后明确报错。
@@ -700,6 +708,7 @@ class DiskManager:
         _fault_check("disk.write_page")
         self._fh.seek(page_id * PAGE_SIZE)
         self._fh.write(data)
+        self._fh.flush()
 
     def write_page(self, page_id: int, data: bytes | bytearray) -> None:
         if len(data) != PAGE_SIZE:

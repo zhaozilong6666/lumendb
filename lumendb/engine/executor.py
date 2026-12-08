@@ -3207,6 +3207,18 @@ class Executor:
             txn.undo_log.append(undo)
         return state
 
+    def _catalog_structure_pages(self) -> set[int]:
+        """目录结构性字段引用的页号：表根 / 链尾 / 每个索引的根。"""
+        pages: set[int] = set()
+        for table in self._catalog.tables.values():
+            for pid in (table.root_page, table.last_page):
+                if pid not in (0, INVALID_PAGE_ID):
+                    pages.add(int(pid))
+            for idx in table.indexes.values():
+                if idx.root_page not in (0, INVALID_PAGE_ID):
+                    pages.add(int(idx.root_page))
+        return pages
+
     def _catalog_structure_fingerprint(self) -> tuple:
         """整个目录的**结构性字段**指纹（不含 row_count_hint 等统计 hint）。
 
@@ -3243,6 +3255,11 @@ class Executor:
         """
         if self._catalog_structure_fingerprint() != before:
             self._persist_catalog(txn)
+            # 目录一旦落盘说“表根是页 2、索引根是页 3”，这几页就必须在
+            # COMMIT 返回前真正写出：否则掉电后目录还在、页却是 FREE，
+            # 打开库直接撞“页 N 不是目录页”。WAL redo 不保证能补——checkpoint
+            # 可能已经把记录截掉了。
+            txn.structure_pages.update(self._catalog_structure_pages())
 
     def _analyze(self, stmt: Analyze, txn: Transaction) -> Result:
         """扫描表并记录列级统计；统计是优化器输入，不改变查询结果。"""

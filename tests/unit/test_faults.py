@@ -157,6 +157,9 @@ class TestInjectedIoFailures:
     def test_page_write_failure_during_checkpoint_is_reported(self, tmp_path):
         db = self._seed(tmp_path)
         try:
+            # 结构性页现在在提交返回前就落盘了，`_seed` 之后可能一页脏页都没有；
+            # 先做一次不改结构的 UPDATE 把堆页弄脏，checkpoint 才有页可写。
+            db.execute_one("UPDATE t SET v = 'dirty' WHERE id = 1")
             faults.arm("disk.write_page@1")
             with pytest.raises((OSError, LumenError)):
                 db.checkpoint()

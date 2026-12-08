@@ -227,6 +227,17 @@ class BPlusTree:
             return getattr(self._root_cell, "root_page", INVALID_PAGE_ID)
         return self._root_value
 
+    @property
+    def _root_empty(self) -> bool:
+        """根页是否"还没有"。
+
+        目录里空索引的根有两种写法：``INVALID_PAGE_ID``（本进程写下的哨兵）
+        和 ``0``（历史/崩溃后回退版本的写法）。两者都必须当空树处理——把
+        0 当页号去读会读到 page 0（元数据页），解析成内部页后整棵树变成
+        垃圾（实测报"内部页 0 的槽位越界"）。
+        """
+        return self.root_page in (0, INVALID_PAGE_ID)
+
     @root_page.setter
     def root_page(self, page_id: int) -> None:
         self._root_value = page_id
@@ -713,7 +724,7 @@ class BPlusTree:
         return bisect.bisect_right(keys, key)
 
     def _descend(self, key: tuple) -> Page:
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             raise BTreeInvariantError(f"索引 {self.name} 的根页不存在")
         page = self._bp.fetch_page(self.root_page)
         while not self._is_leaf(page):
@@ -738,7 +749,7 @@ class BPlusTree:
         return page
 
     def _leftmost_leaf(self) -> Page:
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             raise BTreeInvariantError(f"索引 {self.name} 的根页不存在")
         page = self._bp.fetch_page(self.root_page)
         while not self._is_leaf(page):
@@ -821,7 +832,7 @@ class BPlusTree:
         跨叶重复键：本叶扫完后若最后一个前缀仍等于目标，沿 ``next_page`` 继续，
         直到遇到更大的前缀；不会漏掉分布在多个叶子上的重复键。
         """
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return []
         target = tuple(values)
         width = len(target)
@@ -900,10 +911,10 @@ class BPlusTree:
                     hint="换一个键值，或去掉 UNIQUE 约束",
                 )
 
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             # 两个线程同时插第一条时都要建根，双重检查 + 树级锁串行
             with self._root_lock:
-                if self.root_page == INVALID_PAGE_ID:
+                if self._root_empty:
                     page = self._bp.new_page(Page, owner=txn)
                     try:
                         self._init_leaf(page)
@@ -939,7 +950,7 @@ class BPlusTree:
         层先查 ``left_id in children``，命中即父页，未命中才按 key 下行。
         返回页号（不持 latch——调用方要重新 fetch + latch 后再校验，避免 TOCTOU）。
         """
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return None
         page = self._bp.fetch_page(self.root_page)
         hops = 0
@@ -1266,7 +1277,7 @@ class BPlusTree:
 
     def delete(self, txn: Transaction, values: Sequence[Any], rid: RID) -> bool:
         txn.require_active()
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return False
         key = tuple(values) + (rid[0], rid[1])
         # 并发插入可能刚把这片叶子分裂、父分隔键还没更新：第一次下探会按
@@ -1274,7 +1285,7 @@ class BPlusTree:
         # 的瞬态。短重试从当前根重新定位；实测 500 删 + 500 插时约 1/30
         # 概率命中，修复前会静默留下 old0019 这类残键。
         for attempt in range(8):
-            if self.root_page == INVALID_PAGE_ID:
+            if self._root_empty:
                 return False
             deleted, root_empty = self._delete_recursive(
                 txn, self.root_page, key
@@ -1487,7 +1498,7 @@ class BPlusTree:
             self._collapse_root_locked(txn)
 
     def _collapse_root_locked(self, txn: Transaction) -> None:
-        while self.root_page != INVALID_PAGE_ID:
+        while not self._root_empty:
             root_id = self.root_page
             root = self._bp.fetch_page(root_id)
             try:
@@ -1552,7 +1563,7 @@ class BPlusTree:
         下探子页时会**释放父锁**，根锁不冻结整棵树。所以这里显式查根页状态，
         由调用方重试，而不是拿根锁当同步屏障。
         """
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return True
         root = self._bp.fetch_page(self.root_page)
         try:
@@ -1604,7 +1615,7 @@ class BPlusTree:
 
     def _empty_head(self):
         """给 ``scan_all`` 用的空结果：根仍是一片空叶时返回它，否则返回 None。"""
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return None
         page = self._bp.fetch_page(self.root_page)
         if self._is_leaf(page) and self._nkeys(page) == 0:
@@ -1719,7 +1730,7 @@ class BPlusTree:
         low_inclusive: bool,
         high_inclusive: bool,
     ) -> Iterator[Tuple[tuple, RID]]:
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return
         page = self._descend(low)
         try:
@@ -1782,7 +1793,7 @@ class BPlusTree:
         否则 ``col > 10`` 会把 RID 更大的 ``(10, ...)`` 也当成大于边界，
         结果里混进边界值本身。
         """
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return
         page = self._descend(low) if low is not None else self._leftmost_leaf_verified()
         if page is not None:
@@ -1834,7 +1845,7 @@ class BPlusTree:
                 self._bp.unpin(page.page_id)
 
     def scan_all(self, txn: Transaction) -> Iterator[Tuple[tuple, RID]]:
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return
         head = self._scan_head()
         if head is None:
@@ -1892,7 +1903,7 @@ class BPlusTree:
         ``rebuild`` 会先丢根再插入，旧树不会再被任何目录项引用；调用方
         在提交后可以把这份列表交给空闲页表复用。只读遍历，不改页内容。
         """
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return []
         page_ids: list[int] = []
         visited: set[int] = set()
@@ -1937,7 +1948,7 @@ class BPlusTree:
     # ------------------------------------------------------------------
 
     def check_invariants(self) -> dict:
-        if self.root_page == INVALID_PAGE_ID:
+        if self._root_empty:
             return {"depth": 0, "entries": 0, "pages": 0, "leaf_pages": 0}
         stats = {"depth": 0, "entries": 0, "pages": 0, "leaf_pages": 0}
         leaf_depths: set[int] = set()

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..catalog.catalog import Catalog
+from ..catalog.recoverable import choose_recoverable_root
 from ..catalog.store import (
     CatalogStore,
     decode_catalog_payload,
@@ -485,6 +486,10 @@ class Database:
             history_cache_bytes=self._catalog_history_cache_bytes,
             history_page_budget=self._catalog_history_page_budget,
         )
+        #: 掉电后 page 0 可能指着"最新但打不开"的一版（loser 事务写的，
+        #: 引用的堆/索引根页还没落盘）。先把根页往回退到第一版能用的，
+        #: 再做一次 load；否则打开库会卡在"页 N 不是目录页"上。
+        self.catalog_fallback = self._resolve_catalog_root()
         self.catalog.load()
         self.executor = Executor(
             self.bp,
@@ -1277,6 +1282,10 @@ class Database:
             else:
                 self.txns.abort(txn)
             raise
+        # COMMIT 已经返回（WAL 已 fsync），这时才刷结构性页：目录指针
+        # （表根/链尾/索引根）指向的页必须在语句返回前真正写出。放在
+        # commit 之前会多出一次 WAL fsync，把掉电点推到事务中间。
+        self._flush_structure_pages(txn)
         self._release_freed_pages(txn)
         if checkpoint:
             self._maybe_checkpoint()
@@ -1293,6 +1302,14 @@ class Database:
             return 0
         page_ids = list(txn.freed_pages)
         txn.freed_pages.clear()
+        # 释放页之前必须先钉住"目录根页 + 当前链"。
+        #
+        # 旧根页只有在**持久化的 page 0 已经指向新链之后**才是真的不可达。
+        # 反过来做（先把它写成 FREE，再等 checkpoint 刷 page 0）会留下一个
+        # 掉电窗口：磁盘上的 page 0 还指着旧根，而那页已经被清零/复用，
+        # 重启后目录直接读不出来（页 1 不是目录页）。WAL 救不了它——checkpoint
+        # 可能已经把这些记录截掉了。
+        self._pin_catalog_before_release()
         # 不 flush_all：这些页已不可达，脏内容不需要落盘。drop_pages 只丢
         # pin==0 的页；正在 flush 的页会被临时 pin，因而会跳过——不会出现
         # "旧内容写到刚被复用的页"的窗口。
@@ -1306,6 +1323,45 @@ class Database:
             # 不能让调用方误以为 COMMIT 失败。
             _log.exception("提交后释放页失败，页号将泄漏到本次进程退出")
             return 0
+
+    def _flush_structure_pages(self, txn) -> int:
+        """把本事务登记的结构性页写下去；返回实际刷出的页数。
+
+        失败只记日志不抛：结构性页刷不动时事务仍可以提交，最坏结果是那几页
+        要靠 WAL redo 重建；把它升级成 COMMIT 失败反而会让调用方重试一个
+        可能已经生效的提交。
+        """
+        pages = getattr(txn, "structure_pages", None)
+        if not pages:
+            return 0
+        flushed = 0
+        try:
+            for page_id in sorted(pages):
+                self.bp.flush_page(page_id)
+                flushed += 1
+        except Exception:
+            _log.exception("提交前刷结构性页失败；这几页要靠 WAL redo 重建")
+        finally:
+            pages.clear()
+        return flushed
+
+    def _pin_catalog_before_release(self) -> None:
+        """把当前目录链与 page 0 先写下去，再允许旧根页进空闲表。
+
+        只刷"目录根页指得到的那条链"和 page 0：这几页是所有其它对象的
+        可达性根，值得为它们多一次 ``fsync``；普通堆/索引页不在这里付账。
+        任何一步失败都只记录不抛——释放本身是提示性回收，宁可泄漏空间。
+        """
+        try:
+            store = self.catalog._store
+            root = store.current_root()
+            if root in (0, INVALID_PAGE_ID):
+                return
+            for page_id in store.chain_page_ids(root):
+                self.bp.flush_page(page_id)
+            self.bp.flush_page(0)
+        except Exception:
+            _log.exception("释放页前钉目录链失败；页号将泄漏到本次进程退出")
 
     def checkpoint(self) -> None:
         with self._write_lock:
@@ -1405,6 +1461,43 @@ class Database:
     def maybe_checkpoint(self) -> None:
         """给服务端等非 ``Database._run`` 提交路径使用的公开钩子。"""
         self._maybe_checkpoint()
+
+    def _resolve_catalog_root(self) -> dict:
+        """把 page 0 的目录根退到第一版"根页真的能用"的目录。
+
+        只在恢复期调用一次。判据见 :mod:`lumendb.catalog.recoverable`：
+        表根页必须是 HEAP、索引根页必须是 B+ 树页；``0`` 表示空表/空索引，
+        合法。找不到可用的版本就原样返回，让 ``catalog.load()`` 照旧报错——
+        这里不把"修不了"伪装成"修好了"。
+        """
+        store = self.catalog._store
+        before = int(store.current_root())
+        root, fallbacks, problems = choose_recoverable_root(self.catalog)
+        if fallbacks == 0 or root == before:
+            return {"root": before, "fallbacks": 0, "problems": problems}
+        page = self.bp.fetch_page(0)
+        try:
+            with page.latch:
+                page.set_u32(META_OFF_CATALOG_ROOT, root)
+                self.bp.mark_dirty(page)
+        finally:
+            self.bp.unpin(0, dirty=True)
+        self.bp.flush_page(0)
+        self.disk.sync()
+        self.catalog.invalidate_payload_cache()
+        _log.warning(
+            "目录根页 %s 引用了打不开的对象（%s），已回退 %s 版到根页 %s",
+            before,
+            "；".join(problems[:3]),
+            fallbacks,
+            root,
+        )
+        return {
+            "root": root,
+            "fallbacks": fallbacks,
+            "problems": problems,
+            "before": before,
+        }
 
     def _read_catalog_chain(
         self, root: int
