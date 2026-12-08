@@ -716,6 +716,10 @@ class ShowCatalogDiff(Statement):
 @dataclass
 class ShowCommitLog(Statement):
     limit: Optional[int] = None
+    #: ``BETWEEN '<开始>' AND '<结束>'``：按提交时刻过滤，两端都含。
+    #: 绑定阶段把时间解析成 LSN，执行时按 LSN 区间裁剪，不再逐条比时间串。
+    from_time: Optional[str] = None
+    to_time: Optional[str] = None
 
 
 @dataclass

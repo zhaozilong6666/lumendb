@@ -4077,7 +4077,32 @@ class Executor:
                 "SHOW COMMIT LOG LIMIT 必须是非负整数",
                 hint="LIMIT 0 返回空结果；省略 LIMIT 查看全部",
             )
-        entries = self._txns.commit_log_with_time(stmt.limit)
+        from_lsn = None
+        to_lsn = None
+        if stmt.from_time is not None or stmt.to_time is not None:
+            if self._commit_clock is None:
+                raise NotSupportedError(
+                    "当前执行器没有接入提交账本，无法按时间过滤提交日志",
+                    detail="SHOW COMMIT LOG BETWEEN 需要把时间解析成提交 LSN",
+                    hint="去掉 BETWEEN，或用 Database 打开的连接执行",
+                )
+            from_lsn = int(self._commit_clock(stmt.from_time))
+            to_lsn = int(self._commit_clock(stmt.to_time))
+            if from_lsn > to_lsn:
+                raise BinderError(
+                    "SHOW COMMIT LOG BETWEEN 的起点晚于终点",
+                    detail=f"起点 LSN={from_lsn}，终点 LSN={to_lsn}",
+                    hint="把两个时间字面量对调，或缩小范围",
+                )
+        entries = list(self._txns.commit_log_with_time(None))
+        if from_lsn is not None and to_lsn is not None:
+            entries = [
+                item for item in entries if from_lsn <= item[1] <= to_lsn
+            ]
+        if stmt.limit is not None:
+            # 与原来的 ``SHOW COMMIT LOG LIMIT n`` 一致：取**最近** n 条，
+            # 不是最老 n 条。LIMIT 0 显式返回空。
+            entries = [] if stmt.limit == 0 else entries[-stmt.limit :]
         rows = [
             (xid, lsn, format_commit_time(stamp))
             for xid, lsn, stamp in entries

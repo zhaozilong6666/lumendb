@@ -291,6 +291,7 @@ Python 用户态缓冲里的页在掉电后既不是页、也没有可重放的�
 
 ```sql
 SHOW COMMIT LOG;                       -- 第三列 commit_time（UTC ISO-8601）
+SHOW COMMIT LOG BETWEEN '<t1>' AND '<t2>';   -- 审计：这段时间里谁提交过
 SELECT * FROM t AS OF SYSTEM TIME '2026-12-08 05:13:53.561188Z';
 ```
 

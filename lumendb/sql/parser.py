@@ -369,9 +369,28 @@ class Parser:
                 if not self._match_word("LOG"):
                     raise self._error("SHOW COMMIT 之后期望 LOG")
                 limit = None
+                from_time = None
+                to_time = None
+                if self._match_word("BETWEEN"):
+                    if self._cur.kind != "string":
+                        raise self._error(
+                            "SHOW COMMIT LOG BETWEEN 之后期望时间字面量"
+                        )
+                    from_time = self._advance().value
+                    if not self._match_word("AND"):
+                        raise self._error(
+                            "SHOW COMMIT LOG BETWEEN '<开始>' 之后期望 AND"
+                        )
+                    if self._cur.kind != "string":
+                        raise self._error(
+                            "SHOW COMMIT LOG BETWEEN ... AND 之后期望时间字面量"
+                        )
+                    to_time = self._advance().value
                 if self._match_kw("LIMIT") or self._match_word("LIMIT"):
                     limit = self._expect_int()
-                return ShowCommitLog(limit=limit)
+                return ShowCommitLog(
+                    limit=limit, from_time=from_time, to_time=to_time
+                )
             if self._match_word("HISTORY"):
                 if not self._match_word("WINDOW"):
                     raise self._error("SHOW HISTORY 之后期望 WINDOW")

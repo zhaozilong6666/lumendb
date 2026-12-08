@@ -435,7 +435,9 @@ SHOW CATALOG DIFF BETWEEN <a> AND <b> [AS MIGRATION];
                          -- **只搬 schema，不搬数据**：脚本里没有一条 DML。删表/删列
                          -- 会丢数据，需要自己先导出；列/表改名会被识别成“删 + 加”，
                          -- 此时额外输出一条 “-- 需要人工确认” 提示改用 RENAME。
-SHOW COMMIT LOG [LIMIT n];
+SHOW COMMIT LOG [BETWEEN '<开始>' AND '<结束>'] [LIMIT n];
+                         -- xid / commit_lsn / commit_time；BETWEEN 按提交
+                         -- 时刻过滤（两端都含），先筛再取最近 n 条
                          -- 跨 checkpoint 的持久提交账本；只读
                          -- LIMIT 0 返回空；只保留最近 commit_ledger_max_entries 条
 SHOW STORAGE [FROM table];

@@ -356,3 +356,62 @@ def test_explain_shows_resolved_commit_time(tmp_path):
         assert all("->" not in row[0] for row in plan)
     finally:
         db.close()
+
+
+def test_show_commit_log_between_times(tmp_path):
+    """`SHOW COMMIT LOG BETWEEN` 按提交时刻筛，两端都含；LIMIT 在筛完之后截。"""
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        first = db.commit_timeline()[-1][2]
+        db.execute_one("INSERT INTO t VALUES (2)")
+        second = db.commit_timeline()[-1][2]
+        db.execute_one("INSERT INTO t VALUES (3)")
+
+        full = db.execute_one("SHOW COMMIT LOG").rows
+        assert len(full) >= 3
+        got = db.execute_one(
+            "SHOW COMMIT LOG BETWEEN "
+            f"'{format_commit_time(first)}' AND '{format_commit_time(second)}'"
+        ).rows
+        assert [row[1] for row in got] == [row[1] for row in full[1:3]]
+        one = db.execute_one(
+            "SHOW COMMIT LOG BETWEEN "
+            f"'{format_commit_time(first)}' AND '{format_commit_time(second)}' LIMIT 1"
+        ).rows
+        assert one == got[-1:]
+    finally:
+        db.close()
+
+
+def test_show_commit_log_between_rejects_reversed_bounds(tmp_path):
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        earlier = db.commit_timeline()[-2][2]
+        later = db.commit_timeline()[-1][2]
+        with pytest.raises(BinderError):
+            db.execute_one(
+                "SHOW COMMIT LOG BETWEEN "
+                f"'{format_commit_time(later)}' AND '{format_commit_time(earlier)}'"
+            )
+    finally:
+        db.close()
+
+
+def test_show_commit_log_between_syntax(tmp_path):
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        stamp = format_commit_time(db.commit_timeline()[-1][2])
+        for sql in (
+            "SHOW COMMIT LOG BETWEEN 1 AND 2",
+            f"SHOW COMMIT LOG BETWEEN '{stamp}'",
+        ):
+            with pytest.raises(SQLSyntaxError):
+                db.execute_one(sql)
+    finally:
+        db.close()

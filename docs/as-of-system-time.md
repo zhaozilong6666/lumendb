@@ -169,6 +169,7 @@ history_retention_us=...)` 或 CLI `--retain-history 24h/7d` 打开后，VACUUM
 
 ```sql
 SHOW COMMIT LOG;                                -- 第三列 commit_time 可直接用
+SHOW COMMIT LOG BETWEEN '<t1>' AND '<t2>';      -- 只查这段时间内的提交（审计用）
 SELECT * FROM t AS OF SYSTEM TIME '2026-12-08 05:13:53.561188Z';
 SELECT * FROM t AS OF SYSTEM TIME '2026-12-08T13:13:53+08:00';
 ```
