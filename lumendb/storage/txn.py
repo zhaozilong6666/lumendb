@@ -221,7 +221,7 @@ class TransactionManager:
         # 组提交：提交记录先入队，由一个 leader 统一刷盘；其余提交等待
         # durable_lsn 覆盖自己的目标 LSN 后再标记为 COMMITTED。
         self._commit_condition = threading.Condition(self._lock)
-        self._commit_queue: list[tuple[Transaction, int]] = []
+        self._commit_queue: list[tuple[Transaction, int, int]] = []
         self._commit_leader = False
         self._commit_error: Optional[BaseException] = None
         self._xid_ceiling = max(disk.meta.next_xid, 1)
@@ -289,7 +289,12 @@ class TransactionManager:
             # 追加，调用方 abort，没有“已持久化的已提交事务”产生。
             if self._write_fence is not None and txn.wrote:
                 self._write_fence()
-            txn.last_lsn = self._wal.commit(txn.xid)
+            # 时刻在写 COMMIT 之前定下来：副本要拿到主库的提交时刻，才能
+            # 在本地按时间回溯到同一个历史点。
+            commit_stamp = self._next_commit_stamp_locked()
+            txn.last_lsn = self._wal.commit(
+                txn.xid, commit_time_us=commit_stamp
+            )
             txn.commit_record_written = True
             if self._async_interval:
                 # [Review-Fix] 异步提交：不等 fsync，先把事务标成已提交（对
@@ -301,13 +306,13 @@ class TransactionManager:
                     raise TransactionError(
                         f"事务 {txn.xid} 提交失败：WAL 刷盘错误"
                     ) from self._commit_error
-                self._mark_committed(txn)
+                self._mark_committed(txn, commit_stamp)
                 # 背压：待刷盘字节超过上限就当场同步刷一次，不让内存无界增长。
                 needs_flush = True
                 backpressure = self._wal.pending_bytes > self._async_max_pending_bytes
             else:
                 needs_flush = False
-                self._commit_queue.append((txn, txn.last_lsn))
+                self._commit_queue.append((txn, txn.last_lsn, commit_stamp))
                 follower = self._commit_leader
                 if not follower:
                     self._commit_leader = True
@@ -456,15 +461,15 @@ class TransactionManager:
                 # 也会被历史错误惊醒并报“提交失败”。
                 self._commit_error = None
                 committed_any = False
-                remaining: list[tuple[Transaction, int]] = []
-                for pending, target in batch:
+                remaining: list[tuple[Transaction, int, int]] = []
+                for pending, target, stamp in batch:
                     if pending.state is not TxnState.ACTIVE:
                         continue
                     if target <= durable:
-                        self._mark_committed(pending)
+                        self._mark_committed(pending, stamp)
                         committed_any = True
                     else:
-                        remaining.append((pending, target))
+                        remaining.append((pending, target, stamp))
                 if remaining:
                     self._commit_queue.extend(remaining)
                 if self._commit_queue:
@@ -475,7 +480,18 @@ class TransactionManager:
                 self._commit_condition.notify_all()
                 return
 
-    def _mark_committed(self, txn: Transaction) -> None:
+    def _next_commit_stamp_locked(self) -> int:
+        """分配下一个提交时刻；调用方必须持有 ``self._lock``。
+
+        严格递增：墙钟回拨（NTP 校正、快照恢复）时退化成“上一条 + 1µs”，
+        保证 LSN 序与时间序一致，按时间查才能二分。
+        """
+        now = time.time_ns() // 1000
+        stamp = now if now > self._last_commit_stamp else self._last_commit_stamp + 1
+        self._last_commit_stamp = stamp
+        return stamp
+
+    def _mark_committed(self, txn: Transaction, stamp: int = 0) -> None:
         txn.state = TxnState.COMMITTED
         if txn.commit_record_written and int(txn.last_lsn) > 0:
             lsn = int(txn.last_lsn)
@@ -484,12 +500,8 @@ class TransactionManager:
                 self._commit_order.append((txn.xid, lsn))
                 # 时间只在第一次登记时记：同一 xid 的重复标记（恢复重放、
                 # follower 唤醒）不应该把提交时刻往后推。
-                now = time.time_ns() // 1000
-                stamp = (
-                    now if now > self._last_commit_stamp
-                    else self._last_commit_stamp + 1
-                )
-                self._last_commit_stamp = stamp
+                if not stamp:
+                    stamp = self._next_commit_stamp_locked()
                 self._commit_times.setdefault(txn.xid, stamp)
         self._states[txn.xid] = TxnState.COMMITTED
         self._active.discard(txn.xid)

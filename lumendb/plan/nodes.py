@@ -60,12 +60,21 @@ class PlanNode:
         return type(self).__name__
 
 
+def _as_of_suffix(lsn: int, when: Optional[str]) -> str:
+    """EXPLAIN 里的历史读标注：按时间回溯时把解析到的 LSN 一并给人看。"""
+    if when:
+        return f" [AS OF {when} -> LSN {lsn}]"
+    return f" [AS OF LSN {lsn}]"
+
+
 @dataclass
 class Scan(PlanNode):
     table: str = ""
     alias: str = ""
     #: 历史读目标提交 LSN；None 表示当前快照。
     as_of_lsn: Optional[int] = None
+    #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
+    as_of_time: Optional[str] = None
     #: 堆表上的过滤谓词（谓词下推后可能为空）
     filter: Optional[EvalFn] = None
     #: 是否走索引（EXPLAIN 用）
@@ -77,7 +86,7 @@ class Scan(PlanNode):
         if self.alias and self.alias != self.table:
             text += f" AS {self.alias}"
         if self.as_of_lsn is not None:
-            text += f" [AS OF LSN {self.as_of_lsn}]"
+            text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         if self.index_name:
             text += f" [index {self.index_name}({', '.join(self.index_columns)})]"
         return text
@@ -94,12 +103,14 @@ class IndexLookup(PlanNode):
     key: tuple = ()
     #: 非 None 时按历史目标点回堆解析版本；索引项只提供候选根 RID。
     as_of_lsn: Optional[int] = None
+    #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
+    as_of_time: Optional[str] = None
 
     def describe(self) -> str:
         values = ", ".join(repr(v) for v in self.key)
         text = f"IndexScan {self.table} [{self.index_name}({', '.join(self.index_columns)}) = ({values})]"
         if self.as_of_lsn is not None:
-            text += f" [AS OF LSN {self.as_of_lsn}]"
+            text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
 
 
@@ -117,6 +128,8 @@ class IndexRange(PlanNode):
     high_inclusive: bool = True
     #: 非 None 时按历史目标点回堆解析版本；索引项只提供候选根 RID。
     as_of_lsn: Optional[int] = None
+    #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
+    as_of_time: Optional[str] = None
 
     def describe(self) -> str:
         lower = ", ".join(repr(v) for v in self.low) if self.low else "-inf"
@@ -129,7 +142,7 @@ class IndexRange(PlanNode):
             f"{left}{lower}, {upper}{right}"
         )
         if self.as_of_lsn is not None:
-            text += f" [AS OF LSN {self.as_of_lsn}]"
+            text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
 
 

@@ -793,6 +793,7 @@ class Executor:
                 table=node.table,
                 alias=node.alias,
                 as_of_lsn=node.as_of_lsn,
+                as_of_time=node.as_of_time,
             )
             positions = [table.column_index(c) for c in node.index_columns]
             for values in self._scan(scan, txn):
@@ -835,6 +836,7 @@ class Executor:
                     table=node.table,
                     alias=node.alias,
                     as_of_lsn=node.as_of_lsn,
+                    as_of_time=node.as_of_time,
                 ),
                 txn,
             )

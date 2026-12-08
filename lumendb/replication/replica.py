@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import struct
 import ssl
 import threading
 import time
@@ -618,6 +619,11 @@ class Replica:
                 # WAL 账本，必须在这里把提交点补进内存账本和持久账本，否则
                 # 基准备份之后的历史读会停在基准备份的 checkpoint LSN。
                 self.db.txns.install_commit_lsns({record.xid: record.lsn})
+                # 提交时刻跟着 COMMIT 记录过来；副本按主库时间回溯才一致。
+                if len(record.payload) >= 8:
+                    stamp = int(struct.unpack_from("<Q", record.payload, 0)[0])
+                    if stamp:
+                        self.db.txns.install_commit_times({record.xid: stamp})
                 committed = True
             elif record.rtype == LogType.ABORT:
                 self.db.txns.note_replica_state(record.xid, TxnState.ABORTED)
@@ -629,8 +635,9 @@ class Replica:
         if committed:
             # 每批有提交就原子重写账本。副本不跑 checkpoint，不能等主库的
             # checkpoint 才落盘；写到一半崩溃时旧账本仍完整，重启后最多
-            # 重放本批 WAL 补回这些提交点。
-            self.db.commit_ledger.write(self.db.txns.commit_log())
+            # 重放本批 WAL 补回这些提交点。账本要带提交时刻，否则副本重启
+            # 后按时间回溯会报“缺少提交时刻”。
+            self.db.commit_ledger.write(self.db.txns.commit_log_with_time())
         return count
 
     def _apply_page_image(self, record) -> None:

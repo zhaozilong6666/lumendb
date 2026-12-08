@@ -23,7 +23,7 @@ def test_commit_record_failure_leaves_no_dirty_state(tmp_path, monkeypatch):
 
     real_commit = db.wal.commit
 
-    def boom(xid: int) -> int:
+    def boom(xid: int, **kwargs: int) -> int:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(db.wal, "commit", boom)
@@ -47,7 +47,7 @@ def test_auto_commit_statement_failure_is_reported_and_recoverable(
     db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
     real_commit = db.wal.commit
 
-    def boom(xid: int) -> int:
+    def boom(xid: int, **kwargs: int) -> int:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(db.wal, "commit", boom)

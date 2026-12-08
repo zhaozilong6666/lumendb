@@ -328,3 +328,31 @@ def test_vacuum_retain_time_rejects_bad_combinations(tmp_path):
             db.execute("VACUUM RETAIN TIME 42")
     finally:
         db.close()
+
+
+def test_explain_shows_resolved_commit_time(tmp_path):
+    """``EXPLAIN`` 要把“用户写的时刻”和“解析到的 LSN”一起显示。
+
+    按时间回溯最容易踩的坑是：写的时刻其实落到了上一版，用户却以为看到了
+    新版。EXPLAIN 把解析结果摆出来，一眼就能核对。
+    """
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1), (2)")
+        stamp = db.commit_timeline()[-1][2]
+        when = format_commit_time(stamp)
+        plan = db.execute_one(
+            f"EXPLAIN SELECT * FROM t AS OF SYSTEM TIME '{when}' WHERE id = 1"
+        ).rows
+        text = "\n".join(row[0] for row in plan)
+        assert when in text
+        assert "LSN" in text
+        # 只写 LSN 时不出现时刻标注，保持输出简短
+        lsn = db.commit_timeline()[-1][1]
+        plan = db.execute_one(
+            f"EXPLAIN SELECT * FROM t AS OF SYSTEM TIME LSN {lsn}"
+        ).rows
+        assert all("->" not in row[0] for row in plan)
+    finally:
+        db.close()

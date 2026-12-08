@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import threading
 import logging
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -434,11 +435,16 @@ class RecoveryManager:
         for rec in self._wal.read_all():
             if rec.rtype != LogType.COMMIT or rec.lsn > checkpoint_lsn:
                 continue
+            # COMMIT 记录里带着提交时写下的时刻；没有（旧记录）才回退到当前
+            # 时间。回退值只用于“刚刚提交、内存账本还没登记”的极窄窗口。
+            recorded = 0
+            if len(rec.payload) >= 8:
+                recorded = int(struct.unpack_from("<Q", rec.payload, 0)[0])
             previous = entries.get(rec.xid)
             if previous is None:
-                entries[rec.xid] = (rec.lsn, now_stamp)
+                entries[rec.xid] = (rec.lsn, recorded or now_stamp)
             elif rec.lsn > previous[0]:
-                entries[rec.xid] = (rec.lsn, previous[1] or now_stamp)
+                entries[rec.xid] = (rec.lsn, previous[1] or recorded or now_stamp)
         return [
             (xid, lsn, stamp)
             for xid, (lsn, stamp) in sorted(

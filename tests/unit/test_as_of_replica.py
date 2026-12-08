@@ -20,6 +20,7 @@ import pytest
 from lumendb.engine.database import Database
 from lumendb.errors import BinderError, NotSupportedError
 from lumendb.replication.replica import Replica
+from lumendb.storage.commit_ledger import format_commit_time
 
 
 def _setup(tmp_path):
@@ -97,6 +98,81 @@ def test_as_of_after_applying_sees_the_applied_history(tmp_path):
             f"SELECT id FROM t AS OF SYSTEM TIME LSN {floor} ORDER BY id"
         ).rows
         assert rows == [(1,), (2,)]
+    finally:
+        replica.db.close()
+        primary.close()
+
+
+def test_replica_learns_commit_time_from_the_commit_record(tmp_path):
+    """提交时刻随 COMMIT 记录一起到副本，不是副本自己另记一次。
+
+    副本按主库的提交顺序重放；只有拿到**主库的**时刻，``AS OF ... '<时间>'``
+    才会和主库停在同一版。这条用例钉住的是：两边账本里同一 xid 的时间列一致。
+    """
+    primary, replica, floor = _setup(tmp_path)
+    try:
+        for i in range(3, 6):
+            primary.execute_one(f"INSERT INTO t VALUES ({i}, 'v{i}')")
+        replica.apply_from_primary(primary)
+
+        primary_log = {
+            xid: (lsn, stamp) for xid, lsn, stamp in primary.commit_timeline()
+        }
+        replica_log = {
+            xid: (lsn, stamp) for xid, lsn, stamp in replica.db.commit_timeline()
+        }
+        assert set(replica_log) <= set(primary_log)
+        for xid, (lsn, stamp) in replica_log.items():
+            assert (primary_log[xid][0], primary_log[xid][1]) == (lsn, stamp)
+
+        # SHOW COMMIT LOG 的时间列也必须是真时刻，不是 'unknown'
+        times = [row[-1] for row in replica.execute_one("SHOW COMMIT LOG").rows]
+        assert times and all(":" in value for value in times)
+    finally:
+        replica.db.close()
+        primary.close()
+
+
+def test_as_of_by_commit_time_on_replica_matches_primary(tmp_path):
+    primary, replica, floor = _setup(tmp_path)
+    try:
+        primary.execute_one("INSERT INTO t VALUES (3, 'three')")
+        primary.execute_one("DELETE FROM t WHERE id = 2")
+        replica.apply_from_primary(primary)
+
+        timeline = replica.db.commit_timeline()
+        assert timeline
+        for xid, lsn, stamp in timeline:
+            when = format_commit_time(stamp)
+            expected = primary.execute(
+                f"SELECT id FROM t AS OF SYSTEM TIME '{when}' ORDER BY id"
+            )[0].rows
+            actual = replica.execute_one(
+                f"SELECT id FROM t AS OF SYSTEM TIME '{when}' ORDER BY id"
+            ).rows
+            assert actual == expected, f"xid={xid} when={when}"
+    finally:
+        replica.db.close()
+        primary.close()
+
+
+def test_replica_commit_times_survive_restart(tmp_path):
+    """副本重启后账本里的时间还在：否则按时间回溯会退化成“未知时刻”。"""
+    primary, replica, floor = _setup(tmp_path)
+    try:
+        primary.execute_one("INSERT INTO t VALUES (7, 'seven')")
+        replica.apply_from_primary(primary)
+        before = replica.db.commit_timeline()
+        replica.db.close()
+
+        replica = Replica(tmp_path / "replica")
+        after = replica.db.commit_timeline()
+        assert after == before
+        stamp = after[-1][2]
+        rows = replica.execute_one(
+            f"SELECT id FROM t AS OF SYSTEM TIME '{format_commit_time(stamp)}' ORDER BY id"
+        ).rows
+        assert (7,) in rows
     finally:
         replica.db.close()
         primary.close()

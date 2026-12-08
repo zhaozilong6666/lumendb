@@ -284,8 +284,15 @@ class WAL:
     def begin(self, xid: int) -> int:
         return self.append(xid, LogType.BEGIN)
 
-    def commit(self, xid: int) -> int:
-        return self.append(xid, LogType.COMMIT)
+    def commit(self, xid: int, *, commit_time_us: int = 0) -> int:
+        """写 COMMIT 记录；``commit_time_us`` 非零时随记录带到副本。
+
+        时间戳放在 COMMIT 的 payload 里，而不是副本自己再记一次：副本按主库的
+        提交顺序重放，只有拿到**主库的提交时刻**，``AS OF ... '<时间>'`` 在副本
+        上才能和主库读到同一个历史点。旧记录没有 payload，按“时间未知”处理。
+        """
+        payload = struct.pack("<Q", int(commit_time_us)) if commit_time_us else b""
+        return self.append(xid, LogType.COMMIT, payload)
 
     def abort(self, xid: int) -> int:
         return self.append(xid, LogType.ABORT)

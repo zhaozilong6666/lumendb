@@ -1493,6 +1493,7 @@ class Binder:
             index_columns=index.columns,
             key=(value,),
             as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
             estimated=CostEstimate(
                 rows=estimate.rows,
                 cpu=estimate.cpu,
@@ -1583,6 +1584,7 @@ class Binder:
             low_inclusive=low_inclusive,
             high_inclusive=high_inclusive,
             as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
             estimated=CostEstimate(
                 rows=estimate.rows,
                 cpu=estimate.cpu,
@@ -2148,6 +2150,10 @@ class Binder:
             node, schema, _cols = self._source_for(
                 ref.name, ref.alias, as_of_lsn
             )
+        # 目标时刻只是给人看的诊断信息，挂在计划节点上供 EXPLAIN 展示；
+        # 执行用的是已经解析好的 LSN，二者不会分叉。
+        if getattr(ref, "as_of_time", None) is not None:
+            node.as_of_time = str(ref.as_of_time)
         return self._apply_column_aliases(ref, node, schema)
 
     def _resolve_as_of(self, ref) -> Optional[int]:

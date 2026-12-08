@@ -6,7 +6,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2991 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+- 全量测试：2995 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
   2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
@@ -1127,7 +1127,7 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 与 `AS OF SYSTEM TIME` 等价，解析器按后置别名规则避开 `FOR` 被当表别名的坑）；
 `VACUUM [table] RETAIN TIME '<时间>'` 用提交账本把时间解析成 LSN，再走已有的
 保 RID 在线回收——"保留最近 24 小时可回溯"不必自己算 LSN。两者与 `FULL` 互斥、
-窗口外明确报错。全量 2991 passed。
+窗口外明确报错。全部 2991 例通过。
 
 2026-12-08 时间回溯的三处收口：提交时刻改成**严格递增**（墙钟回拨时记
 `max(now, 上一条+1µs)`），LSN 序与时间序因此同序，按时间查用 `bisect_right`
@@ -1154,6 +1154,17 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 根页时，沿 `previous_root` 找到第一版"根页都能用"的目录并把 page 0 指过去，
 日志里明说回退了几版。新增 `tests/unit/test_catalog_recoverable.py` 9 例；
 `test_power_cut_ddl` 在 Linux 上从稳定红转绿。
+
+2026-12-08 副本同步主库的提交时刻：`AS OF '<时间>'` 之前只在主库成立——副本应用
+主库 WAL 时只登记 `xid -> LSN`，时间一律记 0，于是副本一旦按时间回溯就会撞上
+"未知时刻夹层"而报错，重启后账本更是整段 unknown。现在 8 字节微秒时间戳直接
+写进 `COMMIT` 记录的 payload（旧记录没有 payload，按未知处理，不需要迁移）；
+副本 `_apply_records` 解析后 `install_commit_times`，本地账本改用
+`commit_log_with_time()` 原子重写，重启后仍在。主库写、副本读，两边的“同一时刻”
+因此指向同一个提交点——不是各记一份、靠时钟碰巧接近。副本换主后新主从账本里
+最大时刻继续严格递增。新增 `tests/unit/test_as_of_replica.py` 3 例（主副本同点、
+启动面板相等、重启保持），并让 `EXPLAIN` 把时间回溯解析出的 LSN 一起显示
+（`[AS OF '<时刻>' -> LSN n]`），加 1 例。全量 2995 例通过。
 
 ## 明确不做
 
