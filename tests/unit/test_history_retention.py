@@ -102,3 +102,54 @@ def test_cli_duration_parser():
         _parse_duration("1h30m")
     with pytest.raises(ValueError):
         _parse_duration("0h")
+
+
+def test_vacuum_retain_interval_keeps_the_window(tmp_path):
+    """SQL 入口：``VACUUM t RETAIN INTERVAL '1 hour'`` 等价于一次性的库级保留。"""
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        db.execute_one("INSERT INTO t VALUES (1, 'a')")
+        at_insert = db.commit_timeline()[-1][2]
+        db.execute_one("UPDATE t SET v = 'b' WHERE id = 1")
+        at_update = db.commit_timeline()[-1][2]
+        db.execute_one("DELETE FROM t WHERE id = 1")
+        db.execute_one("VACUUM t RETAIN INTERVAL '1 hour'")
+        floor = db.execute_one("SHOW HISTORY WINDOW").rows[0][1]
+        assert floor <= at_insert
+        assert db.execute_one(
+            f"SELECT v FROM t AS OF SYSTEM TIME '{format_commit_time(at_insert)}'"
+        ).rows == [("a",)]
+        assert db.execute_one(
+            f"SELECT v FROM t AS OF SYSTEM TIME '{format_commit_time(at_update)}'"
+        ).rows == [("b",)]
+    finally:
+        db.close()
+
+
+def test_vacuum_retain_interval_parses_units_and_rejects_garbage(tmp_path):
+    from lumendb.errors import SQLSyntaxError
+
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        db.execute_one("VACUUM t RETAIN INTERVAL '30 minutes'")
+        for bad in ("'1h30m'", "'-1h'", "'soon'"):
+            with pytest.raises(SQLSyntaxError):
+                db.execute_one(f"VACUUM t RETAIN INTERVAL {bad}")
+    finally:
+        db.close()
+
+
+def test_vacuum_retain_interval_with_full_is_rejected(tmp_path):
+    from lumendb.errors import NotSupportedError
+
+    db = Database(tmp_path / "db")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute_one("INSERT INTO t VALUES (1)")
+        with pytest.raises(NotSupportedError):
+            db.execute_one("VACUUM FULL t RETAIN INTERVAL '1 hour'")
+    finally:
+        db.close()

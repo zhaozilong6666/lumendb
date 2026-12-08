@@ -6,7 +6,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3000 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+- 全量测试：3003 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
   2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
@@ -1177,6 +1177,14 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 `VACUUM FULL` 显式 opt-out 并重置窗口。新增 `tests/unit/test_history_retention.py`
 5 例（窗口内三点可读、关闭策略时旧点拒绝、超长保留、FULL 不被挡住、CLI 时长解析），
 全量 3000 例通过。
+
+2026-12-08 保留策略补 SQL 入口：`VACUUM t RETAIN INTERVAL '1 hour'`。上一版的
+自动保留只能靠打开库时配置，改一次策略要重启；现在按语句也能指定，且与库级
+策略共用同一套区间判据（`keep_versions_after_lsn`）和时长解析
+（`lumendb/sql/duration.py`，CLI `--retain-history` 也换成它，两处不会再各写一套
+单位表）。时长支持 `90s` / `30 minutes` / `24h` / `7 days` / `2w`，裸数字按秒；
+`INTERVAL` 与 `FULL` 互斥，未知单位、复合写法在解析期就报错。新增 3 例
+（窗口三点可读、单位与垃圾输入、与 FULL 互斥），全量 3003 例通过。
 
 ## 明确不做
 

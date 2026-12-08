@@ -303,24 +303,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def _parse_duration(text: str) -> int:
-    """把 ``90s`` / ``30m`` / ``24h`` / ``7d`` 解析成秒；裸数字按秒。
+    """CLI 的 ``--retain-history``：规则与 SQL 的 RETAIN INTERVAL 共用一份。"""
+    from .sql.duration import DurationError, parse_duration
 
-    只接受一个“整数 + 单位”，不做 ``1h30m`` 这类复合解析：命令行上写错单位
-    的代价是历史被提前回收，宁可少支持一种写法。
-    """
-    value = str(text).strip().lower()
-    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if value and value[-1] in unit:
-        number, scale = value[:-1], unit[value[-1]]
-    else:
-        number, scale = value, 1
     try:
-        amount = int(number)
-    except ValueError:
-        raise ValueError(f"无法解析时长 {text!r}；用 90s / 30m / 24h / 7d") from None
-    if amount <= 0:
-        raise ValueError("时长必须为正数")
-    return amount * scale
+        return parse_duration(text)
+    except DurationError as exc:
+        raise ValueError(str(exc)) from None
 
 
 def _retention_us(args: argparse.Namespace) -> int:

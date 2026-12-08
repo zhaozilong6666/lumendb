@@ -785,6 +785,10 @@ class Vacuum(Statement):
     retain_lsn: Optional[int] = None
     #: ``RETAIN TIME '<时间>'``：执行时用提交账本解析成 LSN，再走同一条路径。
     retain_time: Optional[str] = None
+    #: ``RETAIN INTERVAL '<时长>'``（秒）：保留“现在 - 时长”起的整段窗口，
+    #: 按区间判据而不是单点，等价于 ``Database(history_retention_us=...)``
+    #: 的一次性版本。
+    retain_interval: Optional[int] = None
     shrink: bool = False
     #: 整表重排到空闲表低页（``VACUUM FULL``）；RID 变化，索引整体重建。
     full: bool = False

@@ -12,6 +12,7 @@ from functools import lru_cache
 from typing import Optional
 
 from ..datatypes import DataType, TypeSpec
+from .duration import DurationError, parse_duration
 from ..errors import BinderError, NotSupportedError, SQLSyntaxError
 from .ast import (
     Analyze,
@@ -447,6 +448,7 @@ class Parser:
                 table = self._parse_ident("表名")
             retain = None
             retain_time = None
+            retain_interval = None
             if self._match_word("RETAIN"):
                 if self._match_word("LSN"):
                     retain = self._expect_int()
@@ -458,15 +460,27 @@ class Parser:
                             "VACUUM ... RETAIN TIME 之后期望时间字面量"
                         )
                     retain_time = self._advance().value
+                elif self._match_word("INTERVAL"):
+                    if self._cur.kind != "string":
+                        raise self._error(
+                            "VACUUM ... RETAIN INTERVAL 之后期望时长字面量"
+                        )
+                    raw = self._advance().value
+                    try:
+                        retain_interval = parse_duration(raw)
+                    except DurationError as exc:
+                        raise self._error(str(exc)) from None
                 else:
                     raise self._error(
-                        "VACUUM ... RETAIN 之后期望 LSN n 或 TIME '<时间>'"
+                        "VACUUM ... RETAIN 之后期望 LSN n、TIME '<时间>' 或 "
+                        "INTERVAL '<时长>'"
                     )
             shrink = self._match_word("SHRINK") is not None
             return Vacuum(
                 table,
                 retain_lsn=retain,
                 retain_time=retain_time,
+                retain_interval=retain_interval,
                 shrink=shrink,
                 full=full,
             )

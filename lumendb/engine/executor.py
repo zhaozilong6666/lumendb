@@ -3482,12 +3482,31 @@ class Executor:
                     hint="改用 VACUUM RETAIN LSN n，或用 Database 打开的连接执行",
                 )
             retain = int(self._commit_clock(stmt.retain_time))
+        # ``RETAIN INTERVAL '<时长>'`` 与库级自动保留共用同一套区间判据：
+        # 截止点 = 现在 - 时长，按“区间保留”处理（点保留会漏掉窗口内插入
+        # 又删除的行）。
+        retention_us = self._history_retention_us
+        retain_range = bool(getattr(stmt, "retain_interval", None))
+        if stmt.retain_interval is not None:
+            if stmt.full:
+                raise NotSupportedError(
+                    "VACUUM FULL 不能与 RETAIN INTERVAL 同时使用",
+                    detail="FULL 会把每行重排成只剩根元组，保留窗口随之作废",
+                    hint="要保住最近一段历史就省略 FULL",
+                )
+            if self._commit_stamp_clock is None:
+                raise NotSupportedError(
+                    "当前执行器没有接入提交账本，无法按区间保留",
+                    detail="RETAIN INTERVAL 需要把“现在 - 时长”映射成提交 LSN",
+                    hint="改用 VACUUM RETAIN LSN n 或 RETAIN TIME '<时间>'",
+                )
+            retention_us = int(stmt.retain_interval) * 1_000_000
         # ``VACUUM FULL`` 是显式的“重排成只剩根元组”，它自己就会丢掉所有旧
         # 版本；自动保留策略在这里让位，不把 FULL 变成一条永远失败的语句。
         if (
             not stmt.full
             and retain is None
-            and self._history_retention_us > 0
+            and retention_us > 0
             and self._history is not None
             and self._commit_stamp_clock is not None
         ):
@@ -3495,7 +3514,7 @@ class Executor:
             # 最新。账本覆盖不到那么早、或算出的点早于当前下界时，退化成
             # “不动下界”（等价于 retain=floor），保留策略只是尽力，不让
             # VACUUM 因此失败。
-            cutoff = time.time_ns() // 1000 - self._history_retention_us
+            cutoff = time.time_ns() // 1000 - retention_us
             floor_lsn = self._history.floor_lsn
             try:
                 auto = int(self._commit_stamp_clock(cutoff))
@@ -3512,6 +3531,7 @@ class Executor:
                 # 走原来的“推进到最新”路径，避免白跑一遍保 RID 回收。
                 if auto < latest:
                     retain = auto
+                    retain_range = True
         if stmt.full and retain is not None:
             raise NotSupportedError(
                 "VACUUM FULL 不能与 RETAIN 同时使用",
@@ -3545,11 +3565,8 @@ class Executor:
                 # 不再需要（删除/覆盖都发生在这个位置之前）。保守抬到 WAL 的
                 # 下一个 LSN，避免把正好在 VACUUM 里提交的版本算进可读窗口。
                 self._history.advance(self._wal.next_lsn)
-        #: 自动保留策略标记：retain 来自“现在 - 保留时长”，按区间保留处理；
-        #: 显式 RETAIN 仍只保护那一个目标点（语义不变）。
-        retain_range = False
-        if retain is not None and self._history_retention_us > 0 and stmt.retain_lsn is None and stmt.retain_time is None:
-            retain_range = True
+        # 显式 RETAIN LSN/TIME 仍只保护那一个目标点（语义不变）；
+        # retain_range 只在“现在 - 时长”的区间语义下为真。
         retain_entries: Optional[dict[int, int]] = None
         if retain is not None:
             if self._history is None:

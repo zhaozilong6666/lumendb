@@ -474,11 +474,15 @@ ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
                          -- 行数仍精确；不写 SAMPLE 时全量统计
 REINDEX [TABLE] table;   -- 按堆表当前内容重建该表所有索引
-VACUUM [FULL] [table] [RETAIN LSN n | RETAIN TIME '<时间>'] [SHRINK];
+VACUUM [FULL] [table] [RETAIN LSN n | RETAIN TIME '<时间>' |
+       RETAIN INTERVAL '<时长>'] [SHRINK];
                          -- 回收死版本；RETAIN 强制保 RID 的在线回收，额外保留
                          -- 目标点仍可见的版本，并把结构下界停在目标点；
                          -- RETAIN TIME 用提交账本把时间解析成 LSN（UTC 解释，
                          -- 与 AS OF SYSTEM TIME 的时间语义一致）；
+                         -- RETAIN INTERVAL '24h'：保留“现在 - 时长”起的整段
+                         -- 窗口（区间判据，窗口内插入又删除的行也会留下），
+                         -- 时长支持 90s / 30 minutes / 24h / 7 days；
                          -- 目标必须落在当前历史窗口内。不带表名处理所有表
                          -- FULL：把可见行搬进一条由空闲表低页拼成的新堆链并
                          -- 重建索引（RID 整体更换）。普通 VACUUM 原地重排、

@@ -114,7 +114,9 @@ history_retention_us=...)` 或 CLI `--retain-history 24h/7d` 打开后，VACUUM
 而不是单点：截止点之后创建的版本也会保留（否则“截止点之后插入、之后又删除”
 的行会在下一次 VACUUM 被当成死版本清掉）。代价是表上再也走不了离线重排
 （离线 VACUUM 会把每行压成一条根元组），历史窗口内的磁盘占用随版本数增长；
-`VACUUM FULL` 是显式 opt-out，会重置保留窗口。
+`VACUUM FULL` 是显式 opt-out，会重置保留窗口。一次性版本写成
+`VACUUM t RETAIN INTERVAL '1 hour'`，与库级策略共用同一套区间判据和时长解析
+（`lumendb/sql/duration.py`，CLI 的 `--retain-history` 也用它）。
 
 ### P1 剩余面
 

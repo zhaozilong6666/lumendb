@@ -522,8 +522,7 @@ class Database:
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
             commit_clock=self.commit_lsn_at_time,
-            commit_stamp_clock=(self.commit_lsn_at_epoch
-                                if self._history_retention_us else None),
+            commit_stamp_clock=self.commit_lsn_at_epoch,
             history_retention_us=self._history_retention_us,
         )
 
@@ -689,8 +688,7 @@ class Database:
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
             commit_clock=self.commit_lsn_at_time,
-            commit_stamp_clock=(self.commit_lsn_at_epoch
-                                if self._history_retention_us else None),
+            commit_stamp_clock=self.commit_lsn_at_epoch,
             history_retention_us=self._history_retention_us,
         )
 

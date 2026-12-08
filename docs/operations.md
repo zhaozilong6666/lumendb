@@ -317,6 +317,12 @@ lumendb exec --path ./data --retain-history 24h \
   "INSERT INTO t VALUES (1,'a'); UPDATE t SET v='b' WHERE id=1; DELETE FROM t WHERE id=1; VACUUM t;"
 ```
 
+同一条策略也能按语句用：
+
+```sql
+VACUUM t RETAIN INTERVAL '1 hour';   -- 只对这次 VACUUM 生效
+```
+
 执行器把截止点解析成提交 LSN（`现在 - 保留时长`），走保 RID 的在线回收：
 
 - 截止点之后**创建**的版本一律保留——只在“截止点那一刻可见”的版本不够，
