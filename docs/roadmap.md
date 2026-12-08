@@ -6,7 +6,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2906 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+- 全量测试：2985 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
   2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
@@ -1115,6 +1115,13 @@ CHECK 与视图定义在 catalog 里存的是 token，渲染时字符串字面�
 `--json` 给机器读，`--fail-on-diff` 在有差异时返回 1 以便放进 CI 做 schema
 漂移检查；目录还没有任何版本时直接说明并返回 0，版本越界/打不开返回 2。
 新增 `tests/unit/test_cli_diff.py` 8 例。
+
+2026-12-08 修正副本掉电模型的假红：`ReplicaPowerCut` 只记录**安装模型之后**打开的
+fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.sync()` 的 fsync
+因此落在空路径上——模型把"已经 fsync 过的页"当成丢失，`test_power_cut_at_every_fsync_converges`
+从合并进来就一直红。现在 fsync 拿不到路径时按 inode 认领 `lumendb.data` /
+`replica.lsn` / `commit-ledger.bin`，`tests/crash` 58 例全绿；引擎侧的
+"页先落盘、marker 后推进"顺序不变量本来就成立。
 
 2026-12-08 `AS OF SYSTEM TIME '<时间>'`：提交账本升到 v2，每条记录多一个微秒级
 `commit_time`（UTC）。时间字面量在**绑定阶段**解析成 LSN，语义是"目标时刻及以前

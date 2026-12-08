@@ -137,7 +137,7 @@ class ReplicaPowerCut:
     def fsync(self, fd: int) -> None:
         if self.dead:
             return
-        path = self._paths.get(fd, "")
+        path = self._paths.get(fd, "") or self._identify_fd(fd)
         # cut_at 是**1 起**的：cut_at=1 表示"第 1 次 fsync 之前断电"，
         # cut_at=total 表示"最后一次 fsync 之前断电"。用 0 起会让 total 这个点
         # 永远触发不到（实测就是这么发现计数差 1 的）。
@@ -148,6 +148,29 @@ class ReplicaPowerCut:
         self._real_fsync(fd)
         self.count += 1
         self._snapshot(path)
+
+    def _identify_fd(self, fd: int) -> str:
+        """长寿命文件句柄的兜底识别：按 inode 认领三个支点文件。
+
+        ``_paths`` 只能记到**安装模型之后**才打开的 fd。副本的数据文件句柄是
+        ``Replica.bootstrap`` 时就打开的，安装模型时它已经在文件表里；如果不
+        按 inode 认领，``disk.sync()`` 的 fsync 就落在 "" 上，数据文件快照永远
+        停在 bootstrap——模型会把**已经 fsync 过的页**当成丢失（假红）。
+        真实崩溃里 fsync 过的页当然还在，所以这个兜底是模型的正确性问题，
+        不是放宽判据。
+        """
+        try:
+            stat = os.fstat(fd)
+        except OSError:
+            return ""
+        for candidate in (self.data_path, self.marker_path, self.ledger_path):
+            try:
+                other = os.stat(candidate)
+            except OSError:
+                continue
+            if (stat.st_dev, stat.st_ino) == (other.st_dev, other.st_ino):
+                return str(candidate)
+        return ""
 
     def _snapshot(self, path: str) -> None:
         if not path:
