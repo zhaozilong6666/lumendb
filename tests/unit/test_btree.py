@@ -15,6 +15,7 @@ from lumendb.datatypes import DataType, TypeSpec
 from lumendb.errors import BTreeInvariantError, DuplicateKeyError
 from lumendb.storage.bufferpool import BufferPoolManager
 from lumendb.storage.btree import BPlusTree, KeyCodec
+from lumendb.storage.page import Page, PageType
 from lumendb.storage.pager import DiskManager
 from lumendb.storage.txn import TransactionManager
 from lumendb.storage.wal import WAL
@@ -423,3 +424,61 @@ class TestInvariants:
         with pytest.raises(BTreeInvariantError):
             tree.check_invariants()
         txns.abort(txn)
+
+
+class TestPageLSN:
+    """索引页的 ``pageLSN`` 必须跟着每次修改前进。
+
+    这条不变量曾经是坏的，而且坏得很隐蔽：``_commit_page`` 末尾用"提交前的
+    整页拷贝"覆盖 ``page.buf``，把 ``log_page_update`` 刚盖上的 LSN 又写回旧值
+    ——新页永远停在 0。后果不是查询出错（缓冲池里内容是对的），而是**页级增量
+    基准备份**（只传 ``pageLSN > base_lsn`` 的页）整片跳过索引页：重建出来的
+    副本索引缺条目，点查不到、顺序扫描却能扫到。
+    """
+
+    def _build(self, tmp_path, rows: int = 200):
+        from lumendb.engine.database import Database
+
+        db = Database(tmp_path / "db")
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        for i in range(rows):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, 'v{i}')")
+        return db
+
+    def test_index_pages_carry_an_lsn_after_writes(self, tmp_path):
+        db = self._build(tmp_path)
+        try:
+            db.checkpoint()
+            index = db.catalog.get_table("t").indexes["t_pkey"]
+            seen = 0
+            for page_id in range(db.disk.num_pages):
+                raw = db.disk.read_page(page_id)
+                # 注意是 Page(page_id, data)，只传一个参数会被当成 page_id，
+                # 于是拿到一整页零（我第一版就这么写，白白多查了一轮）。
+                page = Page(page_id, raw)
+                if page.page_type in (PageType.BTREE_LEAF, PageType.BTREE_INTERNAL):
+                    lsn = int.from_bytes(raw[24:32], "little")
+                    assert lsn > 0, f"索引页 {page_id} 的 pageLSN 是 0"
+                    seen += 1
+            assert seen > 0 and index.root_page is not None
+        finally:
+            db.close()
+
+    def test_index_page_lsn_advances_with_new_writes(self, tmp_path):
+        """再写一批之后，根页的 pageLSN 必须变大（不是停在初始值）。"""
+        db = self._build(tmp_path, rows=50)
+        try:
+            db.checkpoint()
+            index = db.catalog.get_table("t").indexes["t_pkey"]
+            before = int.from_bytes(
+                db.disk.read_page(index.root_page)[24:32], "little"
+            )
+            for i in range(50, 120):
+                db.execute_one(f"INSERT INTO t VALUES ({i}, 'v{i}')")
+            db.checkpoint()
+            after = int.from_bytes(
+                db.disk.read_page(index.root_page)[24:32], "little"
+            )
+            assert after > before, f"根页 pageLSN 没有前进：{before} → {after}"
+        finally:
+            db.close()

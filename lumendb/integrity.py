@@ -22,6 +22,9 @@
 | `freelist.bad_entry` | 空闲表里出现非法页号（0 / 越界 / 重复） |
 | `freelist.live_page` | 空闲表把目录根或表根登记成了可复用 |
 | `ledger.not_monotonic` | 提交账本的 LSN 不严格递增或超出 WAL 末尾 |
+| `page.lsn_zero` | 页里有条目却 `pageLSN=0` —— 页级增量备份会整片跳过它 |
+| `mvcc.unreachable_row` | 一行的**唯一**物理版本属于未提交/已中止的事务，且没有 `prev` 可回退 → 这行谁都看不到 |
+
 | `catalog.version_order` | 版本窗口里版本号不是严格递减 |
 | `catalog.version_link` | 某版的 `previous_root` 与下一版根页对不上 |
 | `catalog.version_page` | 目录链里的页号越界（文件范围之外） |
@@ -50,7 +53,7 @@ from typing import Any, Optional
 
 from .storage.btree import BPlusTree, KeyCodec
 from .storage.heap import HeapFile
-from .storage.page import INVALID_PAGE_ID, Page
+from .storage.page import INVALID_PAGE_ID, Page, PageType
 
 ERROR = "error"
 
@@ -228,6 +231,18 @@ def _check_catalog_chain(db: Any, report: Report, *, deep: bool = False) -> None
             )
 
 
+def _page_bytes(db: Any, page_id: int) -> bytes:
+    """取一页的当前内容：在缓冲池里就用内存里的，否则读磁盘。
+
+    不能一律读磁盘：脏页还没落盘时，磁盘上是旧内容，检查会看到"看起来对"的
+    页而漏掉内存里的问题（反过来也一样）。
+    """
+    frame = getattr(db.bp, "_frames", {}).get(page_id)
+    if frame is not None:
+        return bytes(frame.buf)
+    return db.disk.read_page(page_id)
+
+
 def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Report:
     """在已打开的库上跑完整检查；不写任何东西（只读事务）。
 
@@ -353,6 +368,100 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
         except Exception:
             db.txns.abort(txn)
 
+    # ---- 5.4 版本链可达性 ----------------------------------------------
+    #
+    # 一个逻辑行只要"最新的物理版本不可见、又没有 prev 可回退"，就整行消失。
+    # 这条检查来自实测：一次掉电之后，一条已回滚 UPDATE 的版本留在了页上
+    # （xmin 属于 aborted 事务、flags=ROOT、prev=INVALID），而旧的已提交版本已经
+    # 被 VACUUM 收走——`SELECT` 看不到这一行，fsck 当时却报"干净"。
+    report.checks.append("mvcc.unreachable_row")
+    # 只在**物理 undo** 模式下查这一条。
+    #
+    # 并发模式（``bp.logical_abort``）下，中止事务的 DML **按设计不做物理 undo**：
+    # 记录留在页上、读者靠 xmin 可见性跳过、由 VACUUM 回收。那种"中止的插入"
+    # 与"真损坏"在形状上完全一样（都是 ROOT + 未提交 xmin + prev=INVALID），
+    # 所以在这种模式下报它只会制造假阳性——实测就是这样：并发掉电用例里两条
+    # 从未提交的插入被当成了损坏。
+    check_unreachable = not getattr(db.bp, "logical_abort", False)
+    for table in tables:
+        heap = HeapFile(db.bp, table, db.txns)
+        try:
+            page_ids = heap.collect_pages()
+        except Exception:
+            continue
+        for page_id in page_ids:
+            try:
+                page = db.bp.fetch_page(page_id)
+            except Exception:
+                continue
+            try:
+                # 缓冲池只缓存原始字节，槽位数在页头偏移 2（u16）。
+                nslots = int.from_bytes(bytes(page.buf)[2:4], "little")
+            finally:
+                db.bp.unpin(page_id)
+            for slot in range(nslots):
+                try:
+                    got = heap._read_rid((page_id, slot))
+                except Exception:
+                    continue
+                if got is None:
+                    continue
+                _page, record = got
+                header = record.header
+                if not header.flags & 0x02:  # FLAG_ROOT：只有根记录代表一个逻辑行
+                    continue
+                if header.xmin == 0:
+                    continue
+                # 只看**插入这个版本的事务**是否可见：xmax 传 0，否则"正常删除的
+                # 行"（xmax 已提交、prev=INVALID）会被误报成不可达——第一版就是
+                # 这么写的，结果在其它种子上立刻假红。
+                if db.txns.is_visible(txn, header.xmin, 0, header.flags, ri=True):
+                    continue
+                if header.prev_page != INVALID_PAGE_ID:
+                    continue
+                if not check_unreachable:
+                    continue
+                report.add(
+                    "mvcc.unreachable_row",
+                    f"表 {table.name} 的行 {tuple(record.values)}"
+                    f"（rid=({page_id}, {slot})）唯一版本来自未提交/已中止事务 "
+                    f"xid={header.xmin}，且 prev 是 INVALID：这条逻辑行对任何读者"
+                    "都不可见（通常是 loser 的 undo 被跳过、旧版本又被回收）",
+                )
+
+    # ---- 5.5 页级 LSN --------------------------------------------------
+    #
+    # 这条检查是从一个真实 bug 反推出来的：B+ 树的整页赋值把 pageLSN 覆盖回旧值，
+    # 索引页的 pageLSN 恒为 0；而页级增量基准备份只传 `pageLSN > base_lsn` 的页，
+    # 于是重建出来的副本"有行、没索引"。测不到这一点的代价是：查询静默少行。
+    report.checks.append("page.lsn")
+    # 只查"有内容却 pageLSN=0"。
+    #
+    # 不查"pageLSN 超出 WAL 末尾"：这个比较**不成立**。checkpoint 会裁掉旧 WAL
+    # 段，掉电后幸存的 WAL 末尾可以低于页里记录的 LSN——那是被裁掉的历史，不是
+    # 错误。第一版加了这条，结果在掉电模糊测试里 12 条假红。宁可少查一条，
+    # 也不要留一条会喊狼来了的检查。
+    for page_id in range(int(db.disk.num_pages)):
+        try:
+            raw = _page_bytes(db, page_id)
+        except Exception as exc:
+            report.add(
+                "catalog.root_unreadable",
+                f"页 {page_id} 读不出来：{type(exc).__name__}: {exc}",
+            )
+            continue
+        page = Page(page_id, raw)
+        page_type = page.page_type
+        lsn = page.page_lsn
+        if page_type in (PageType.HEAP, PageType.BTREE_LEAF, PageType.BTREE_INTERNAL):
+            count = int.from_bytes(raw[2:4], "little")
+            if count > 0 and lsn == 0:
+                report.add(
+                    "page.lsn_zero",
+                    f"页 {page_id}（type={page_type}）有 {count} 个条目，"
+                    "但 pageLSN 是 0：页级增量备份会跳过它，重建后的副本会缺数据",
+                )
+
     # ---- 6. 空闲表 -----------------------------------------------------
     report.checks.append("freelist.bad_entry")
     try:
@@ -398,12 +507,25 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
                 )
                 break
             last = lsn
-        wal_end = int(db.wal.last_lsn)
-        if entries and entries[-1][1] > wal_end:
-            report.add(
-                "ledger.not_monotonic",
-                f"提交账本的最后提交点 {entries[-1][1]} 超出 WAL 末尾 {wal_end}",
-            )
+        # 副本不写自己的 WAL：账本里记的是**主库**的提交 LSN，拿它跟本地空
+        # WAL 比必然"超出"。这条界只对主库成立。
+        #
+        # 判"是不是副本"不能只看 ``read_only``：``lumendb check`` 默认以可写
+        # 方式打开（这样看到的才是"重启之后"的状态），于是 `_read_only` 为假，
+        # 副本目录照样误报。真正可靠的信号是目录里的 ``replica.lsn``——只有副本
+        # 会写它。
+        is_replica = bool(getattr(db, "_read_only", False)) or (
+            Path(report.path).joinpath("replica.lsn").exists()
+            if report.path
+            else False
+        )
+        if not is_replica:
+            wal_end = int(db.wal.last_lsn)
+            if entries and entries[-1][1] > wal_end:
+                report.add(
+                    "ledger.not_monotonic",
+                    f"提交账本的最后提交点 {entries[-1][1]} 超出 WAL 末尾 {wal_end}",
+                )
     except Exception as exc:
         report.add(
             "ledger.not_monotonic", f"读提交账本失败：{type(exc).__name__}: {exc}"

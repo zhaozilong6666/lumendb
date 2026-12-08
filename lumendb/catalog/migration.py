@@ -207,7 +207,29 @@ def _column_changes(
                 "ALTER TABLE ADD COLUMN 不支持主键，请重建表或先加普通列再迁移数据"
             )
             continue
+        # 不用在这里提示"NOT NULL 无默认值"：引擎在 DDL 阶段就拒绝
+        # ``ADD COLUMN ... NOT NULL`` 无默认值（见 executor._alter_add_column），
+        # 所以存量表上根本构造不出这种目标态。只有新建表能带 NOT NULL，
+        # 那走 CREATE TABLE，不经过这里。
         out.append(f"ALTER TABLE {table_name} ADD COLUMN {column_def_sql(column)}")
+
+    # 重命名在 schema 层面就是"删一列 + 加一列"：语句会**执行成功**，数据却没了。
+    # 所以只要两边都有、且类型能对上，就提示一次让人确认。
+    removed = sorted(set(before_columns) - set(after_columns))
+    added = sorted(set(after_columns) - set(before_columns))
+    for old_name in removed:
+        same_type = [
+            new_name
+            for new_name in added
+            if after_columns[new_name].type.name == before_columns[old_name].type.name
+        ]
+        if len(same_type) != 1:
+            continue
+        out.append(
+            f"{REVIEW_PREFIX}：{table_name}.{old_name} 被删、{table_name}.{same_type[0]} "
+            "被加，两者类型相同——如果这是一次重命名，上面的 DROP COLUMN 会丢数据；"
+            f"确认后请改成 ALTER TABLE {table_name} RENAME COLUMN {old_name} TO {same_type[0]}"
+        )
     for name in sorted(set(before_columns) & set(after_columns)):
         old = before_columns[name]
         new = after_columns[name]
@@ -239,20 +261,53 @@ def _column_changes(
             )
 
 
-def _object_changes(table_name: str, before, after, out: list[str]) -> None:
-    """同一张表上索引 / CHECK / 外键的增删改（先删后加）。"""
-    # 删：外键 → CHECK → 索引
+def _column_signature(table) -> tuple:
+    """整表列签名，用来判断"删掉的表和新建的表是不是同一张改名的表"。"""
+    return tuple(
+        (column.name, column.type.name, bool(column.nullable), bool(column.primary_key))
+        for column in table.columns
+    )
+
+
+def _object_changes(
+    table_name: str,
+    before,
+    after,
+    *,
+    drop_fk: list[str],
+    drop_check: list[str],
+    drop_index: list[str],
+    drop_unique: list[str],
+    add_schema: list[str],
+    add_fk: list[str],
+) -> None:
+    """同一张表上索引 / CHECK / 外键的增删改，**按依赖分桶**。
+
+    为什么必须分桶而不是"每张表先删后加"：删除是有依赖方向的。
+
+    * 别的表的外键依赖这张表的唯一/主键约束，所以**外键必须先删**；
+    * 新增的约束可能引用"还没创建的表"，所以**加必须放到建表之后**。
+
+    实测两个反例（都在 ``tests/unit/test_catalog_migration.py`` 里）：
+    ``ALTER TABLE a DROP CONSTRAINT a_code_key`` 会因为 ``z_code_fkey`` 还依赖它
+    而失败；``ALTER TABLE c ADD CONSTRAINT ... REFERENCES p`` 会因为 ``p`` 还没建
+    而失败。
+    """
+
+    def drop_for(index) -> list[str]:
+        return drop_unique if index.constraint_kind else drop_index
+
+    # ---- 删除：外键 → CHECK → 索引/唯一约束 -------------------------------
     for name in sorted(set(before.foreign_keys) - set(after.foreign_keys)):
-        out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
+        drop_fk.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
     for name in sorted(set(before.checks) - set(after.checks)):
-        out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
+        drop_check.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
     for name in sorted(set(before.indexes) - set(after.indexes)):
         index = before.indexes[name]
-        if index.constraint_kind:
-            out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
-        else:
-            out.append(f"DROP INDEX {name}")
-    # 改：同名但定义变了
+        drop_for(index).append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}"
+                               if index.constraint_kind else f"DROP INDEX {name}")
+
+    # ---- 改：同名但定义变了 = 先删（分桶）+ 后加（分桶） ------------------
     for name in sorted(set(before.indexes) & set(after.indexes)):
         old = before.indexes[name]
         new = after.indexes[name]
@@ -262,29 +317,32 @@ def _object_changes(table_name: str, before, after, out: list[str]) -> None:
             and (old.constraint_kind or "") == (new.constraint_kind or "")
         ):
             continue
-        if old.constraint_kind:
-            out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
-        else:
-            out.append(f"DROP INDEX {name}")
+        drop_for(old).append(
+            f"ALTER TABLE {table_name} DROP CONSTRAINT {name}"
+            if old.constraint_kind
+            else f"DROP INDEX {name}"
+        )
         if new.constraint_kind:
             constraint = _index_constraint_sql(table_name, new)
             if constraint:
-                out.append(f"ALTER TABLE {table_name} ADD {constraint}")
+                add_schema.append(f"ALTER TABLE {table_name} ADD {constraint}")
             else:
-                out.append(
+                add_schema.append(
                     f"{MANUAL_PREFIX}：{table_name}.{name} 变成主键约束，"
                     "不支持原地添加主键"
                 )
         else:
             statement = create_index_sql(table_name, new)
             if statement:
-                out.append(statement)
+                add_schema.append(statement)
     for name in sorted(set(before.checks) & set(after.checks)):
         if before.checks[name].tokens != after.checks[name].tokens or (
             before.checks[name].validated != after.checks[name].validated
         ):
-            out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
-            out.append(f"ALTER TABLE {table_name} ADD {check_sql(name, after.checks[name])}")
+            drop_check.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
+            add_schema.append(
+                f"ALTER TABLE {table_name} ADD {check_sql(name, after.checks[name])}"
+            )
     for name in sorted(set(before.foreign_keys) & set(after.foreign_keys)):
         old = before.foreign_keys[name]
         new = after.foreign_keys[name]
@@ -300,39 +358,42 @@ def _object_changes(table_name: str, before, after, out: list[str]) -> None:
             and bool(old.validated) == bool(new.validated)
         ):
             continue
-        out.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
+        drop_fk.append(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
         rendered = foreign_key_sql(name, new)
         if rendered:
-            out.append(f"ALTER TABLE {table_name} ADD {rendered}")
+            add_fk.append(f"ALTER TABLE {table_name} ADD {rendered}")
         else:
-            out.append(
+            add_fk.append(
                 f"{MANUAL_PREFIX}：{table_name}.{name} 的外键带列级动作，"
                 "请手写 ALTER TABLE"
             )
-    # 加：索引 → CHECK → 外键
+
+    # ---- 新增：索引/约束先、外键后（外键可能依赖刚加的唯一约束） ----------
     for name in sorted(set(after.indexes) - set(before.indexes)):
         index = after.indexes[name]
         if index.constraint_kind:
             constraint = _index_constraint_sql(table_name, index)
             if constraint:
-                out.append(f"ALTER TABLE {table_name} ADD {constraint}")
+                add_schema.append(f"ALTER TABLE {table_name} ADD {constraint}")
             else:
-                out.append(
+                add_schema.append(
                     f"{MANUAL_PREFIX}：{table_name}.{name} 是新增主键约束，"
                     "不支持原地添加主键"
                 )
         else:
             statement = create_index_sql(table_name, index)
             if statement:
-                out.append(statement)
+                add_schema.append(statement)
     for name in sorted(set(after.checks) - set(before.checks)):
-        out.append(f"ALTER TABLE {table_name} ADD {check_sql(name, after.checks[name])}")
+        add_schema.append(
+            f"ALTER TABLE {table_name} ADD {check_sql(name, after.checks[name])}"
+        )
     for name in sorted(set(after.foreign_keys) - set(before.foreign_keys)):
         rendered = foreign_key_sql(name, after.foreign_keys[name])
         if rendered:
-            out.append(f"ALTER TABLE {table_name} ADD {rendered}")
+            add_fk.append(f"ALTER TABLE {table_name} ADD {rendered}")
         else:
-            out.append(
+            add_fk.append(
                 f"{MANUAL_PREFIX}：{table_name}.{name} 的外键带列级动作，"
                 "请手写 ALTER TABLE"
             )
@@ -358,21 +419,56 @@ def render_migration(
 
     out: list[str] = []
 
+    # 依赖顺序是这张表的全部价值。分七段，每段都只用"上一段已经做完"的东西：
+    #
+    #   1. 删视图            —— 视图可能依赖即将被删/改的表
+    #   2. 删外键            —— 它是**依赖者**，必须先走（别的表可能依赖它引用的唯一约束）
+    #   3. 删 CHECK / 索引 / 唯一约束
+    #   4. 改列（删/加/改类型/非空/默认）
+    #   5. 删表（子表先删）
+    #   6. 建表 + 建索引      —— 之后所有表都在了
+    #   7. 加约束/索引、加外键 —— 才能引用到第 6 段新建的表
+    #   8. 重建视图
+    common = sorted(set(base) & set(target))
+    drop_fk: list[str] = []
+    drop_check: list[str] = []
+    drop_index: list[str] = []
+    drop_unique: list[str] = []
+    add_schema: list[str] = []
+    add_fk: list[str] = []
+    for name in common:
+        _object_changes(
+            name,
+            base[name],
+            target[name],
+            drop_fk=drop_fk,
+            drop_check=drop_check,
+            drop_index=drop_index,
+            drop_unique=drop_unique,
+            add_schema=add_schema,
+            add_fk=add_fk,
+        )
+
     # 1) 先删视图：视图可能依赖即将被删/被改的表。
     for name in sorted(set(base_view_map) - set(target_view_map)):
         out.append(f"DROP VIEW {name}")
 
-    # 2) 存量表上的对象与列变更。
-    for name in sorted(set(base) & set(target)):
-        _object_changes(name, base[name], target[name], out)
+    # 2~3) 依赖者先删。
+    out.extend(drop_fk)
+    out.extend(drop_check)
+    out.extend(drop_index)
+    out.extend(drop_unique)
+
+    # 4) 列变更。
+    for name in common:
         _column_changes(name, base[name], target[name], out)
 
-    # 3) 删表：子表先删。
+    # 5) 删表：子表先删。
     dropped = {name: base[name] for name in set(base) - set(target)}
     for name in _drop_order(dropped):
         out.append(f"DROP TABLE {name}")
 
-    # 4) 建表：被引用表先建，随后补普通索引。
+    # 6) 建表：被引用表先建，随后补普通索引。
     created = {name: target[name] for name in set(target) - set(base)}
     for name in _create_order(created):
         out.append(create_table_sql(created[name]))
@@ -382,7 +478,27 @@ def render_migration(
             if statement:
                 out.append(statement)
 
-    # 5) 视图最后重建：新增用 CREATE VIEW，变更用 CREATE OR REPLACE VIEW。
+    # 6.5) 整表重命名在 schema 层面就是"删表 + 建表"：脚本会执行成功，数据全丢。
+    for old_name in sorted(dropped):
+        signature = _column_signature(base[old_name])
+        twins = [
+            new_name
+            for new_name in sorted(created)
+            if _column_signature(target[new_name]) == signature
+        ]
+        if not twins:
+            continue
+        out.append(
+            f"{REVIEW_PREFIX}：{old_name} 被删、{twins[0]} 被建，列定义完全相同——"
+            "如果这是一次重命名，上面的 DROP TABLE 会丢整张表的数据；"
+            f"确认后请改成 ALTER TABLE {old_name} RENAME TO {twins[0]}"
+        )
+
+    # 7) 现在所有表都在了，才能加约束；外键最后（可能依赖刚加的唯一约束）。
+    out.extend(add_schema)
+    out.extend(add_fk)
+
+    # 8) 视图最后重建：新增用 CREATE VIEW，变更用 CREATE OR REPLACE VIEW。
     for name in sorted(set(target_view_map) - set(base_view_map)):
         out.append(_view_sql(name, target_view_map[name], or_replace=False))
     for name in sorted(set(target_view_map) & set(base_view_map)):

@@ -42,6 +42,107 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="恢复时不给 loser 的记录打标记（中止数据会复活）",
+        file="lumendb/storage/recovery.py",
+        original="            report.loser_records_marked = self._mark_loser_records(set(losers))",
+        mutated="            report.loser_records_marked = 0  # mutation: 不打标记",
+        target="tests/crash/test_loser_visibility.py::test_aborted_insert_never_becomes_visible",
+        why=(
+            "中止事务的记录留在页上时，不可见性完全依赖内存状态表；状态表会被"
+            "`_prune_states` 回收，回收之后未知 xid 被当成已提交——中止的插入就"
+            "复活了（实测：2200 次提交之后 SELECT 又能查到它）。标记必须写进记录。"
+        ),
+    ),
+    Mutation(
+        label="fsck 不再检查版本可达性",
+        file="lumendb/integrity.py",
+        original="                if header.prev_page != INVALID_PAGE_ID:",
+        mutated="                if True:  # mutation: 不报版本不可达",
+        target=(
+            "tests/crash/test_recovery_undo_skip.py"
+            "::test_fsck_names_the_row_when_undo_was_skipped"
+        ),
+        why=(
+            "掉电后一行可能只剩「已中止事务的版本、且 prev=INVALID」——谁都看不见它。"
+            "这个状态以前对 fsck 是隐形的（当时的检查全绿），只有人工对比主库才能"
+            "发现少了一行。"
+        ),
+    ),
+    Mutation(
+        label="fsck 不再检查 pageLSN 是否推进",
+        file="lumendb/integrity.py",
+        original="            if count > 0 and lsn == 0:",
+        mutated="            if False:  # mutation: 不报 pageLSN 为零",
+        target="tests/unit/test_integrity.py::test_zeroed_page_lsn_is_reported",
+        why=(
+            "索引页 pageLSN 恒为 0 的那个 bug，查询侧完全看不出来（缓冲池内容是对的），"
+            "只有页级增量备份会静默跳过索引页。fsck 必须能抓到它，否则下一次同类"
+            "回归只能靠人去对比主库和副本。"
+        ),
+    ),
+    Mutation(
+        label="B+ 树页 pageLSN 不再推进（增量备份跳过索引页）",
+        file="lumendb/storage/btree.py",
+        original="                page.page_lsn = lsn",
+        mutated="                pass  # mutation: 不盖 pageLSN",
+        target="tests/unit/test_btree.py::TestPageLSN::test_index_page_lsn_advances_with_new_writes",
+        why=(
+            "索引页的 pageLSN 曾经恒为 0（整页赋值把刚推进的 LSN 覆盖回旧值），"
+            "结果是页级增量备份「只传 pageLSN > base_lsn 的页」整片跳过索引页，"
+            "重建出来的副本点查不到、顺序扫描却能扫到。这条变异守的是那条不变量。"
+        ),
+    ),
+    Mutation(
+        label="checkpoint 不落盘提交账本（历史读丢删除）",
+        file="lumendb/storage/recovery.py",
+        original="            retained = self._commit_ledger.write(entries)",
+        mutated="            retained = None  # mutation: 账本不落盘",
+        target=(
+            "tests/crash/test_as_of_recovery.py"
+            "::test_history_survives_checkpoint_and_power_cut"
+        ),
+        why=(
+            "checkpoint 会裁掉 WAL，所以「某行在水位之前被删了」这个事实只剩账本记得。"
+            "账本不落盘之后，历史读遇到一个结局不明的 xmax 只能报错或者猜——"
+            "猜错就是复活已删除的行。只删账本写入不改 WAL 截断，才测得出这一条。"
+        ),
+    ),
+    Mutation(
+        label="副本先推 marker 后刷页（掉电后永久分叉）",
+        file="lumendb/replication/replica.py",
+        original="""                    self.db.bp.flush_all()
+                    self.db.catalog.load()
+                    self._write_marker()""",
+        mutated="""                    self._write_marker()
+                    self.db.bp.flush_all()
+                    self.db.catalog.load()""",
+        target=(
+            "tests/crash/test_replica_power_cut.py"
+            "::test_power_cut_at_every_fsync_converges"
+        ),
+        why=(
+            "副本的持久性支点就是这条顺序：页先落盘，replica.lsn 后推进。反过来的话，"
+            "崩溃后副本会从「声称已应用」的位置继续，那一段的页却从没落过盘——永久"
+            "分叉且没有任何报错。注意不能只删掉 flush_all：那样 fsync 次数一起变了，"
+            "断电点全落在 rename 之前，反而测不出来。"
+        ),
+    ),
+    Mutation(
+        label="迁移脚本丢失依赖顺序（外键到期删除）",
+        file="lumendb/catalog/migration.py",
+        original="    out.extend(drop_fk)",
+        mutated="    pass  # mutation: 外键删除不再提前",
+        target=(
+            "tests/unit/test_catalog_migration.py"
+            "::test_migration_drops_dependent_foreign_key_before_unique_constraint"
+        ),
+        why=(
+            "依赖顺序是迁移脚本的全部价值。外键是\"依赖者\"，晚删就会挡住被引用一侧"
+            "的唯一约束；新增一侧反过来，被依赖的表必须先建。这条变异把外键删除"
+            "挪回原位，重放会报 `仍被外键依赖`。"
+        ),
+    ),
+    Mutation(
         label="完整性检查不再查索引↔堆一致",
         file="lumendb/integrity.py",
         original="                    if not found:",
