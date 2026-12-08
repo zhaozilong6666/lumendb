@@ -298,6 +298,7 @@ class Database:
         catalog_history_limit: int = 1000,
         catalog_history_cache_bytes: int = 16 * 1024 * 1024,
         catalog_history_bytes: int = 0,
+        history_retention_us: int = 0,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -332,6 +333,13 @@ class Database:
         #: 在线 VACUUM 一次性建立版本链索引的物理版本上限。默认 250,000；
         #: 超限失败关闭，提示改用离线 VACUUM。产品可按内存预算调低/调高。
         self._vacuum_online_max_versions = version_cap
+        retention_us = int(history_retention_us)
+        if retention_us < 0:
+            raise ValueError("history_retention_us 不能为负")
+        #: 自动保留最近这么长时间的历史：VACUUM 不带 RETAIN 时，把结构下界
+        #: 停在“当前时刻 - retention”对应的提交点，而不是一律推进到最新。
+        #: 0 = 关闭（默认），行为与以前一致。
+        self._history_retention_us = retention_us
         #: 写并发模式：DML 不拿 ``_write_lock``，改由行/键锁 + 页 latch +
         #: ``read_guard`` 与 DDL/close 互斥。默认关闭；环境变量可让全套测试
         #: 用同一条路径跑一遍（CI 门禁用）。
@@ -514,6 +522,9 @@ class Database:
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
             commit_clock=self.commit_lsn_at_time,
+            commit_stamp_clock=(self.commit_lsn_at_epoch
+                                if self._history_retention_us else None),
+            history_retention_us=self._history_retention_us,
         )
 
         self._txn: Optional[Transaction] = None
@@ -586,7 +597,13 @@ class Database:
         时间早于账本里最老的已知提交时明确报错，而不是猜一个 LSN；时间晚于
         最新提交时取最新提交（此后没有新提交，状态不变）。
         """
-        target = self._parse_commit_time(when)
+        return self._commit_lsn_at_stamp(self._parse_commit_time(when), when)
+
+    def commit_lsn_at_epoch(self, stamp_us: int) -> int:
+        """按微秒时间戳找提交点；``VACUUM`` 的保留策略用它算截止点。"""
+        return self._commit_lsn_at_stamp(int(stamp_us), format_commit_time(int(stamp_us)))
+
+    def _commit_lsn_at_stamp(self, target: int, when: str) -> int:
         timeline = self.commit_timeline()
         known = [item for item in timeline if item[2] > 0]
         if not known:
@@ -672,6 +689,9 @@ class Database:
             vacuum_online_max_versions=self._vacuum_online_max_versions,
             history=self.history,
             commit_clock=self.commit_lsn_at_time,
+            commit_stamp_clock=(self.commit_lsn_at_epoch
+                                if self._history_retention_us else None),
+            history_retention_us=self._history_retention_us,
         )
 
     def assert_writable(self) -> None:

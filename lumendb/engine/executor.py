@@ -204,6 +204,8 @@ class Executor:
         vacuum_online_max_versions: int = VACUUM_ONLINE_MAX_VERSIONS,
         history: Optional[HistoryWindow] = None,
         commit_clock: Optional[Callable[[str], int]] = None,
+        commit_stamp_clock: Optional[Callable[[int], int]] = None,
+        history_retention_us: int = 0,
     ) -> None:
         self._bp = buffer_pool
         self._catalog = catalog
@@ -215,6 +217,10 @@ class Executor:
         #: 把 ``AS OF`` 的时间字面量解析成提交 LSN 的钩子；由 Database 注入。
         #: 直接构造 Executor 的旧测试拿不到它，此时按时间回溯会明确报错。
         self._commit_clock = commit_clock
+        #: 微秒时间戳 -> 提交 LSN；自动保留策略用它算 VACUUM 的截止点。
+        self._commit_stamp_clock = commit_stamp_clock
+        #: 自动保留最近多久的历史（微秒）；0 = 关闭，VACUUM 照旧推进到最新。
+        self._history_retention_us = max(0, int(history_retention_us))
         self._locks = locks if locks is not None else LockManager()
         #: 写并发模式：DML 不拿数据库写者锁，由行/键锁 + 页 latch 保护。
         self._concurrent_dml = concurrent_dml
@@ -3476,6 +3482,36 @@ class Executor:
                     hint="改用 VACUUM RETAIN LSN n，或用 Database 打开的连接执行",
                 )
             retain = int(self._commit_clock(stmt.retain_time))
+        # ``VACUUM FULL`` 是显式的“重排成只剩根元组”，它自己就会丢掉所有旧
+        # 版本；自动保留策略在这里让位，不把 FULL 变成一条永远失败的语句。
+        if (
+            not stmt.full
+            and retain is None
+            and self._history_retention_us > 0
+            and self._history is not None
+            and self._commit_stamp_clock is not None
+        ):
+            # 自动保留：下界停在“现在 - 保留时长”对应的提交点，而不是推进到
+            # 最新。账本覆盖不到那么早、或算出的点早于当前下界时，退化成
+            # “不动下界”（等价于 retain=floor），保留策略只是尽力，不让
+            # VACUUM 因此失败。
+            cutoff = time.time_ns() // 1000 - self._history_retention_us
+            floor_lsn = self._history.floor_lsn
+            try:
+                auto = int(self._commit_stamp_clock(cutoff))
+            except BinderError:
+                # 截止点比账本里最老的提交还早：说明账本里所有提交都落在
+                # 保留期内，一条都不该回收 → 下界原地不动。
+                auto = floor_lsn
+            commits = dict(self._txns.commit_log())
+            latest = max(commits.values()) if commits else 0
+            if auto is not None and commits and floor_lsn <= latest:
+                if auto < floor_lsn:
+                    auto = floor_lsn
+                # 截止点落在最近提交之后 = 窗口内没有需要额外保留的版本，
+                # 走原来的“推进到最新”路径，避免白跑一遍保 RID 回收。
+                if auto < latest:
+                    retain = auto
         if stmt.full and retain is not None:
             raise NotSupportedError(
                 "VACUUM FULL 不能与 RETAIN 同时使用",
@@ -3509,6 +3545,11 @@ class Executor:
                 # 不再需要（删除/覆盖都发生在这个位置之前）。保守抬到 WAL 的
                 # 下一个 LSN，避免把正好在 VACUUM 里提交的版本算进可读窗口。
                 self._history.advance(self._wal.next_lsn)
+        #: 自动保留策略标记：retain 来自“现在 - 保留时长”，按区间保留处理；
+        #: 显式 RETAIN 仍只保护那一个目标点（语义不变）。
+        retain_range = False
+        if retain is not None and self._history_retention_us > 0 and stmt.retain_lsn is None and stmt.retain_time is None:
+            retain_range = True
         retain_entries: Optional[dict[int, int]] = None
         if retain is not None:
             if self._history is None:
@@ -3571,6 +3612,7 @@ class Executor:
                     max_versions=self._vacuum_online_max_versions,
                     retain_lsn=retain or 0,
                     commit_lsns=retain_entries,
+                    keep_versions_after_lsn=retain if retain_range else 0,
                 )
                 online_tables += 1
             else:

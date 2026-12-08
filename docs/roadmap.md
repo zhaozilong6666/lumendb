@@ -6,7 +6,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2995 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+- 全量测试：3000 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
   2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
@@ -1165,6 +1165,18 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 最大时刻继续严格递增。新增 `tests/unit/test_as_of_replica.py` 3 例（主副本同点、
 启动面板相等、重启保持），并让 `EXPLAIN` 把时间回溯解析出的 LSN 一起显示
 （`[AS OF '<时刻>' -> LSN n]`），加 1 例。全量 2995 例通过。
+
+2026-12-08 自动历史保留 `--retain-history`：到这一步，时间回溯的能力都在，但
+“最近 24 小时可回溯”只是口号——VACUUM 每次都把下界推到最新，窗口内的旧版本
+照样被回收。现在 `Database(history_retention_us=...)` / CLI `--retain-history 24h`
+让 VACUUM 把下界停在“现在 - 保留时长”的提交点。判据必须是**区间**：只保护
+“截止点那一刻可见”的版本会漏掉“截止点之后插入、之后又删除”的行，它们在
+`[截止点, 现在]` 的中间目标点仍然要被读到，所以 `vacuum_online` 新增
+`keep_versions_after_lsn`，把“截止点之后创建”的版本一并保留。截止点早于账本
+最老提交（刚建的库配 30 天）→ 下界不动；晚于最近提交（保留 1 秒）→ 照旧推进；
+`VACUUM FULL` 显式 opt-out 并重置窗口。新增 `tests/unit/test_history_retention.py`
+5 例（窗口内三点可读、关闭策略时旧点拒绝、超长保留、FULL 不被挡住、CLI 时长解析），
+全量 3000 例通过。
 
 ## 明确不做
 

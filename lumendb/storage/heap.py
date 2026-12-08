@@ -807,6 +807,7 @@ class HeapFile:
         max_versions: int = VACUUM_ONLINE_MAX_VERSIONS,
         retain_lsn: int = 0,
         commit_lsns: Optional[dict[int, int]] = None,
+        keep_versions_after_lsn: int = 0,
     ) -> tuple[int, int, int]:
         """保 RID 的在线回收：不重排槽位、不重建索引，保留活跃快照要的版本。
 
@@ -878,12 +879,26 @@ class HeapFile:
             if retain_lsn > 0:
                 if commit_lsns is None:
                     raise ValueError("retain_lsn 需要提交账本")
-                return self._visible_header_at(
+                if self._visible_header_at(
                     header,
                     commit_lsns,
                     retain_lsn,
                     assume_committed_before=retain_lsn,
-                )
+                ):
+                    return True
+            if keep_versions_after_lsn > 0:
+                # 区间保留（自动保留策略）：截止点之后**创建**的版本在
+                # [截止点, 现在] 这段窗口里一定还会被某个目标点读到，即使它在
+                # 截止点当时还不可见。只保护“截止点那一刻可见”的版本会漏掉
+                # “截止点之后插入、之后又删除”的行。
+                if commit_lsns is None:
+                    raise ValueError("keep_versions_after_lsn 需要提交账本")
+                created = int(commit_lsns.get(header.xmin, 0) or 0)
+                # 账本里查不到 xmin = 比账本还老的提交（或被裁掉的条目），
+                # 一定在截止点之前创建，不因这条规则额外保留；仍不可见的
+                # 未提交版本由上面的活跃事务可见性判断兜住。
+                if created >= keep_versions_after_lsn:
+                    return True
             return False
 
         keep: set[RID] = set()

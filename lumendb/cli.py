@@ -302,6 +302,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return audit_main(argv)
 
 
+def _parse_duration(text: str) -> int:
+    """把 ``90s`` / ``30m`` / ``24h`` / ``7d`` 解析成秒；裸数字按秒。
+
+    只接受一个“整数 + 单位”，不做 ``1h30m`` 这类复合解析：命令行上写错单位
+    的代价是历史被提前回收，宁可少支持一种写法。
+    """
+    value = str(text).strip().lower()
+    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    if value and value[-1] in unit:
+        number, scale = value[:-1], unit[value[-1]]
+    else:
+        number, scale = value, 1
+    try:
+        amount = int(number)
+    except ValueError:
+        raise ValueError(f"无法解析时长 {text!r}；用 90s / 30m / 24h / 7d") from None
+    if amount <= 0:
+        raise ValueError("时长必须为正数")
+    return amount * scale
+
+
+def _retention_us(args: argparse.Namespace) -> int:
+    raw = getattr(args, "retain_history", None)
+    if not raw:
+        return 0
+    return _parse_duration(raw) * 1_000_000
+
+
 def _open_database(args: argparse.Namespace) -> Database:
     """按命令行参数打开数据库（三个子命令共用同一套 fence/只读语义）。"""
     return Database(
@@ -323,6 +351,7 @@ def _open_database(args: argparse.Namespace) -> Database:
             getattr(args, "catalog_history_cache_bytes", 16 * 1024 * 1024)
         ),
         catalog_history_bytes=int(getattr(args, "catalog_history_bytes", 0)),
+        history_retention_us=_retention_us(args),
     )
 
 
@@ -522,6 +551,15 @@ def build_parser() -> argparse.ArgumentParser:
             help=(
                 "异步提交：COMMIT 不等 fsync，后台最多每 N 毫秒刷一次"
                 "（默认 0 = 同步提交；掉电会丢最后 N 毫秒的已确认事务）"
+            ),
+        )
+        p.add_argument(
+            "--retain-history",
+            default=None,
+            metavar="DURATION",
+            help=(
+                "自动保留最近这么久的历史（90s/30m/24h/7d）；VACUUM 不再推进到最新，"
+                "默认不开启"
             ),
         )
         p.add_argument(
