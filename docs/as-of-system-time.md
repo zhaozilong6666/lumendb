@@ -10,8 +10,9 @@ SELECT * FROM t AS OF SYSTEM TIME LSN 123456;
 EXPLAIN SELECT * FROM t AS OF SYSTEM TIME LSN 123456;
 ```
 
-`SHOW HISTORY WINDOW` 输出 `checkpoint_lsn / floor_lsn / latest_commit_lsn / commits`。
-`latest_commit_lsn` 在账本为空时为 `NULL`。
+`SHOW HISTORY WINDOW` 输出 `checkpoint_lsn / floor_lsn / latest_commit_lsn / commits / `
+`earliest_commit_time / latest_commit_time`。`latest_commit_lsn` 在账本为空时为 `NULL`；
+两个时间列是 UTC 的 ISO-8601，账本里没有提交时刻时显示 `unknown`。
 
 ## 已交付的 P0 / P1 / P3 切片
 
@@ -140,6 +141,14 @@ VACUUM 默认会推进结构下界；`VACUUM ... RETAIN LSN n` 可以把一个�
 全量基线见 [`docs/roadmap.md`](roadmap.md)。
 
 ### 时间字面量（2026-12-08 起）
+
+提交时刻在 `TransactionManager` 里强制**严格递增**：墙钟回拨（NTP 校正、虚拟机
+快照恢复）时记 `max(now, 上一条 + 1µs)`。这样“LSN 升序”与“时间升序”是同一个
+顺序，按时间查可以用二分（`bisect_right`），不必线性扫 100k 条账本。
+
+账本里若夹着**没有提交时刻**的条目（v1 旧条目、副本应用主库 WAL 产生的提交），
+目标时刻与答案之间出现这种洞时明确报 `BinderError`，而不是跳过去猜一个 LSN——
+跳过会把洞后面的提交当成“还没发生”，读出一个偏旧但看起来正常的结果。
 
 账本从 v2 起每条记录多一个 `commit_time`（微秒，epoch UTC）。时间字面量的
 语义是**目标时刻及以前最后一次提交**，与 `LSN n` 完全等价：

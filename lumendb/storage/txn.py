@@ -204,6 +204,10 @@ class TransactionManager:
         #: 提交时刻（微秒，``time.time_ns() // 1000``）。与 ``_commit_order``
         #: 同步维护，供 ``AS OF SYSTEM TIME '<时间>'`` 把墙钟映射成提交点。
         self._commit_times: dict[int, int] = {}
+        #: 已发出的最大提交时刻。提交时刻必须随提交顺序**严格递增**：墙钟回拨
+        #: （NTP 校正、虚拟机快照恢复）时若直接记 now，时间轴就不再单调，
+        #: "目标时刻及以前最后一次提交"会退化成"随便取一个"。
+        self._last_commit_stamp = 0
         self._active: set[int] = set()
         #: 活跃事务集合变化时唤醒等待者。VACUUM 用它等一个"没有别的活跃
         #: 事务"的窗口，避免空闲显式事务把维护操作直接拒掉。
@@ -480,7 +484,13 @@ class TransactionManager:
                 self._commit_order.append((txn.xid, lsn))
                 # 时间只在第一次登记时记：同一 xid 的重复标记（恢复重放、
                 # follower 唤醒）不应该把提交时刻往后推。
-                self._commit_times.setdefault(txn.xid, time.time_ns() // 1000)
+                now = time.time_ns() // 1000
+                stamp = (
+                    now if now > self._last_commit_stamp
+                    else self._last_commit_stamp + 1
+                )
+                self._last_commit_stamp = stamp
+                self._commit_times.setdefault(txn.xid, stamp)
         self._states[txn.xid] = TxnState.COMMITTED
         self._active.discard(txn.xid)
         self._active_starts.pop(txn.xid, None)
@@ -551,6 +561,8 @@ class TransactionManager:
             )
             for xid, stamp in stamps.items():
                 self._commit_times.setdefault(xid, stamp)
+                if stamp > self._last_commit_stamp:
+                    self._last_commit_stamp = stamp
             # 被裁掉的 xid 连同提交时刻一起清掉，避免时间表随长跑无限增长。
             self._commit_times = {
                 xid: stamp
@@ -567,6 +579,8 @@ class TransactionManager:
                 stamp = int(stamp or 0)
                 if stamp > 0:
                     self._commit_times.setdefault(int(xid), stamp)
+                    if stamp > self._last_commit_stamp:
+                        self._last_commit_stamp = stamp
 
     def prune_commit_log_before(self, lsn: int) -> None:
         """checkpoint 截断 WAL 后，丢掉已经不在 WAL 窗口里的提交记录。"""

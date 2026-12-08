@@ -213,3 +213,63 @@ def test_parse_as_of_time_keeps_literal_verbatim():
     )[0]
     ref = query.select.from_[0]
     assert ref.as_of_time == "2026-12-08T10:00:00+08:00"
+
+
+def test_commit_time_stays_strictly_increasing_when_clock_rolls_back(tmp_path, monkeypatch):
+    """墙钟回拨（NTP 校正）不能让时间轴乱序，否则按时间查会选错提交。"""
+    from lumendb.storage import txn as txn_module
+
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)")
+        times = iter([1_000_000_000_000_000, 900_000_000_000_000, 950_000_000_000_000])
+        monkeypatch.setattr(txn_module.time, "time_ns", lambda: next(times))
+        for value in (1, 2, 3):
+            db.execute(f"INSERT INTO t VALUES ({value})")
+        stamps = [stamp for _xid, _lsn, stamp in db.commit_timeline()]
+        assert stamps == sorted(stamps) and len(set(stamps)) == len(stamps)
+    finally:
+        db.close()
+
+
+def test_commit_lsn_at_time_errors_on_unknown_commits_between(tmp_path):
+    """目标时刻与可选提交之间有“时间未知”的提交时，必须报错而不是猜。"""
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        db.execute("INSERT INTO t VALUES (1, 'old')")
+        db.execute("UPDATE t SET v = 'new' WHERE id = 1")
+        timeline = db.commit_timeline()
+        # 把中间一条的提交时刻抹掉，模拟“v1 条目/副本应用”在时间轴上留洞。
+        middle_xid = timeline[1][0]
+        db.txns._commit_times.pop(middle_xid)
+        target = _utc(timeline[-1][2] - 1)
+        with pytest.raises(BinderError, match="缺少提交时刻"):
+            db.execute(f"SELECT * FROM t AS OF SYSTEM TIME '{target}'")
+        # 目标晚于最新提交时不需要做区间判断，仍按最新提交读。
+        latest = _utc(timeline[-1][2] + 1)
+        assert db.execute(
+            f"SELECT * FROM t AS OF SYSTEM TIME '{latest}'"
+        )[0].rows == [(1, "new")]
+    finally:
+        db.close()
+
+
+def test_show_history_window_exposes_time_range(tmp_path):
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)")
+        db.execute("INSERT INTO t VALUES (1)")
+        window = db.execute_one("SHOW HISTORY WINDOW")
+        names = [column.name for column in window.columns]
+        assert names[-2:] == ["earliest_commit_time", "latest_commit_time"]
+        row = window.rows[0]
+        earliest, latest = row[-2], row[-1]
+        assert earliest.endswith("Z") and latest.endswith("Z")
+        assert earliest <= latest
+        # 用窗口给出的时间直接查，必须落在窗口内、能解析成 LSN。
+        assert db.execute(
+            f"SELECT COUNT(*) FROM t AS OF SYSTEM TIME '{latest}'"
+        )[0].rows == [(1,)]
+    finally:
+        db.close()

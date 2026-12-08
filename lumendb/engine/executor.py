@@ -4033,23 +4033,38 @@ class Executor:
                 detail="SHOW HISTORY WINDOW 需要 checkpoint / VACUUM / DDL 水位",
                 hint="通过 Database 打开数据库后再查询",
             )
-        entries = self._txns.commit_log()
-        latest = max((lsn for _xid, lsn in entries), default=None)
+        entries = self._txns.commit_log_with_time()
+        latest = max((lsn for _xid, lsn, _stamp in entries), default=None)
+        stamps = [stamp for _xid, _lsn, stamp in entries if stamp]
+        earliest_time = format_commit_time(min(stamps)) if stamps else "unknown"
+        latest_time = format_commit_time(max(stamps)) if stamps else "unknown"
         checkpoint = self._history.checkpoint_lsn
         floor = self._history.floor_lsn
-        rows = [(checkpoint, floor, latest, len(entries))]
+        rows = [
+            (
+                checkpoint,
+                floor,
+                latest,
+                len(entries),
+                earliest_time,
+                latest_time,
+            )
+        ]
         return Result(
             columns=[
                 ColumnMeta("checkpoint_lsn", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("floor_lsn", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("latest_commit_lsn", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("commits", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("earliest_commit_time", TypeSpec(DataType.TEXT)),
+                ColumnMeta("latest_commit_time", TypeSpec(DataType.TEXT)),
             ],
             rows=rows,
             tag="HISTORY WINDOW",
             notice=(
-                "AS OF SYSTEM TIME LSN 的可用窗口是 [floor_lsn, latest_commit_lsn]；"
-                "checkpoint/VACUUM/DDL 会把 floor 抬高"
+                "LSN 窗口是 [floor_lsn, latest_commit_lsn]；时间窗口是 "
+                "[earliest_commit_time, latest_commit_time]，unknown 表示账本里"
+                "还没有可用的提交时刻"
             ),
         )
 

@@ -12,6 +12,7 @@ import json
 import os
 import struct
 import time
+from bisect import bisect_right
 from collections import deque
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timedelta, timezone
@@ -603,12 +604,32 @@ class Database:
                 ),
                 hint="换一个更晚的时间，或用 AS OF SYSTEM TIME LSN n 指定确切提交点",
             )
-        chosen = known[0]
-        for item in known:
-            if item[2] <= target:
-                chosen = item
-            else:
-                break
+        # 已知时刻在 LSN 序上严格递增（TransactionManager 强制单调），
+        # 所以可以直接二分；100k 条账本按时间查不再是线性扫描。
+        stamps = [item[2] for item in known]
+        index = bisect_right(stamps, target) - 1
+        chosen = known[index]
+        # 选中的提交与下一条已知提交之间若夹着“时间未知”的提交，就无法判断
+        # 它们是否早于目标时刻：宁可报错，也不能返回一个可能漏掉提交的 LSN。
+        chosen_pos = timeline.index(chosen)
+        next_known_pos = (
+            timeline.index(known[index + 1])
+            if index + 1 < len(known)
+            else len(timeline)
+        )
+        unknown_between = [
+            item for item in timeline[chosen_pos + 1 : next_known_pos] if item[2] == 0
+        ]
+        if unknown_between:
+            raise BinderError(
+                f"目标时间 {when} 附近有提交缺少提交时刻，无法精确定位",
+                detail=(
+                    f"{len(unknown_between)} 条提交没有 commit_time"
+                    f"（LSN {unknown_between[0][1]}..{unknown_between[-1][1]}），"
+                    "常见于 v1 账本条目或副本应用主库 WAL 产生的提交"
+                ),
+                hint="改用 AS OF SYSTEM TIME LSN n 指定确切提交点",
+            )
         return int(chosen[1])
 
     def _persist_history_floor(self, lsn: int) -> None:

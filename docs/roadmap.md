@@ -6,7 +6,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：2985 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+- 全量测试：2988 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
   2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
   对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。
@@ -1122,6 +1122,14 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 从合并进来就一直红。现在 fsync 拿不到路径时按 inode 认领 `lumendb.data` /
 `replica.lsn` / `commit-ledger.bin`，`tests/crash` 58 例全绿；引擎侧的
 "页先落盘、marker 后推进"顺序不变量本来就成立。
+
+2026-12-08 时间回溯的三处收口：提交时刻改成**严格递增**（墙钟回拨时记
+`max(now, 上一条+1µs)`），LSN 序与时间序因此同序，按时间查用 `bisect_right`
+二分（10 万条账本不再线性扫）；账本里若夹着没有 `commit_time` 的提交（v1 条目、
+副本应用主库 WAL）且正好落在“目标时刻与答案之间”，明确报错而不是跳过——跳过
+会把洞后的提交当成没发生，读出偏旧但看起来正常的结果。`SHOW HISTORY WINDOW`
+增加 `earliest_commit_time / latest_commit_time` 两列，直接给出可回溯的时间窗口。
+新增 3 例（时钟回拨单调、未知时间夹层、窗口时间列），全量 2988 passed。
 
 2026-12-08 `AS OF SYSTEM TIME '<时间>'`：提交账本升到 v2，每条记录多一个微秒级
 `commit_time`（UTC）。时间字面量在**绑定阶段**解析成 LSN，语义是"目标时刻及以前
