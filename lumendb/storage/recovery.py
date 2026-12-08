@@ -30,6 +30,7 @@ from ..errors import StorageError
 from .bufferpool import BufferPoolManager
 from .commit_ledger import CommitLedger
 from .history import HistoryWindow
+from .page import PAGE_SIZE
 from .pager import DiskManager
 from .txn import TransactionManager
 from .wal import (
@@ -58,6 +59,8 @@ class RecoveryReport:
     undo_skipped_detail: list[tuple[int, int, int, int]] = field(default_factory=list)
     #: 逻辑回滚记录（old_len 哨兵）跳过的次数：那类记录按设计不做物理 undo。
     undo_logical: int = 0
+    #: 恢复时为 loser 的**物理记录**打标记的条数（见 ``_mark_loser_records``）。
+    loser_records_marked: int = 0
     losers: list[int] = field(default_factory=list)
     committed: list[int] = field(default_factory=list)
     #: 当前 WAL 窗口内每个已提交事务的 COMMIT 记录 LSN。
@@ -77,6 +80,30 @@ class RecoveryReport:
             f"未提交事务 {len(self.losers)} 个"
             + tail
         )
+
+
+def _decode_slot_header(bp, page_id: int, slot: int):
+    """读一条堆记录的 (offset, xmin, xmax, flags)；空槽返回 None。"""
+    page = bp.fetch_page(page_id)
+    try:
+        # 槽位目录从页头向上长（见 page.HeapPage._slot_entry_off）：
+        # 每项 4 字节 = u16 记录偏移 + u16 长度；长度 0 表示 tombstone。
+        base = 32 + 4 * slot
+        if base + 4 > PAGE_SIZE:
+            return None
+        buf = bytes(page.buf)
+        offset = int.from_bytes(buf[base : base + 2], "little")
+        length = int.from_bytes(buf[base + 2 : base + 4], "little")
+        if length == 0 or offset <= 0 or offset + length > PAGE_SIZE:
+            return None
+        # 布局见 record.py：xmin@0(u64) xmax@8(u64) prev_page@16(u32)
+        # prev_slot@20(u16) flags@22(u8)
+        xmin = int.from_bytes(buf[offset : offset + 8], "little")
+        xmax = int.from_bytes(buf[offset + 8 : offset + 16], "little")
+        flags = buf[offset + 22]
+        return offset, xmin, xmax, flags
+    finally:
+        bp.unpin(page_id)
 
 
 class RecoveryManager:
@@ -215,6 +242,24 @@ class RecoveryManager:
                     self._bp.unpin(page_id)
             self._bp.flush_all()
 
+        # ---- loser 的物理标记 ------------------------------------------
+        #
+        # [Review-Fix] 上面那两条撤销路径都可能**不彻底**：逻辑回滚记录按设计
+        # 不做物理 undo；条件 undo 也会因为"页面已被改写"而跳过。两种情况都会
+        # 把 loser 的记录留在页上，而它的不可见性完全依赖内存里的 ``_states``。
+        #
+        # ``_prune_states`` 声称"已回滚事务的页写已被物理撤销，所以把未知 xid
+        # 当成已提交也不会复活回滚数据"——这个前提在刚才那两种情况下**不成立**。
+        # 实测：一次崩溃留下的 loser INSERT，在后续 2200 个提交把状态表剪枝之后
+        # **复活**（``SELECT`` 又能查到它）。
+        #
+        # 修法是把"结局"写进**记录本身**：插入标记 ``FLAG_ABORTED``，删除清掉
+        # ``xmax``。这样可见性不再依赖可被回收的内存状态，剪枝就安全了。
+        if losers:
+            report.loser_records_marked = self._mark_loser_records(set(losers))
+            if report.loser_records_marked:
+                self._bp.flush_all()
+
         # ---- 收尾 -----------------------------------------------------
         self._txns.register_recovered(
             committed=committed, aborted=aborted | losers, max_xid=max_xid
@@ -226,6 +271,82 @@ class RecoveryManager:
 
         self.checkpoint()
         return report
+
+    def _mark_loser_records(self, losers: set[int]) -> int:
+        """把 loser 的物理改动标成"已中止"，让可见性不再依赖状态表。
+
+        两类改动都要处理：
+
+        * ``xmin`` 属于 loser → 这条记录是它**插入**的 → 打 ``FLAG_ABORTED``；
+        * ``xmax`` 属于 loser → 这条记录是它**删除/更新掉**的旧版本 → 清掉
+          ``xmax``，让旧版本重新可见。
+
+        改动会写进 WAL（``log_page_update``）再落盘，所以下次启动看到的是它，
+        而不是"未标记但状态未知"的中间态。
+        """
+        from .page import PageType
+
+        marked = 0
+        for page_id in range(self._disk.num_pages):
+            page = self._bp.fetch_page(page_id)
+            try:
+                if page.page_type != PageType.HEAP:
+                    continue
+                nslots = int.from_bytes(bytes(page.buf)[2:4], "little")
+            finally:
+                self._bp.unpin(page_id)
+            if not nslots:
+                continue
+            for slot in range(nslots):
+                record = _decode_slot_header(self._bp, page_id, slot)
+                if record is None:
+                    continue
+                offset, xmin, xmax, flags = record
+                if xmin in losers and not flags & 0x04:
+                    if self._patch_slot(page_id, slot, flags=flags | 0x04):
+                        marked += 1
+                if xmax in losers:
+                    if self._patch_slot(page_id, slot, clear_xmax=True):
+                        marked += 1
+        return marked
+
+    def _patch_slot(
+        self,
+        page_id: int,
+        slot: int,
+        *,
+        flags: Optional[int] = None,
+        clear_xmax: bool = False,
+    ) -> bool:
+        """改一条记录头里的 flags / xmax，并写一条 WAL 记录。"""
+        page = self._bp.fetch_page(page_id)
+        try:
+            # 槽位目录从页头向上长：u16 记录偏移 + u16 长度。
+            base = 32 + 4 * slot
+            offset = int.from_bytes(bytes(page.buf)[base : base + 2], "little")
+            length = int.from_bytes(bytes(page.buf)[base + 2 : base + 4], "little")
+            if length == 0 or offset <= 0 or offset + length > PAGE_SIZE:
+                return False
+            patches: list[tuple[int, bytes, bytes]] = []
+            if clear_xmax:
+                old = bytes(page.buf[offset + 8 : offset + 16])
+                if old != bytes(8):
+                    patches.append((offset + 8, old, bytes(8)))
+            if flags is not None:
+                old = bytes(page.buf[offset + 22 : offset + 23])
+                new = bytes([flags & 0xFF])
+                if old != new:
+                    patches.append((offset + 22, old, new))
+            if not patches:
+                return False
+            with page.latch:
+                for at, old, new in patches:
+                    self._wal.log_page_update(0, page_id, at, old, new)
+                    page.buf[at : at + len(new)] = new
+                self._bp.mark_dirty(page)
+            return True
+        finally:
+            self._bp.unpin(page_id)
 
     # ------------------------------------------------------------------
     # checkpoint

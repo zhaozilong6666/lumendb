@@ -42,6 +42,18 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
+        label="恢复时不给 loser 的记录打标记（中止数据会复活）",
+        file="lumendb/storage/recovery.py",
+        original="            report.loser_records_marked = self._mark_loser_records(set(losers))",
+        mutated="            report.loser_records_marked = 0  # mutation: 不打标记",
+        target="tests/crash/test_loser_visibility.py::test_aborted_insert_never_becomes_visible",
+        why=(
+            "中止事务的记录留在页上时，不可见性完全依赖内存状态表；状态表会被"
+            "`_prune_states` 回收，回收之后未知 xid 被当成已提交——中止的插入就"
+            "复活了（实测：2200 次提交之后 SELECT 又能查到它）。标记必须写进记录。"
+        ),
+    ),
+    Mutation(
         label="fsck 不再检查版本可达性",
         file="lumendb/integrity.py",
         original="                if header.prev_page != INVALID_PAGE_ID:",
