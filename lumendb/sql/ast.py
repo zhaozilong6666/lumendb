@@ -783,6 +783,8 @@ class Vacuum(Statement):
     #: 非 None 时强制走保 RID 的在线回收，并保留该 LSN 仍可见的版本；
     #: VACUUM 结束后结构下界至少停在这里。
     retain_lsn: Optional[int] = None
+    #: ``RETAIN TIME '<时间>'``：执行时用提交账本解析成 LSN，再走同一条路径。
+    retain_time: Optional[str] = None
     shrink: bool = False
     #: 整表重排到空闲表低页（``VACUUM FULL``）；RID 变化，索引整体重建。
     full: bool = False

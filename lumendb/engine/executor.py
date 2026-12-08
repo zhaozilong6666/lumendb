@@ -3464,7 +3464,17 @@ class Executor:
                 detail="截尾要先把目录链搬到低页并重载目录，提交前的页链还不能动",
                 hint="先 COMMIT，再单独执行 VACUUM ... SHRINK",
             )
-        if stmt.full and stmt.retain_lsn is not None:
+        # ``RETAIN TIME`` 先解析成 LSN，后面和 ``RETAIN LSN`` 走完全同一条路径。
+        retain = stmt.retain_lsn
+        if stmt.retain_time is not None:
+            if self._commit_clock is None:
+                raise NotSupportedError(
+                    "当前执行器没有接入提交账本，无法按时间保留",
+                    detail="VACUUM RETAIN TIME 需要提交账本里的提交时刻",
+                    hint="改用 VACUUM RETAIN LSN n，或用 Database 打开的连接执行",
+                )
+            retain = int(self._commit_clock(stmt.retain_time))
+        if stmt.full and retain is not None:
             raise NotSupportedError(
                 "VACUUM FULL 不能与 RETAIN 同时使用",
                 detail="FULL 会把每行重排成只剩一条根元组，RETAIN 要求保留目标点仍可见的旧版本",
@@ -3492,13 +3502,12 @@ class Executor:
             else self._catalog.list_tables()
         )
         if self._history is not None:
-            if stmt.retain_lsn is None:
+            if retain is None:
                 # VACUUM 开始之后回收掉的旧版本，任何不早于这个位置的目标点都
                 # 不再需要（删除/覆盖都发生在这个位置之前）。保守抬到 WAL 的
                 # 下一个 LSN，避免把正好在 VACUUM 里提交的版本算进可读窗口。
                 self._history.advance(self._wal.next_lsn)
         retain_entries: Optional[dict[int, int]] = None
-        retain = stmt.retain_lsn
         if retain is not None:
             if self._history is None:
                 raise NotSupportedError(

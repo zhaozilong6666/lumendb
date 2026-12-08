@@ -293,7 +293,8 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 `WITH TIES` 在前 n 行之后继续输出与最后一行排序键相同的行；没有 `ORDER BY`
 时所有行互为并列，因此会返回偏移之后的所有行。计数仍然受 `OFFSET` 影响。
 
-`AS OF SYSTEM TIME LSN n` 与 `AS OF SYSTEM TIME '<时间>'` 都是只读历史快照；
+`AS OF SYSTEM TIME LSN n`、`AS OF SYSTEM TIME '<时间>'` 以及 SQL:2011 的
+`FOR SYSTEM_TIME AS OF <目标>` 都是只读历史快照（三者等价）；
 时间字面量在绑定阶段映射到"目标时刻及以前最后一次提交"的 LSN（UTC 解释）；
 只允许直接作用于基表，视图 / CTE / 派生表数据源、显式事务内使用都会明确报错。
 同一查询里的多个 AS OF 数据源必须使用同一个 LSN；索引扫描可作为候选入口，
@@ -473,9 +474,11 @@ ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
                          -- 行数仍精确；不写 SAMPLE 时全量统计
 REINDEX [TABLE] table;   -- 按堆表当前内容重建该表所有索引
-VACUUM [FULL] [table] [RETAIN LSN n] [SHRINK];
-                         -- 回收死版本；RETAIN LSN 强制保 RID 的在线回收，
-                         -- 额外保留目标 LSN 仍可见的版本，并把结构下界停在 n；
+VACUUM [FULL] [table] [RETAIN LSN n | RETAIN TIME '<时间>'] [SHRINK];
+                         -- 回收死版本；RETAIN 强制保 RID 的在线回收，额外保留
+                         -- 目标点仍可见的版本，并把结构下界停在目标点；
+                         -- RETAIN TIME 用提交账本把时间解析成 LSN（UTC 解释，
+                         -- 与 AS OF SYSTEM TIME 的时间语义一致）；
                          -- 目标必须落在当前历史窗口内。不带表名处理所有表
                          -- FULL：把可见行搬进一条由空闲表低页拼成的新堆链并
                          -- 重建索引（RID 整体更换）。普通 VACUUM 原地重排、

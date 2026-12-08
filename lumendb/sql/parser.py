@@ -446,15 +446,29 @@ class Parser:
             ):
                 table = self._parse_ident("表名")
             retain = None
+            retain_time = None
             if self._match_word("RETAIN"):
-                if not self._match_word("LSN"):
-                    raise self._error("VACUUM ... RETAIN 之后期望 LSN")
-                retain = self._expect_int()
-                if retain < 0:
-                    raise self._error("VACUUM RETAIN 的 LSN 不能为负数")
+                if self._match_word("LSN"):
+                    retain = self._expect_int()
+                    if retain < 0:
+                        raise self._error("VACUUM RETAIN 的 LSN 不能为负数")
+                elif self._match_word("TIME"):
+                    if self._cur.kind != "string":
+                        raise self._error(
+                            "VACUUM ... RETAIN TIME 之后期望时间字面量"
+                        )
+                    retain_time = self._advance().value
+                else:
+                    raise self._error(
+                        "VACUUM ... RETAIN 之后期望 LSN n 或 TIME '<时间>'"
+                    )
             shrink = self._match_word("SHRINK") is not None
             return Vacuum(
-                table, retain_lsn=retain, shrink=shrink, full=full
+                table,
+                retain_lsn=retain,
+                retain_time=retain_time,
+                shrink=shrink,
+                full=full,
             )
         if kw == "TRUNCATE":
             self._advance()
@@ -1600,7 +1614,12 @@ class Parser:
         if self._cur.is_keyword("AS") and not self._peek_word("OF"):
             self._advance()
             alias = self._parse_ident("别名")
-        elif self._cur.kind == "ident":
+        elif self._cur.kind == "ident" and not (
+            # ``FOR SYSTEM_TIME AS OF`` 的 FOR 不是别名；同理 FK 侧的 FOR 也
+            # 不会被当别名（这里只关心时间子句）。
+            self._cur.value.upper() == "FOR"
+            and self._peek_word("SYSTEM_TIME")
+        ):
             alias = self._advance().value
         aliases = self._parse_column_aliases() if alias is not None else None
         return name, alias, None, aliases
@@ -1615,17 +1634,36 @@ class Parser:
         return names
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
-        """解析可选的 ``AS OF SYSTEM TIME LSN n`` 或 ``TIME '<时间>'``。
+        """解析历史读子句：``AS OF SYSTEM TIME <目标>`` 或 ``FOR SYSTEM_TIME AS OF <目标>``。
 
-        两种目标点都在这里收进 AST：LSN 直接可用，时间字面量由绑定阶段
-        通过提交账本映射成 LSN（账本没有提交时间时明确报错，绝不猜）。
+        后者是 SQL:2011 的时态表写法，两者收进同一组 AST 字段；时间字面量由
+        绑定阶段通过提交账本映射成 LSN（账本没有提交时间时明确报错，绝不猜）。
         """
-        if not (self._cur.is_keyword("AS") and self._peek_word("OF")):
+        if self._cur.is_keyword("AS") and self._peek_word("OF"):
+            self._advance()  # AS
+            self._expect_word("OF")
+            self._expect_word("SYSTEM")
+            self._expect_word("TIME")
+        elif (
+            self._cur.kind == "ident"
+            and self._cur.value.upper() == "FOR"
+            and self._peek_word("SYSTEM_TIME")
+        ):
+            self._advance()  # FOR
+            self._advance()  # SYSTEM_TIME
+            self._expect_word("AS")
+            self._expect_word("OF")
+        else:
             return
-        self._advance()  # AS
-        self._expect_word("OF")
-        self._expect_word("SYSTEM")
-        self._expect_word("TIME")
+        self._parse_as_of_target(ref)
+        # 允许 ``... AS OF SYSTEM TIME LSN 7 AS t1`` 这种后置别名；别名
+        # 必须放在历史子句之后，避免和 AS OF 的 AS 混淆。
+        if self._match_kw("AS"):
+            ref.alias = self._parse_ident("别名")
+        elif self._cur.kind == "ident":
+            ref.alias = self._advance().value
+
+    def _parse_as_of_target(self, ref: TableRef) -> None:
         if self._match_word("LSN"):
             target = self._expect_int()
             if target < 0:
@@ -1639,12 +1677,6 @@ class Parser:
                 detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
                 hint="写成 AS OF SYSTEM TIME LSN 42 或 AS OF SYSTEM TIME '2026-12-08 10:00:00'",
             )
-        # 允许 ``... AS OF SYSTEM TIME LSN 7 AS t1`` 这种后置别名；别名
-        # 必须放在历史子句之后，避免和 AS OF 的 AS 混淆。
-        if self._match_kw("AS"):
-            ref.alias = self._parse_ident("别名")
-        elif self._cur.kind == "ident":
-            ref.alias = self._advance().value
 
     def _parse_table_ref(self) -> TableRef:
         name, alias, query, column_aliases = self._parse_relation()

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from lumendb.engine.database import Database
-from lumendb.errors import BinderError
+from lumendb.errors import BinderError, SQLSyntaxError
 from lumendb.storage.commit_ledger import CommitLedger, format_commit_time
 from lumendb.sql.parser import parse_sql
 
@@ -271,5 +271,60 @@ def test_show_history_window_exposes_time_range(tmp_path):
         assert db.execute(
             f"SELECT COUNT(*) FROM t AS OF SYSTEM TIME '{latest}'"
         )[0].rows == [(1,)]
+    finally:
+        db.close()
+
+
+def test_for_system_time_as_of_is_the_same_temporal_read(tmp_path):
+    """SQL:2011 的 ``FOR SYSTEM_TIME AS OF`` 与 ``AS OF SYSTEM TIME`` 等价。"""
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        db.execute("INSERT INTO t VALUES (1, 'old')")
+        old = _utc(_timeline(db)[-1][2])
+        db.execute("UPDATE t SET v = 'new' WHERE id = 1")
+        assert db.execute(
+            f"SELECT * FROM t FOR SYSTEM_TIME AS OF '{old}'"
+        )[0].rows == [(1, "old")]
+        assert db.execute(
+            f"SELECT * FROM t FOR SYSTEM_TIME AS OF LSN {db.txns.commit_log()[1][1]}"
+        )[0].rows == [(1, "old")]
+    finally:
+        db.close()
+
+
+def test_vacuum_retain_time_keeps_history_reachable(tmp_path):
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        db.execute("INSERT INTO t VALUES (1, 'old')")
+        old_lsn = db.txns.commit_log()[-1][1]
+        old_time = _utc(_timeline(db)[-1][2])
+        db.execute("UPDATE t SET v = 'new' WHERE id = 1")
+
+        result = db.execute(f"VACUUM RETAIN TIME '{old_time}'")[0]
+        assert "retain LSN" in result.tag
+        # 时间解析成 LSN 后和 RETAIN LSN 走同一条路径：旧版本仍然可读。
+        assert db.execute(
+            f"SELECT * FROM t AS OF SYSTEM TIME LSN {old_lsn}"
+        )[0].rows == [(1, "old")]
+        assert db.execute("SELECT * FROM t")[0].rows == [(1, "new")]
+    finally:
+        db.close()
+
+
+def test_vacuum_retain_time_rejects_bad_combinations(tmp_path):
+    db = Database(tmp_path)
+    try:
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+        db.execute("INSERT INTO t VALUES (1, 'old')")
+        stamp = _utc(_timeline(db)[-1][2])
+        # FULL 会重排每行只剩根元组，和“保留历史点”直接冲突。
+        with pytest.raises(Exception, match="FULL.*RETAIN|RETAIN.*FULL"):
+            db.execute(f"VACUUM FULL RETAIN TIME '{stamp}'")
+        with pytest.raises(BinderError, match="无法解析"):
+            db.execute("VACUUM RETAIN TIME 'not-a-time'")
+        with pytest.raises(SQLSyntaxError, match="期望时间字面量"):
+            db.execute("VACUUM RETAIN TIME 42")
     finally:
         db.close()

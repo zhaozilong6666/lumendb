@@ -7,7 +7,9 @@
 ```sql
 SHOW HISTORY WINDOW;
 SELECT * FROM t AS OF SYSTEM TIME LSN 123456;
+SELECT * FROM t FOR SYSTEM_TIME AS OF '2026-12-08 05:13:53Z';   -- SQL:2011 写法
 EXPLAIN SELECT * FROM t AS OF SYSTEM TIME LSN 123456;
+VACUUM t RETAIN TIME '2026-12-08 05:13:53Z';                    -- 按时间保留历史
 ```
 
 `SHOW HISTORY WINDOW` 输出 `checkpoint_lsn / floor_lsn / latest_commit_lsn / commits / `
