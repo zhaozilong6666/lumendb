@@ -316,6 +316,44 @@ class TestForeignKeyConcurrency:
             db.execute_one("DELETE FROM p WHERE id = 1")
         _run(server, other, "ROLLBACK")
 
+    def test_scan_fallback_parent_takes_key_share_lock(self, env, monkeypatch):
+        """索引点查 miss 退到全表扫描时，父行同样要拿 FOR KEY SHARE 锁。
+
+        修复前只有索引分支拿锁：T1 删父行、T2 插子行（扫描兜底命中父行）
+        可以双双成功，提交后留下悬空引用。这里把索引点查打成 miss，逼出
+        扫描兜底分支，断言子行插入必须 40001。
+        """
+        db, server = env
+        db.execute_one("CREATE TABLE p (id INT PRIMARY KEY)")
+        db.execute_one("CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id))")
+        db.execute_one("INSERT INTO p VALUES (1)")
+        deleter, child_writer = Session(database=db), Session(database=db)
+
+        _run(server, deleter, "BEGIN")
+        _run(server, deleter, "DELETE FROM p WHERE id = 1")  # 锁住父行
+
+        real_tree_for = db.executor._tree_for
+
+        def scan_only_tree_for(self_, table, idx):
+            tree = real_tree_for(table, idx)
+
+            def lookup(txn, key):
+                return iter(())
+
+            tree.lookup = lookup  # 点查一律 miss，逼出扫描兜底
+            return tree
+
+        # 类级打补丁：每个 Session 各自 make_executor()，实例级补丁
+        # 盖不住子会话的执行器；签名必须带 self。
+        monkeypatch.setattr(type(db.executor), "_tree_for", scan_only_tree_for)
+
+        with pytest.raises(SerializationError) as exc:
+            _run(server, child_writer, "INSERT INTO c VALUES (1, 1)")
+        assert exc.value.sqlstate == "40001"
+
+        _run(server, deleter, "ROLLBACK")
+        assert _rows(server, child_writer, "SELECT COUNT(*) FROM p") == [(1,)]
+
 
 # ---------------------------------------------------------------------------
 # 延迟约束：线协议提交点必须补检

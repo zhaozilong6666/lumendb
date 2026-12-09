@@ -1,4 +1,4 @@
-﻿"""执行引擎：把绑定后的计划跑成结果，以及 DDL / DML 的实际落地。
+"""执行引擎：把绑定后的计划跑成结果，以及 DDL / DML 的实际落地。
 
 火山模型（Volcano / iterator model）：每个计划节点是一个生成器，一次产出
 一行，上游 `next()` 驱动下游。优点是实现简单、内存占用与数据量无关；缺点
@@ -5667,6 +5667,7 @@ class Executor:
                         ref_values[pos] == value
                         for pos, value in zip(ref_positions, local_key)
                     ):
+                        self._lock_parent_row(ref_table, _rid, txn)
                         found = True
                         break
             if not found:
