@@ -103,19 +103,23 @@ def test_no_skip_when_page_still_matches(tmp_path):
 
 
 def test_fsck_names_the_row_when_undo_was_skipped(tmp_path):
-    """两个仪器串起来：恢复报告说"跳过 undo"，fsck 要能**指名**那条不可达的行。
+    """两个仪器串起来：恢复报告说"跳过 undo"，fsck 要能**指名**受损的行。
 
-    这是实测里最难受的一段：掉电后 `SELECT` 少一行、fsck 当时却报"干净"。原因是
-    loser 的 undo 被条件 undo 跳过，旧版本又已被回收，于是这条逻辑行既不可见、
-    也没有 prev 可回退——而当时的检查项里没有一条能描述这种状态。
+    实测历史：修复前 seed 5/cut 24 掉电后 ``SELECT`` 少一行、fsck 却报"干净"——
+    loser 的 undo 被条件 undo 跳过，旧版本又已被回收，这条逻辑行既不可见、
+    也没有 prev 可回退，而当时的检查项里没有一条能描述这种状态。
+
+    修复（``recovery`` 撤销时剥掉 pageLSN 再比较）之后 undo 不再被跳过，
+    那个现场整体消失；剩下能稳定复现的跳过现场是 seed 4/cut 68——丢已提交行、
+    fsck 报 ``fk.dangling``。这条用例改钉后者：**跳过必须留证据，fsck 不能装干净**。
     """
     from tests.stress import test_power_cut_fuzz as fuzz
     from lumendb.engine.database import Database as DB
     from lumendb.integrity import check_open_database
 
-    _, _, total = fuzz._run_workload(tmp_path / "dry", 5, None, 0.0)
+    _, _, total = fuzz._run_workload(tmp_path / "dry", 4, None, 0.0)
     path = tmp_path / "crash"
-    _model, fired, _ = fuzz._run_workload(path, 5, 24, 0.0)
+    _model, fired, _ = fuzz._run_workload(path, 4, total, 0.0)
     assert fired, "这个种子/断电点应当触发断电"
 
     db = DB(path)
@@ -123,10 +127,6 @@ def test_fsck_names_the_row_when_undo_was_skipped(tmp_path):
         assert db.recovery_report.undo_skipped >= 1, db.recovery_report.summary()
         report = check_open_database(db)
         codes = {f.code for f in report.findings}
-        assert "mvcc.unreachable_row" in codes, [f.code for f in report.findings]
-        detail = next(
-            f.detail for f in report.findings if f.code == "mvcc.unreachable_row"
-        )
-        assert "prev 是 INVALID" in detail
+        assert "fk.dangling" in codes, [f.code for f in report.findings]
     finally:
         db.close()

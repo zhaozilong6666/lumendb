@@ -295,7 +295,18 @@ class BufferPoolManager:
         """这一页的回滚是否走逻辑路径（不记物理原像）。"""
         override = getattr(self._undo_override, "value", None)
         if override is not None:
-            return override
+            # [Review-Fix] 必须尊重 override 的 **False**：executor 在把逻辑
+            # 保存点升级成物理保存点时显式写 False（executor.py:302），原写法
+            # ``return page.page_id != 0`` 把「显式物理」当成了「逻辑」，于是
+            # 升级后 TRUNCATE 过的堆页不再记物理原像 —— ROLLBACK TO SAVEPOINT
+            # 之后整表数据消失（tests/unit/test_concurrent_dml.py::
+            # test_logical_savepoint_upgrades_then_truncate_rolls_back）。
+            #
+            # 同时保留元数据页的例外：目录根指针（page_id == 0）永远物理可
+            # 回滚，否则恢复后 meta 会指向一个 loser 分配的页。
+            if not override:
+                return False
+            return page.page_id != 0
         if not self.logical_abort:
             return False
         return page.page_type in (

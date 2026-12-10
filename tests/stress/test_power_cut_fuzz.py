@@ -250,12 +250,15 @@ def _count_fsyncs(tmp_path, seed: int) -> int:
 #: 已经排除"掉电模型/事务内 VACUUM/回滚 DELETE 的 undo/VACUUM 本身/跨页
 #: compaction"，并已定位到**版本链断了**（`scripts/repro_power_cut.py --seed 5
 #: --pages` 可见：新版本 xmin 属于已回滚事务、prev=INVALID，旧的已提交版本
-#: 不可达），但还没能做出一行断言的最小复现——所以先把这两个种子标出来，
-#: 其余种子继续覆盖 VACUUM。下一个方向是"回滚 UPDATE 的 undo 持久性"。
+#: 不可达）。
+#:
+#: seed 5 曾因此红；恢复侧"条件 undo 剥 pageLSN 再比较"落地后，undo 不再被
+#: 跳过，seed 5 全部断电点转绿，已移出本表。seed 4 仍在 cut=total 处丢行
+#: （fsck 报 fk.dangling），触发条件未收窄，先继续标出。
 #:
 #: 一键重放（失败时会打出模型、实际内容、fsck 发现与堆页链）：
 #:     python scripts/repro_power_cut.py --seed 4 --pages
-KNOWN_BAD_SEEDS = {4, 5}
+KNOWN_BAD_SEEDS = {4}
 
 
 @pytest.mark.parametrize("seed", range(8))

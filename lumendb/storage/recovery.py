@@ -32,7 +32,7 @@ from ..errors import StorageError
 from .bufferpool import BufferPoolManager
 from .commit_ledger import CommitLedger
 from .history import HistoryWindow
-from .page import PAGE_SIZE
+from .page import OFF_PAGE_LSN, PAGE_SIZE
 from .pager import DiskManager
 from .txn import TransactionManager
 from .wal import (
@@ -82,6 +82,35 @@ class RecoveryReport:
             f"未提交事务 {len(self.losers)} 个"
             + tail
         )
+
+
+def _page_region_matches_new(page_buf: bytes, offset: int, new: bytes) -> bool:
+    """比较页上的区域与 UPDATE 记录的 after image 是否一致。
+
+    [Review-Fix] 比较时必须**双方同时剔除** pageLSN 字段（页内绝对偏移
+    24..32）：
+
+    * 整页重写（heap 的 ``_log_page_image``：``offset=0``、长度=整页）记下的
+      before/after image 都携带**写页前**的 pageLSN，而页上此刻已是本记录的
+      LSN，且 ``new`` 自己也带着那 8 个字节；
+    * 部分映像恰好跨过页头时同理。
+
+    原实现只剔页侧、不剔 ``new`` 侧，长度相差 8 字节，比较永远为假，于是条件
+    undo 对整页镜像**一律跳过**（WIP 版本把 3007 个用例里的两个崩溃用例打红；
+    也正是 ``KNOWN_BAD_SEEDS`` 里 seed 4/5 丢已提交行的形状）。
+
+    只剔一侧会让长度不等，两边都剔才是等价于「忽略这 8 字节」。
+    """
+    end = offset + len(new)
+    # 更新区间根本没碰到 pageLSN：直接按字节比。
+    if end <= OFF_PAGE_LSN or offset >= OFF_PAGE_LSN + 8:
+        return page_buf[offset:end] == new
+    lo = max(0, OFF_PAGE_LSN - offset)  # new 里对应的跳过区间起点
+    hi = min(len(new), OFF_PAGE_LSN + 8 - offset)
+    return (
+        page_buf[offset : offset + lo] == new[:lo]
+        and page_buf[offset + hi : end] == new[hi:]
+    )
 
 
 def _decode_slot_header(bp, page_id: int, slot: int):
@@ -201,7 +230,9 @@ class RecoveryManager:
         # ---- undo -----------------------------------------------------
         if losers:
             for rec in reversed(records):
-                if rec.rtype != LogType.UPDATE or rec.xid not in losers:
+                if rec.xid not in losers:
+                    continue
+                if rec.rtype != LogType.UPDATE:
                     continue
                 page_id, offset, old, new = decode_page_update(rec.payload)
                 if not old:
@@ -217,7 +248,15 @@ class RecoveryManager:
                     # before image 会把已提交的数据抹掉（实测：两个事务先后
                     # 更新同一行，loser 的 undo 把赢家的 newest 指针改回去，
                     # 已提交的更新直接消失）。
-                    if bytes(page.buf[offset : offset + len(new)]) != new:
+                    #
+                    # [Review-Fix] 比较必须剔除 pageLSN 字段（页内偏移 24..32）：
+                    # 镜像捕获时它还是旧值，而页上此刻已是本记录的 LSN。整页
+                    # 镜像（offset=0、长度=整页）必然在这个字段上不相等，条件
+                    # undo 于是把整页镜像**永远**跳过——VACUUM 重排过页的显式
+                    # 事务在提交前掉电时，页上的物理改写回不去('v2' 的旧版本
+                    # 已随重排被收走），已提交的行随版本链一起消失
+                    # （tests/stress/test_power_cut_fuzz.py 的 seed 4/5）。
+                    if not _page_region_matches_new(bytes(page.buf), offset, new):
                         # 跳过是**安全**的（这条修改已经被人覆盖），但它意味着
                         # "loser 的这处改动没有被撤销"，需要留证据：以前这里
                         # 完全静默，出问题时只能靠人肉反推版本链。

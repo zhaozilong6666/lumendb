@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lumendb.storage.wal import decode_page_image, decode_page_update
+
 HEADER = struct.Struct("<QIBI")
 CRC = struct.Struct("<I")
 CRC_FLAG = 0x80
@@ -54,8 +56,21 @@ def parse_segment(path: Path) -> list[str]:
                     f"expect=0x{expected:08x} actual=0x{actual:08x} @{pos}"
                 )
                 break
+        extra = ""
+        if rtype == 4:  # UPDATE: page_id, offset, old, new
+            try:
+                page_id, offset, old, new = decode_page_update(buf[pos + HEADER.size : end - (CRC.size if has_crc else 0)])
+                extra = f" page={page_id} off={offset} old_len={len(old)} new_len={len(new)}"
+            except Exception as exc:
+                extra = f" <解码失败 {exc}>"
+        elif rtype == 7:  # PAGE_IMAGE: page_id, image
+            try:
+                page_id, image = decode_page_image(buf[pos + HEADER.size : end - (CRC.size if has_crc else 0)])
+                extra = f" page={page_id} image_len={len(image)}"
+            except Exception as exc:
+                extra = f" <解码失败 {exc}>"
         lines.append(
-            f"  ok lsn={lsn} xid={xid} rtype={rtype} plen={plen} @{pos}"
+            f"  ok lsn={lsn} xid={xid} rtype={rtype} plen={plen} @{pos}{extra}"
         )
         pos = end
     return lines

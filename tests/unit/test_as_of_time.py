@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import struct
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -37,6 +38,7 @@ def test_as_of_time_reads_last_commit_at_or_before_target(tmp_path):
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
         db.execute("INSERT INTO t VALUES (1, 'old')")
         insert_time = _timeline(db)[-1][2]
+        time.sleep(0.001)
 
         db.execute("UPDATE t SET v = 'new' WHERE id = 1")
 
@@ -68,7 +70,9 @@ def test_as_of_time_same_target_for_every_table_in_join(tmp_path):
         db.execute("INSERT INTO t VALUES (1, 't-old')")
         db.execute("INSERT INTO u VALUES (1, 'u-old')")
         old = _timeline(db)[-1][2]
+        time.sleep(0.001)
         db.execute("UPDATE t SET v = 't-new' WHERE id = 1")
+        time.sleep(0.001)
         db.execute("UPDATE u SET v = 'u-new' WHERE id = 1")
         new = _timeline(db)[-1][2]
 
@@ -222,7 +226,16 @@ def test_commit_time_stays_strictly_increasing_when_clock_rolls_back(tmp_path, m
     db = Database(tmp_path)
     try:
         db.execute("CREATE TABLE t (id INT PRIMARY KEY)")
-        times = iter([1_000_000_000_000_000, 900_000_000_000_000, 950_000_000_000_000])
+        # 前三个值给三次 INSERT（模拟墙钟回拨）；后面几个给关闭期
+        # checkpoint 的账本扫描——它还要取一次"当前时刻"做兜底戳，
+        # 供值不够时 StopIteration 把用例本身炸掉。
+        times = iter([
+            1_000_000_000_000_000,
+            900_000_000_000_000,
+            950_000_000_000_000,
+            960_000_000_000_000,
+            970_000_000_000_000,
+        ])
         monkeypatch.setattr(txn_module.time, "time_ns", lambda: next(times))
         for value in (1, 2, 3):
             db.execute(f"INSERT INTO t VALUES ({value})")
