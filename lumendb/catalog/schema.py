@@ -267,6 +267,9 @@ class TableDef:
     stats_rows: int = -1
     #: ANALYZE 实际参与列统计的样本行数；0 表示全量扫描。
     stats_sample_rows: int = 0
+    #: 自上次 ANALYZE 以来被 DML 改动的行数（内存账，不落盘）：自动统计
+    #: 触发阈值用它判断。显式事务里不触发，统计等事务外的下一条自动提交语句。
+    rows_modified_since_analyze: int = 0
     indexes: dict[str, IndexDef] = field(default_factory=dict)
     checks: dict[str, CheckDef] = field(default_factory=dict)
     foreign_keys: dict[str, ForeignKeyDef] = field(default_factory=dict)

@@ -3279,6 +3279,32 @@ class Executor:
             # 可能已经把记录截掉了。
             txn.structure_pages.update(self._catalog_structure_pages())
 
+    def _autostats_touch(self, table: TableDef, affected: int) -> None:
+        """自动统计的脏账 + 触发检查（D 子系统的触发层）。
+
+        PG 的 autostat 在自动提交写完 N 行后顺手 ANALYZE。LumenDB 的代价估算
+        依赖 ANALYZE 采到的 n_distinct，没有统计时只能靠行数 hint——表从 10 行
+        长到 10 万行后，估算会一直错到底。触发条件取"改动行数 ≥ max(50, 10% ×
+        上次统计行数)"，与 PG 的 autostat 阈值同形状。
+
+        只在自动提交的单语句事务里触发：显式事务的统计等事务外的下一条语句做，
+        避免事务内 ANALYZE 改变语句执行语义。返回的 Result 直接丢弃——自动触发
+        不该往客户端吐 notice。
+        """
+        table.rows_modified_since_analyze += affected
+        if not self._txn.statement_scoped:
+            return
+        base = table.stats_rows
+        if base < 0:
+            return  # 从未分析过：首次 ANALYZE 由用户显式触发
+        threshold = max(50, int(base * 0.10))
+        if table.rows_modified_since_analyze < threshold:
+            return
+        # 只重扫跨过阈值的那张表；全库 ANALYZE 是运维动作，不该被自动触发
+        # 顺带做掉。
+        self._analyze(Analyze(table.name), txn=self._txn)
+        table.rows_modified_since_analyze = 0
+
     def _analyze(self, stmt: Analyze, txn: Transaction) -> Result:
         """扫描表并记录列级统计；统计是优化器输入，不改变查询结果。"""
         tables = (
@@ -3316,6 +3342,8 @@ class Executor:
             table.row_count_hint = exact_rows
             table.stats_rows = exact_rows
             table.stats_sample_rows = len(rows) if stmt.sample is not None else 0
+            # 显式 ANALYZE 与自动触发共用这一处清零：账不清零会每句都重扫。
+            table.rows_modified_since_analyze = 0
             table.column_stats = {}
             for index, column in enumerate(table.columns):
                 nulls = 0
@@ -4464,6 +4492,7 @@ class Executor:
 
         self._persist_if_structure_changed(before, txn)
         self._active_ctes = {}
+        self._autostats_touch(table, count)
         return Result(
             columns=ret_cols,
             rows=returned,
@@ -4829,6 +4858,7 @@ class Executor:
 
         self._persist_if_structure_changed(before, txn)
         self._active_ctes = {}
+        self._autostats_touch(table, count)
         return Result(
             columns=ret_cols,
             rows=returned,
@@ -5121,6 +5151,7 @@ class Executor:
 
         self._persist_if_structure_changed(before, txn)
         self._active_ctes = {}
+        self._autostats_touch(table, updated)
         return Result(
             columns=ret_cols,
             rows=returned,
@@ -5235,6 +5266,7 @@ class Executor:
 
         self._persist_if_structure_changed(before, txn)
         self._active_ctes = {}
+        self._autostats_touch(table, deleted)
         return Result(
             columns=ret_cols,
             rows=returned,

@@ -410,8 +410,8 @@ class Database:
         #:
         #: 这把锁只包住"引擎执行"这一段：它是 RLock、不参与 quiesce，
         #: close()/snapshot() 仍然只拿 ``_write_lock``，所以"备份时读可以继续"
-        #: 的语义不变。要真正支持并发语句，必须把 Executor 的语句状态改成
-        #: 按调用传递的上下文（见 docs/concurrency.md 的路线）。
+        #: 的语义不变。线协议每会话一个执行器（``make_executor``），多会话
+        #: 语句已隔离；``Database.execute`` 仍单执行器，这条路径保留 L1。
         self._statement_lock = _FairRLock()
         self.disk = DiskManager(self.path / "lumendb.data")
         # 兼容旧库：如果已有单文件 WAL，继续用它；新库默认使用分段 WAL，
