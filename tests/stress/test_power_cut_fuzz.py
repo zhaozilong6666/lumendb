@@ -253,12 +253,16 @@ def _count_fsyncs(tmp_path, seed: int) -> int:
 #: 不可达）。
 #:
 #: seed 5 曾因此红；恢复侧"条件 undo 剥 pageLSN 再比较"落地后，undo 不再被
-#: 跳过，seed 5 全部断电点转绿，已移出本表。seed 4 仍在 cut=total 处丢行
-#: （fsck 报 fk.dangling），触发条件未收窄，先继续标出。
+#: 跳过，seed 5 全部断电点转绿，已移出本表。seed 4 的根因是掉电模型自身：
+#: 断电后 ``PowerCutController.fsync`` 静默成功，abort/清理路径于是把
+#: pageLSN 指向"已丢失日志"的数据页写进数据文件；恢复按 loser 二次 undo，
+#: 恰好命中 page 3 槽目录 after image 的字节巧合，截掉已提交版本。模型改为
+#: 断电后 fsync 一律抛 ``PowerCut``（真实掉电不会给进程第二次机会）后，
+#: seed 4 全部 68 个断电点（含撕裂）转绿。
 #:
 #: 一键重放（失败时会打出模型、实际内容、fsck 发现与堆页链）：
 #:     python scripts/repro_power_cut.py --seed 4 --pages
-KNOWN_BAD_SEEDS = {4}
+KNOWN_BAD_SEEDS: set[int] = set()
 
 
 @pytest.mark.parametrize("seed", range(8))

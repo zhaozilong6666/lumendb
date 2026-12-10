@@ -168,7 +168,15 @@ class PowerCutController:
 
     def fsync(self, fd: int) -> None:
         if self.dead:
-            return
+            # 进程已经死了：断电之后的每一次 fsync 都不可能成功。
+            #
+            # 早期版本在这里静默 return，等于让断电后的清理/abort 路径
+            # 继续“成功”刷 WAL，然后把 pageLSN 已经指向**丢失日志**的
+            # 数据页写进数据文件（数据文件在这个模型里不做缓冲）。恢复
+            # 看到 pageLSN 比整个 WAL 还大，就会跳过 redo，再按 loser
+            # 二次 undo，把已提交版本从槽目录里截掉（seed 4 / cut=68）。
+            # 静默成功是模型自相矛盾：真实的掉电不会给进程第二次机会。
+            raise PowerCut()
         self.fsyncs += 1
         if self.cut_at is not None and self.fsyncs == self.cut_at:
             # 断电：最多写进 pending 的一部分（模拟写到一半），然后死掉。
@@ -235,3 +243,7 @@ def detach(db, controller: PowerCutController) -> None:
         db.disk._fh.close()
     # 目录锁随进程消失；这里显式释放，才能在同一进程里重开。
     db.disk._lock.release()
+    # 断电的进程已经消失：之后重开库的是**新进程**，它的 fsync 必须
+    # 恢复正常。否则 controller 还挂在 os.fsync 上且 dead=True，重开库的
+    # 恢复/checkpoint 一 fsync 就抛 PowerCut，验证阶段根本跑不起来。
+    controller.uninstall()

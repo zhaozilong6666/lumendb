@@ -102,16 +102,19 @@ def test_no_skip_when_page_still_matches(tmp_path):
         recovered.close()
 
 
-def test_fsck_names_the_row_when_undo_was_skipped(tmp_path):
-    """两个仪器串起来：恢复报告说"跳过 undo"，fsck 要能**指名**受损的行。
+def test_seed4_scene_no_longer_skips_undo(tmp_path):
+    """seed 4/cut 68 的历史现场：条件 undo 不再被跳过，已提交行不再消失。
 
-    实测历史：修复前 seed 5/cut 24 掉电后 ``SELECT`` 少一行、fsck 却报"干净"——
-    loser 的 undo 被条件 undo 跳过，旧版本又已被回收，这条逻辑行既不可见、
-    也没有 prev 可回退，而当时的检查项里没有一条能描述这种状态。
+    历史：这里曾经钉的是"跳过必须留证据，fsck 不能装干净"——当时 seed 4 掉电
+    后确实会丢已提交的父行、fsck 报 ``fk.dangling``。根因查清后它不是恢复端
+    的跳过逻辑，而是掉电模型自身的漏洞：``PowerCutController.fsync`` 在断电
+    后静默成功，abort/清理路径把 pageLSN 指向"已丢失日志"的数据页写进数据
+    文件；恢复按 loser 二次 undo，恰好撞上 page 3 槽目录 after image 的字节
+    巧合。
 
-    修复（``recovery`` 撤销时剥掉 pageLSN 再比较）之后 undo 不再被跳过，
-    那个现场整体消失；剩下能稳定复现的跳过现场是 seed 4/cut 68——丢已提交行、
-    fsck 报 ``fk.dangling``。这条用例改钉后者：**跳过必须留证据，fsck 不能装干净**。
+    模型改为断电后 fsync 一律抛 ``PowerCut``（真实掉电不会给进程第二次机会）
+    之后，这个现场整体消失：恢复不再跳过任何 undo，行与外键都对得上。这条
+    用例把历史现场固化下来，防止有人把 fsync 的"静默成功"改回去。
     """
     from tests.stress import test_power_cut_fuzz as fuzz
     from lumendb.engine.database import Database as DB
@@ -119,14 +122,16 @@ def test_fsck_names_the_row_when_undo_was_skipped(tmp_path):
 
     _, _, total = fuzz._run_workload(tmp_path / "dry", 4, None, 0.0)
     path = tmp_path / "crash"
-    _model, fired, _ = fuzz._run_workload(path, 4, total, 0.0)
+    model, fired, _ = fuzz._run_workload(path, 4, total, 0.0)
     assert fired, "这个种子/断电点应当触发断电"
 
     db = DB(path)
     try:
-        assert db.recovery_report.undo_skipped >= 1, db.recovery_report.summary()
-        report = check_open_database(db)
-        codes = {f.code for f in report.findings}
-        assert "fk.dangling" in codes, [f.code for f in report.findings]
+        report = db.recovery_report
+        assert report.undo_skipped == 0, report.summary()
+        assert db.execute_one("SELECT id, v FROM p").rows == list(model.p.items())
+        assert db.execute_one("SELECT id, pid FROM c").rows == list(model.c.items())
+        fsck = check_open_database(db)
+        assert fsck.ok, [f.code for f in fsck.findings]
     finally:
         db.close()
