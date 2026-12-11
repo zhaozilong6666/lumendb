@@ -86,13 +86,13 @@ def _pick_work(
 ) -> str:
     """挑一条语句并执行；返回 SQL（模型由调用方在校验通过后应用）。"""
     choices = ["insert_p", "update_p", "delete_p", "insert_c", "delete_c", "index"]
-    # VACUUM 会重排/回收页，**物理改动不可回滚**。文档只在 concurrent_dml 下
-    # 拒绝"事务内 VACUUM"，串行模式下允许——但把它和显式事务混在同一条掉电负载里
-    # 会撞上一个尚未定性的损坏（见 tests/crash/test_vacuum_in_txn_crash.py 的
-    # xfail 用例）。所以这里只在自动提交语句里放 VACUUM。
-    # VACUUM 会重排/回收堆页、登记空闲表，是崩溃后最容易出事的地方；它不改逻辑
-    # 行，模型不用动，所以直接放进负载。已知 seed 4 / 5 会红（见下面的 KNOWN_BAD），
-    # 其余种子里它是有效覆盖。
+    # VACUUM 会重排/回收堆页、登记空闲表，是崩溃后最容易出事的地方；它不改
+    # 逻辑行，模型不用动，所以放进负载。但只放在自动提交语句里：并发写模式
+    # 拒绝显式事务内 VACUUM（逻辑回滚还原不了物理回收，executor._vacuum），
+    # 串行模式虽然允许，混进同一条掉电负载也只会把测试目标搅成"事务内维护"，
+    # 事务内的语义由 tests/unit/test_concurrent_dml.py 单独覆盖。
+    # 并发模式下自动提交 VACUUM 执行期会强制记物理原像（executor.run 的
+    # _structural_undo），否则断电后 loser 无法撤销半截索引重建。
     if not in_transaction:
         choices.append("vacuum")
     action = rng.choice(choices)
@@ -160,7 +160,7 @@ def _run_workload(path, seed: int, cut_at: int | None, fraction: float):
                     db.execute_one("BEGIN")
                 for _ in range(rng.randint(1, 3)):
                     one: list[tuple] = []
-                    sql = _pick_work(db, model, rng, one)
+                    sql = _pick_work(db, model, rng, one, in_transaction=transactions)
                     db.execute_one(sql)
                     if transactions:
                         staged.extend(one)

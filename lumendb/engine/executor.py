@@ -297,7 +297,14 @@ class Executor:
         self.binder.params = self._params
         # DDL 必须能真正撤回（TRUNCATE/DROP 会在原地清空堆页），所以在这条
         # schema 语句执行期间强制关闭"逻辑回滚"；DML 仍走逻辑路径。
-        _physical_undo = self._concurrent_dml and self._schema_statement
+        # VACUUM 同理：并发模式下自动提交的 VACUUM 允许执行（见 _vacuum），
+        # 但它会重排/压实堆页、重建索引页；若按逻辑回滚处理，断电后 loser
+        # 无法撤销半截重建，索引项会整片消失（seed 7 cut=38 的
+        # index.entry_missing）。所以执行期同样强制记物理原像。
+        _structural_undo = self._schema_statement or isinstance(
+            stmt, (Vacuum, VacuumCatalog)
+        )
+        _physical_undo = self._concurrent_dml and _structural_undo
         if _physical_undo:
             self._bp._undo_override.value = False
         try:

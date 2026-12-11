@@ -13,12 +13,22 @@ before image，否则跳过——因为同一字节区间可能已经被更高 L
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from lumendb.engine.database import Database
 from lumendb.storage.wal import LogType, decode_page_update
 
 from tests.crash.power_cut import detach, PowerCutController
+
+# 并发写模式里 loser 的堆/B+ 树写走逻辑撤销（WAL 记 no_undo 哨兵），恢复端
+# 根本没有物理 undo 段可跳过/可应用。下面两例钉的是**物理条件 undo** 的现场，
+# 在该模式下没有被测对象，按模式跳过（CI 的并发 job 会照常跑其余用例）。
+_physical_undo_only = pytest.mark.skipif(
+    os.environ.get("LUMEN_CONCURRENT_DML") == "1",
+    reason="并发写模式的 loser DML 走逻辑撤销，没有物理 undo 段",
+)
 
 
 def _prepare(path) -> None:
@@ -28,6 +38,7 @@ def _prepare(path) -> None:
     db.close()
 
 
+@_physical_undo_only
 def test_conditional_undo_skip_is_reported(tmp_path):
     path = tmp_path / "db"
     _prepare(path)
@@ -76,6 +87,7 @@ def test_conditional_undo_skip_is_reported(tmp_path):
         recovered.close()
 
 
+@_physical_undo_only
 def test_no_skip_when_page_still_matches(tmp_path):
     """对照：页面没被改写时不该记跳过（否则计数会变噪声）。"""
     path = tmp_path / "db"
@@ -102,8 +114,8 @@ def test_no_skip_when_page_still_matches(tmp_path):
         recovered.close()
 
 
-def test_seed4_scene_no_longer_skips_undo(tmp_path):
-    """seed 4/cut 68 的历史现场：条件 undo 不再被跳过，已提交行不再消失。
+def test_seed4_scene_keeps_returned_commits(tmp_path):
+    """seed 4 的历史现场（掉电后丢已提交父行）不再复现。
 
     历史：这里曾经钉的是"跳过必须留证据，fsck 不能装干净"——当时 seed 4 掉电
     后确实会丢已提交的父行、fsck 报 ``fk.dangling``。根因查清后它不是恢复端
@@ -113,8 +125,10 @@ def test_seed4_scene_no_longer_skips_undo(tmp_path):
     巧合。
 
     模型改为断电后 fsync 一律抛 ``PowerCut``（真实掉电不会给进程第二次机会）
-    之后，这个现场整体消失：恢复不再跳过任何 undo，行与外键都对得上。这条
-    用例把历史现场固化下来，防止有人把 fsync 的"静默成功"改回去。
+    之后，这条用例只守最终不变量：已返回的提交都在、外键不悬空、fsck 干净。
+    条件 undo 的跳过仍可能合法发生（loser 自己的后续页写会覆盖 after image），
+    所以不再把 ``undo_skipped == 0`` 当判据；"fsync 不得静默成功"由
+    ``tests/crash/test_power_cut_model.py`` 直接钉住。
     """
     from tests.stress import test_power_cut_fuzz as fuzz
     from lumendb.engine.database import Database as DB
@@ -127,10 +141,12 @@ def test_seed4_scene_no_longer_skips_undo(tmp_path):
 
     db = DB(path)
     try:
-        report = db.recovery_report
-        assert report.undo_skipped == 0, report.summary()
         assert db.execute_one("SELECT id, v FROM p").rows == list(model.p.items())
         assert db.execute_one("SELECT id, pid FROM c").rows == list(model.c.items())
+        # 悬空外键就是"已提交父行消失"的直接现场
+        assert {pid for _, pid in model.c.items()} <= set(model.p), (
+            f"模型自身已经不一致：{model.p} / {model.c}"
+        )
         fsck = check_open_database(db)
         assert fsck.ok, [f.code for f in fsck.findings]
     finally:

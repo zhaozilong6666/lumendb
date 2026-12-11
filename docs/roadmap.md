@@ -6,10 +6,11 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3006 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  2903 通过 + 3 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝，
-  对应用例按模式跳过）。故障注入覆盖 fsync/WAL 追加/页写/torn/ENOSPC，见
-  [`docs/faults.md`](faults.md)。
+- 全量测试：3019 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  3014 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+  loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
+  fsync/WAL 追加/页写/torn/ENOSPC，见
+  [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
   34.40s → 0.81s（23.3 → 987.8 ops/s），并发 49.97s → 0.82s（16.0 → 976.1
   ops/s），最终 `final_rows=8001`、`hot_value=800`。
@@ -1191,6 +1192,52 @@ fd，而副本的数据文件句柄在 `Replica.bootstrap` 时就开了，`disk.
 把两端时间解析成 LSN，按 LSN 区间裁（两端都含），`LIMIT n` 仍是取窗口内**最近**
 n 条（与旧行为一致，不是最老 n 条），起点晚于终点直接报错。新增 3 例（区间与
 LIMIT、反向边界、语法错误），全量 3006 例通过。
+
+2026-12-10 条件 undo 不再被整页镜像糊弄：`recovery.py` 的
+`_page_region_matches_new` 比较 after image 时，双方都先剔掉 pageLSN（页内
+偏移 24..32）——此前 after image 带的 pageLSN 与 undo 现场永远不同，只要页是
+VACUUM/压实产生的整页镜像，这条 undo 就被永久跳过。修后 seed 5 的 68 个断电点
+全绿，`KNOWN_BAD_SEEDS` 从 `{4, 5}` 收窄到 `{4}`；
+`tests/crash/test_recovery_undo_skip.py` 的“跳过必须留证据”用例改为钉住当时
+仍可复现的 seed 4/cut=total 现场。
+
+2026-12-10 自动 ANALYZE（autostat）：`TableDef.rows_modified_since_analyze`
+内存账 + `Executor._autostats_touch`，改动行数跨过 `max(50, 10% × stats_rows)`
+就在写路径末尾自动重采样（显式事务结束前不触发、没分析过的表不触发、显式
+`ANALYZE` 与自动触发共用清零）。INSERT/UPDATE/DELETE 三处接入，
+`tests/unit/test_autostats.py` 4 例钉住；`ci.yml` 同时新增
+`deterministic-replay` job（200 seeds × 5 场景）。踩坑记录：这个内存账最初
+顺手进了 `TableDef.to_json`，目录版本体积随之膨胀、`VACUUM CATALOG TO` 的页
+预算当场被撑破——派生/易变账不该进持久化格式，已只留内存字段。
+
+2026-12-10 掉电模型的 fsync 必须失败（修 seed 4 丢行）：`PowerCutController`
+在进程“死后”原先静默 `return`，abort/清理路径于是继续“成功”刷 WAL，把
+pageLSN 指向已丢失日志的数据页写进数据文件；恢复看到 pageLSN 比整个 WAL
+还大就跳过 redo，再按 loser 二次 undo，恰好命中 page 3 槽目录 after image
+的字节巧合，把已提交的父行截成 1 槽、外键悬空（seed 4 / cut=68）。模型改为
+断电后 fsync 一律抛 `PowerCut`（真实掉电不会给进程第二次机会），`detach()`
+同时卸载 controller（验证阶段重开库的是新进程，fsync 必须恢复正常）。seed 4
+全部 68 个断电点（含撕裂）转绿，`KNOWN_BAD_SEEDS` 清空，全量 3016 例通过
+（347.86s）。
+
+2026-12-11 并发模式的 VACUUM 必须记物理原像（修掉电模糊 seed 7 索引整片丢
+失）：并发写模式下 `bufferpool._undo_is_logical` 把堆页/B+ 树页判为逻辑撤销
+（WAL 只记 `no_undo` 哨兵），`Executor.run` 只在 `_SCHEMA_CHANGING_STATEMENTS`
+（不含 `Vacuum`）执行期临时关掉它。于是自动提交的 `VACUUM p` 压实堆页、重建
+索引时一行物理原像都没记；断电后 loser 撤不回来，恢复出来的表行在、索引项
+全缺——`tests/stress/test_power_cut_fuzz.py` 的 seed 7 cut=38 报 25 处
+`index.entry_missing`（`p_pkey` 与 `idx_p_v_1` 都查不到 (2,'v2')…(1,'u1_73')）。
+修法：`run` 里把判据从"schema 语句"扩成 `_structural_undo = _schema_statement
+or isinstance(stmt, (Vacuum, VacuumCatalog))`，VACUUM 执行期同样强制记物理
+原像（它本来就该可撤销：自动提交没有外层 ROLLBACK，崩溃恢复是唯一退路）。
+同轮修掉两处测试自身的漏洞：`_run_workload` 调 `_pick_work` 漏传
+`in_transaction`，BEGIN 内仍会挑 VACUUM，并发模式直接撞上"事务内 VACUUM
+被拒绝"（8 个 fuzz 种子全红，基线 bf2a912 同样红——不是新回归）；条件 undo
+的两个定向用例在并发模式没有被测对象（loser DML 无物理 undo 段），按模式
+skip 而不是假装通过。新增 `tests/crash/test_power_cut_model.py` 3 例直接钉
+"断电后 fsync 必须失败"（正常/ cut 点/ 断电后连续两次），把原来藏在 seed 4
+用例里的模型契约搬到它该在的位置。现在串行 3019 passed、并发 3014 passed
++ 5 skipped，`KNOWN_BAD_SEEDS` 仍为空。
 
 ## 明确不做
 
