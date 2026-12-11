@@ -638,3 +638,53 @@ def test_verify_check_is_read_only_and_only_fails_on_real_evidence(tmp_path, cap
     with ledger.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(bad.to_dict(), ensure_ascii=False) + "\n")
     assert main(["--ledger", str(ledger), "--root", str(tmp_path), "verify", "--check"]) == 1
+
+
+def test_has_support_counts_external_source_as_evidence():
+    """外部事实的支撑在 source + verified_at 上，不在 evidence 列表里。
+
+    只看 evidence 会把每一条 CI run 记录都标成"无证据"，告警长期常亮，
+    真正的问题反而被淹掉。
+    """
+    from tools.project_memory import has_support
+
+    ci = _fact("ci", "CI #1 全绿", kind="external")
+    assert not has_support(ci), "既没 evidence 也没 source，就是没支撑"
+
+    ci.source = "https://github.com/o/r/actions/runs/1"
+    assert not has_support(ci), "只有 URL 没有核对时间，仍不算支撑"
+
+    ci.verified_at = "2026-12-11T19:00:00+08:00"
+    assert has_support(ci)
+
+    # 仓库内事实不享受这条豁免：它必须给出可打锚点的证据。
+    inner = _fact("m", "某次测量")
+    inner.source = "https://example.com/x"
+    inner.verified_at = "2026-12-11T19:00:00+08:00"
+    assert not has_support(inner)
+
+
+def test_plan_ignores_superseded_facts(tmp_path, capsys):
+    """被替代的旧记录不该继续出现在行动清单里。"""
+    from tools.project_memory import main
+
+    ledger = tmp_path / "ledger.jsonl"
+    rows = [
+        _fact("old", "全量 1685 passed", tags=["tests"], kind="measurement"),
+        _fact(
+            "new",
+            "全量 3036 passed",
+            tags=["tests"],
+            kind="measurement",
+            evidence=[{"type": "file", "value": "docs/roadmap.md"}],
+            supersedes="old",
+        ),
+    ]
+    ledger.write_text(
+        "".join(json.dumps(r.to_dict(), ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+    assert main(["--ledger", str(ledger), "--root", str(tmp_path), "plan"]) == 0
+    out = capsys.readouterr().out
+    assert "[P1] 需要修：无" in out
+    assert "old" not in out.split("[P1]")[1].split("[P2]")[0]

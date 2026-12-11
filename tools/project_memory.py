@@ -265,6 +265,19 @@ def _now_iso() -> str:
     return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
+def has_support(fact: "Fact") -> bool:
+    """这条记录是否带了可核对的东西。
+
+    ``evidence`` 是主通道，但外部事实（CI run、规范条文）本来就没有仓库内
+    锚点可打，它们的支撑在 ``source`` + ``verified_at`` 上——``contract_findings``
+    专门校验这两项（非空、不在未来、180 天新鲜度）。只看 ``evidence`` 会把
+    一整类合法记录永久标成"无证据"，让告警常亮、真问题被淹掉。
+    """
+    if fact.evidence:
+        return True
+    return fact.kind == "external" and bool(fact.source.strip()) and bool(fact.verified_at)
+
+
 def _parse_when(value: str) -> datetime:
     try:
         stamp = datetime.fromisoformat(value)
@@ -759,7 +772,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     if fact.kind == "external" and not fact.source:
         print("外部事实必须带 --source 出处（URL/文档/规范），否则无法核对真伪", file=sys.stderr)
         return 2
-    if not fact.evidence:
+    if not has_support(fact):
         print("警告：没有证据的记录以后无法校验（建议至少给一条 file/commit/test）", file=sys.stderr)
 
     for other in ledger.number_conflicts(fact):
@@ -961,12 +974,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         for fact in questions[:6]:
             print(f"    - {fact.claim}")
 
-    failed = [f for f in ledger.facts if f.verify.get("status") == "failed"]
+    superseded = _superseded_ids(ledger.facts)
+    active = [f for f in ledger.facts if f.id not in superseded]
+    failed = [f for f in active if f.verify.get("status") == "failed"]
     if failed:
         print(f"  待处理：{len(failed)} 条校验失败")
         for fact in failed[:5]:
             print(f"    ! {fact.id}  {fact.claim[:56]}")
-    no_evidence = [f for f in ledger.facts if not f.evidence]
+    no_evidence = [f for f in active if not has_support(f)]
     if no_evidence:
         print(f"  待处理：{len(no_evidence)} 条没有证据")
     return 0
@@ -1023,7 +1038,7 @@ def cmd_digest(args: argparse.Namespace) -> int:
             print(f"  ? {f.claim}  ({f.id})")
 
     failed = [f for f in active if f.verify.get("status") == "failed"]
-    no_evidence = [f for f in active if not f.evidence]
+    no_evidence = [f for f in active if not has_support(f)]
     if failed or no_evidence:
         print("\n【需要处理】")
         for f in failed:
@@ -1210,7 +1225,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     # P1：账本自身出错
     failed = [f for f in active if f.verify.get("status") == "failed"]
-    no_evidence = [f for f in active if not f.evidence]
+    no_evidence = [f for f in active if not has_support(f)]
     problems = failed + no_evidence
     if problems:
         print("\n[P1] 需要修（账本记录不再可信）")
@@ -1269,16 +1284,17 @@ def cmd_stats(args: argparse.Namespace) -> int:
     if total:
         coverage = (by_status.get("ok", 0) + by_status.get("partial", 0)) / total
         print(f"有校验记录的比例：{coverage:.0%}")
+    superseded = _superseded_ids(ledger.facts)
     stale = [
         f
         for f in ledger.facts
-        if f.verify.get("status") in ("failed",)
+        if f.id not in superseded and f.verify.get("status") in ("failed",)
     ]
     if stale:
         print(f"⚠ 校验失败的记录 {len(stale)} 条（下次写文档前先处理）：")
         for fact in stale[:5]:
             print(f"    {fact.id} {fact.claim[:60]}")
-    no_evidence = [f for f in ledger.facts if not f.evidence]
+    no_evidence = [f for f in ledger.facts if f.id not in superseded and not has_support(f)]
     if no_evidence:
         print(f"⚠ 无证据的记录 {len(no_evidence)} 条")
     return 0
