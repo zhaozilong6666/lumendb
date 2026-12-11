@@ -3312,6 +3312,18 @@ class Executor:
         self._analyze(Analyze(table.name), txn=self._txn)
         table.rows_modified_since_analyze = 0
 
+    def _autovacuum_touch(self, table: TableDef, dead: int) -> None:
+        """自动回收的脏账（E 子系统的记账层）。
+
+        UPDATE 每改写一行留一版旧记录，DELETE 每删一行留一版待回收记录，
+        两者都只在 VACUUM 时才真正回收。这里只记账不触发：VACUUM 要求表上
+        没有别的活跃事务，触发点必须放在 ``Database.commit_transaction``
+        之后（此时本事务刚提交完），见 ``Database._maybe_autovacuum``。
+        """
+        if dead <= 0:
+            return
+        table.rows_deleted_since_vacuum += dead
+
     def _analyze(self, stmt: Analyze, txn: Transaction) -> Result:
         """扫描表并记录列级统计；统计是优化器输入，不改变查询结果。"""
         tables = (
@@ -3673,6 +3685,10 @@ class Executor:
             kept += k
             dead += d
             pages += p
+            # 这张表的死行已经回收掉，脏账清零；自动回收的阈值从零重新累计。
+            # 账是内存提示值，即便这条 VACUUM 在显式事务里回滚，最多是让
+            # 自动回收晚一点触发，不会丢数据。
+            table.rows_deleted_since_vacuum = 0
         # 在线 VACUUM 可能只清死版本/索引陈旧项，不动 root_page/last_page/
         # 索引根；这时不必每次重写整份目录（否则每次 VACUUM 都会新建一条
         # 目录页链，文件随维护次数增长）。离线 VACUUM 会换 RID 和根页，
@@ -3858,6 +3874,9 @@ class Executor:
         removed = heap.truncate(txn)
         self._rebuild_indexes(table, txn)
         self._persist_catalog(txn)
+        # TRUNCATE 把整表重写掉，此前累积的死行一并消失。
+        table.rows_deleted_since_vacuum = 0
+        table.rows_modified_since_analyze = 0
         return removed
 
     def _catalog_version_at_time(self, timestamp: str) -> Optional[int]:
@@ -4030,6 +4049,9 @@ class Executor:
                 1 for pid in self._bp.free_page_ids() if pid < root
             )
         rows.append(("free_below_heap_pages", free_below))
+        # 自动回收的脏账：还没被 VACUUM 收掉的死行数（内存值，重启归零）。
+        # 它只用来解释"为什么自动回收还没触发"，不是精确的物理版本数。
+        rows.append(("dead_rows_since_vacuum", table.rows_deleted_since_vacuum))
         return Result(
             columns=columns,
             rows=rows,
@@ -4037,7 +4059,9 @@ class Executor:
             notice=(
                 "按页链遍历统计堆与索引页数，成本与页数成正比；只读。"
                 "free_below_heap_pages 是堆首页下方的空闲页，VACUUM FULL 只在这个"
-                "数目不少于打包页数上界时才会真的把表搬下去"
+                "数目不少于打包页数上界时才会真的把表搬下去；"
+                "dead_rows_since_vacuum 是自上次 VACUUM 以来删掉/改写的行数"
+                "（内存账，重启归零），自动回收按它判断要不要整表重排"
             ),
         )
 
@@ -4698,6 +4722,10 @@ class Executor:
             self._check_update_unique(table, idx, old_tuple, prepared, txn, rid)
 
         heap.update(txn, rid, prepared, ri=latest)
+        # 旧版本留在原地等 VACUUM 回收，这里只记一笔死行账（见
+        # ``_autovacuum_touch``）。放在重写入口而不是各调用点，级联重写、
+        # ON DELETE SET NULL/DEFAULT 也一并记上。
+        self._autovacuum_touch(table, 1)
 
         for idx in changed_indexes:
             tree = self._tree_for(table, idx)
@@ -5274,6 +5302,7 @@ class Executor:
         self._persist_if_structure_changed(before, txn)
         self._active_ctes = {}
         self._autostats_touch(table, deleted)
+        self._autovacuum_touch(table, deleted)
         return Result(
             columns=ret_cols,
             rows=returned,
@@ -5872,6 +5901,7 @@ class Executor:
                     self._lock_index_keys(child, child_values, txn, child_rid)
                     txn.touched_tables.add(child.name)
                     child_heap.delete(txn, child_rid)
+                    self._autovacuum_touch(child, 1)
                     txn.deferred_fk_rows.discard((child.name, child_rid))
                     processing.discard(ident)
                     deleted.add(ident)

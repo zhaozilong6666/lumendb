@@ -341,6 +341,11 @@ def _open_database(args: argparse.Namespace) -> Database:
         ),
         catalog_history_bytes=int(getattr(args, "catalog_history_bytes", 0)),
         history_retention_us=_retention_us(args),
+        autovacuum=not bool(getattr(args, "no_autovacuum", False)),
+        autovacuum_threshold=int(getattr(args, "autovacuum_threshold", 50)),
+        autovacuum_scale_percent=int(
+            getattr(args, "autovacuum_scale_percent", 10)
+        ),
     )
 
 
@@ -532,6 +537,29 @@ def build_parser() -> argparse.ArgumentParser:
             type=int,
             default=250_000,
             help="在线 VACUUM 允许的物理版本上限（默认 250000，超限失败关闭）",
+        )
+        p.add_argument(
+            "--autovacuum-threshold",
+            type=int,
+            default=50,
+            help=(
+                "自动回收的死行下限（默认 50）：一张表累积这么多死行后，"
+                "下一条自动提交语句收尾时回收它"
+            ),
+        )
+        p.add_argument(
+            "--autovacuum-scale-percent",
+            type=int,
+            default=10,
+            help=(
+                "自动回收的死行比例阈值（默认 10，按表的统计行数算）；"
+                "0 表示只看 --autovacuum-threshold"
+            ),
+        )
+        p.add_argument(
+            "--no-autovacuum",
+            action="store_true",
+            help="关闭自动回收，只允许显式 VACUUM",
         )
         p.add_argument(
             "--async-commit-ms",

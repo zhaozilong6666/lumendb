@@ -53,7 +53,10 @@ def _crash(db: Database) -> None:
 
 def test_crashed_online_vacuum_keeps_visible_rows(tmp_path, monkeypatch):
     path = tmp_path / "db"
-    db = Database(path, concurrent_dml=True)
+    # 这条用例要观察"显式 VACUUM 写下的整页镜像"在崩溃后怎么恢复，所以
+    # 关掉自动回收：3 轮 UPDATE 攒的 60 个旧版本跨过了 autovacuum 阈值，
+    # 否则死行在提交点就被顺手收掉，等着测的那次 VACUUM 无事可做。
+    db = Database(path, concurrent_dml=True, autovacuum=False)
     server = PGWireServer(db)
     db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v INT, pad VARCHAR(16))")
     for i in range(20):
@@ -83,7 +86,7 @@ def test_crashed_online_vacuum_keeps_visible_rows(tmp_path, monkeypatch):
     # 不 COMMIT，直接把页刷盘后崩溃；恢复可以重放回收，但不能丢可见行。
     _crash(db)
 
-    db2 = Database(path, concurrent_dml=True)
+    db2 = Database(path, concurrent_dml=True, autovacuum=False)
     server2 = PGWireServer(db2)
     try:
         recovered = _physical_versions(db2)

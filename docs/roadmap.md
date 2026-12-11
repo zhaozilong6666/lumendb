@@ -122,6 +122,21 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
      增长，超过阈值自动调用 `RecoveryManager.checkpoint`；
      `Database(checkpoint_every_commits=...)` 按累计提交数触发，二者可单独
      或同时启用，0 表示关闭，手动 `CHECKPOINT` 保留。
+4. **autovacuum 触发层**：死行攒够就不再等人手工跑 `VACUUM`。
+   - **已完成**：`TableDef.rows_deleted_since_vacuum` 是内存脏账（不落盘、
+     不进目录版本），`DELETE` 记 affected、`UPDATE`/`UPSERT` 每条改写记 1、
+     `TRUNCATE` 与 `VACUUM` 清零；提交路径收尾时，若 `max(autovacuum_threshold,
+     autovacuum_scale_percent% × 行数)`（默认 50 / 10%）被跨过，且库里没有
+     别的活跃事务，就新开事务跑一次整表 `VACUUM`。只在自动提交路径触发
+     （显式事务里 RID 重排会串改未提交视图），并发写模式下 DML 走
+     `read_guard`、提交点上读者名额未退，这类形状一律记欠账
+     `_autovacuum_pending`，由 `run_pending_autovacuum()` 在语句退出所有门
+     之后补收；维护失败只吞
+     `StorageError`/`OSError`。`__init__` 的 `autovacuum*` 参数 + CLI 的
+     `--no-autovacuum` / `--autovacuum-threshold` / `--autovacuum-scale-percent`
+     一起暴露。`SHOW STORAGE FROM t` 增加 `dead_rows_since_vacuum` 便于运维。
+     `tests/unit/test_autovacuum.py` 锁定阈值形状、关闭开关、显式事务推迟到
+     COMMIT 出口补收、纯读提交不自锁。
 
 完成标准：崩溃注入测试覆盖“提交后、checkpoint 中、WAL 轮转后”三个时点；
 恢复结果与未崩溃基线一致。

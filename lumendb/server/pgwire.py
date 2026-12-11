@@ -345,6 +345,8 @@ class PGWireServer:
                 finally:
                     database._exit_savepoint_mode(txn)
                 session.portals.clear()
+                # 独占门已放掉：提交点上推迟的自动回收在这里补收。
+                database.run_pending_autovacuum()
                 return result
 
             with database._write_lock:
@@ -373,7 +375,9 @@ class PGWireServer:
                     result = Result(tag="ROLLBACK")
                 # 门户在事务结束时关闭；预处理语句仍然保留。
                 session.portals.clear()
-                return result
+            # 写者锁已放掉：提交点上推迟的自动回收在这里补收。
+            database.run_pending_autovacuum()
+            return result
 
         if isinstance(statement, RollbackToSavepoint):
             with database._write_lock:
@@ -523,7 +527,9 @@ class PGWireServer:
                 result = database._shrink_after_commit(result)
             # 语句级隐式事务结束，关闭本次事务创建的门户。
             session.portals.clear()
-            return result
+        # 门已经放掉：提交点上推迟的自动回收现在可以安全地拿独占门。
+        database.run_pending_autovacuum()
+        return result
 
     def _run_statements(
         self, session: Session, sql: str, params: Optional[list[Any]] = None

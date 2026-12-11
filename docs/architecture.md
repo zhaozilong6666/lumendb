@@ -345,8 +345,20 @@ Pool 缓存时，整页刷盘/淘汰不能直接写旧快照：`DiskManager.writ
 先用内存里的 `next_page_id`、`next_xid`、`checkpoint_lsn`、历史下界和
 空闲表覆盖快照，只保留快照里的 `catalog_root`，避免一次 LRU 刷盘把刚持久化
 的空闲表/高水位写回旧值。中间空页留在空闲表
-里等复用，因此文件缩容是"尾部回收"，不是在线整理。没有 autovacuum、
-没有增量回收；在线模式的根记录/空洞槽位回收是下一件要做的事。
+里等复用，因此文件缩容是"尾部回收"，不是在线整理。
+死行由 autovacuum 顺手收：`TableDef` 上有一本**内存账**
+`rows_deleted_since_vacuum`（DELETE 记 affected，UPDATE/UPSERT 每条改写记 1，
+只记账不落盘），提交后由 `Database.commit_transaction` 调
+`_maybe_autovacuum`；死行跨过 `max(autovacuum_threshold, autovacuum_scale_percent% × 行数)`
+（默认 50 与 10%）才整表重排一次。它只在**自动提交**路径触发（显式事务里
+RID 重排会串改未提交视图），且必须等库里没有别的活跃事务、读者名额已归零，
+才拿 `exclusive_guard` 新开一个事务跑 `VACUUM`。提交点通常落在
+`with guard` 块内——调用方自己还占着读者名额或写者锁，当场去拿独占门就是
+自己等自己；条件不满足时只记一笔欠账 `_autovacuum_pending`，由语句退出所有门
+之后的 `run_pending_autovacuum()` 补收（进程内 `Database._run`、线协议的
+自动提交与 COMMIT/保存点提交出口都接了这一处）。
+维护动作失败只吞 `StorageError`/`OSError`，不会把已经持久化的提交改判为失败。
+没有后台线程、没有增量回收；在线模式的根记录/空洞槽位回收仍是下一件要做的事。
 
 ### 2.6.1 并发删除下的全表扫描
 

@@ -299,6 +299,9 @@ class Database:
         catalog_history_cache_bytes: int = 16 * 1024 * 1024,
         catalog_history_bytes: int = 0,
         history_retention_us: int = 0,
+        autovacuum: bool = True,
+        autovacuum_threshold: int = 50,
+        autovacuum_scale_percent: int = 10,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -340,6 +343,25 @@ class Database:
         #: 停在“当前时刻 - retention”对应的提交点，而不是一律推进到最新。
         #: 0 = 关闭（默认），行为与以前一致。
         self._history_retention_us = retention_us
+        floor = int(autovacuum_threshold)
+        if floor <= 0:
+            raise ValueError("autovacuum_threshold 必须是正整数")
+        scale = int(autovacuum_scale_percent)
+        if scale < 0:
+            raise ValueError("autovacuum_scale_percent 不能为负")
+        #: 自动回收死行：提交后若某表的死行数跨过 max(threshold, scale% ×
+        #: ANALYZE 行数) 且表上已经没别的活跃事务，就顺手做一次离线 VACUUM。
+        #: 默认开启。阈值与 PG 的 autovacuum 同形状：小表靠绝对下限兜底，
+        #: 大表按比例放开，避免大表每删几行就重排一次。
+        self._autovacuum_enabled = bool(autovacuum)
+        self._autovacuum_threshold = floor
+        self._autovacuum_scale_percent = scale
+        #: 自动回收进行中：它自己的提交也必须走 ``commit_transaction``，
+        #: 这个标志防止递归再触发一轮。
+        self._in_autovacuum = False
+        #: 提交点上条件不满足（自己还占着读者名额 / 写者锁，或别人还在跑）
+        #: 时记下的欠账，由 ``run_pending_autovacuum`` 在语句退出所有门之后收。
+        self._autovacuum_pending = False
         #: 写并发模式：DML 不拿 ``_write_lock``，改由行/键锁 + 页 latch +
         #: ``read_guard`` 与 DDL/close 互斥。默认关闭；环境变量可让全套测试
         #: 用同一条路径跑一遍（CI 门禁用）。
@@ -814,7 +836,11 @@ class Database:
                 hint="SELECT / EXPLAIN / SHOW 可以执行，写操作需要在主库完成",
             )
         with self._statement_lock:
-            return self._run_locked(statement, params)
+            result = self._run_locked(statement, params)
+            # 门已经在这条语句返回时放掉了：提交点上推迟的自动回收
+            # 现在可以安全地拿独占门。没有欠账时是一次内存读。
+            self.run_pending_autovacuum()
+            return result
 
     def _enter_savepoint_mode(self, txn: Transaction) -> None:
         """并发 DML 下第一次 SAVEPOINT：把事务切回"物理可回滚"并独占写者锁。
@@ -1429,6 +1455,16 @@ class Database:
         self._release_freed_pages(txn)
         if checkpoint:
             self._maybe_checkpoint()
+        # 死行回收排在最后：它自己要新开一个事务，且必须等本事务的
+        # freed_pages 已经还回空闲页表，否则这次 VACUUM 又能先占住那批页。
+        if txn.statement_scoped:
+            self._maybe_autovacuum(txn)
+        elif self._autovacuum_backlog:
+            # 显式事务的 COMMIT：这条语句自己还握着写者锁，当场拿独占门
+            # 会自锁。记一笔欠账，由语句退出所有门之后的
+            # ``run_pending_autovacuum`` 收。没有死行够阈值的表时连欠账
+            # 都不记，免得每次 COMMIT 都白扫一遍目录。
+            self._autovacuum_pending = True
 
     def _release_freed_pages(self, txn) -> int:
         """把已提交事务摘链/重建留下的页交给空闲页表。
@@ -1601,6 +1637,144 @@ class Database:
     def maybe_checkpoint(self) -> None:
         """给服务端等非 ``Database._run`` 提交路径使用的公开钩子。"""
         self._maybe_checkpoint()
+
+    def _autovacuum_worthwhile(self, table) -> bool:
+        """这张表的死行够不够触发一次自动回收。
+
+        阈值与 PG 的 autovacuum 同形状：``max(threshold, scale% × 表行数)``。
+        表从没 ANALYZE 过时用 ``row_count_hint`` 当规模；两者都没有就只靠
+        绝对下限。小表删几行就能回收，大表不会每删几行就整表重排。
+        """
+        dead = table.rows_deleted_since_vacuum
+        if dead < self._autovacuum_threshold:
+            return False
+        if self._autovacuum_scale_percent <= 0:
+            return True
+        base = table.stats_rows if table.stats_rows >= 0 else table.row_count_hint
+        if base <= 0:
+            return True
+        return dead >= (base * self._autovacuum_scale_percent) // 100
+
+    @property
+    def _autovacuum_backlog(self) -> bool:
+        """库里有没有哪张表的死行已经跨过阈值（只看阈值，不拿任何门）。
+
+        给"要不要在提交点记欠账"用的廉价预判：VACUUM 的触发条件还要求没有
+        别的活跃事务，这里只回答最便宜的那一半，避免每条 COMMIT 都白记一笔
+        欠账、再白扫一遍目录。
+        """
+        if not self._autovacuum_enabled or self._closed or self._read_only:
+            return False
+        return any(
+            self._autovacuum_worthwhile(table) for table in self.catalog.list_tables()
+        )
+
+    def _maybe_autovacuum(self, txn) -> None:
+        """提交后顺手回收死行（对称 ``_maybe_checkpoint``）。
+
+        和 ANALYZE 不同，VACUUM 会重排 RID 并重建索引，必须等其它活跃事务
+        全部退出：这里只在本事务已经提交、且库里没有别的活跃事务时才做，
+        拿 ``exclusive_guard`` 挡住并发的只读语句（它们不参与 xid）。
+
+        条件不满足时**只记一笔欠账**（``_autovacuum_pending``），由语句退出
+        自己那层门之后的 ``run_pending_autovacuum`` 再收：提交点通常在
+        ``with guard`` 块内，调用方自己还占着读者名额或写者锁，当场去拿
+        独占门就是自己等自己。
+
+        维护动作失败不能把已经持久化的提交改判为失败，所以只吞存储层错误。
+        自动回收不返回 Result，也不往客户端吐 notice。
+        """
+        if not self._autovacuum_enabled or self._closed or self._read_only:
+            return
+        if self._in_autovacuum:
+            # 自动回收自己的提交也会走到 commit_transaction；别再套一层。
+            return
+        if txn is not None and getattr(txn, "read_only", False):
+            # 纯读的自动提交也会走 commit_transaction，它根本不产生死行。
+            return
+        if txn is not None and not getattr(txn, "statement_scoped", False):
+            # 显式事务的 COMMIT：这条语句的 RID 视图刚被别人按住过，
+            # 交给下一条自动提交语句再收。
+            self._autovacuum_pending = True
+            return
+        if self._txn is not None:
+            # 有显式事务还开着：VACUUM 会重排 RID，串改它没提交的视图。
+            self._autovacuum_pending = True
+            return
+        candidates = [
+            table
+            for table in self.catalog.list_tables()
+            if self._autovacuum_worthwhile(table)
+        ]
+        if not candidates:
+            self._autovacuum_pending = False
+            return
+        active = [t for t in self.txns.active_transactions() if t is not txn]
+        if active:
+            # 别人还在跑：留给它提交或下一条自动提交语句再收。
+            self._autovacuum_pending = True
+            return
+        # 调用方可能还占着读者名额（并发写模式的 DML 走 ``read_guard``），
+        # 或握着 ``_write_lock``；两种情况都不能在这里拿独占门。
+        with self._readers_lock:
+            if self._readers:
+                self._autovacuum_pending = True
+                return
+        if self._write_lock._is_owned():
+            self._autovacuum_pending = True
+            return
+        try:
+            vacuum_txn = self.txns.begin()
+            vacuum_txn.statement_scoped = True
+        except (StorageError, OSError):
+            return
+        self._autovacuum_pending = False
+        try:
+            # 标志要盖住 commit_transaction：自动回收自己的提交也会走到
+            # 那里，不清零就会套娃再触发一轮。
+            self._in_autovacuum = True
+            try:
+                with self.exclusive_guard():
+                    if self._closed:
+                        self.txns.abort(vacuum_txn)
+                        return
+                    for table in candidates:
+                        self.executor.run(Vacuum(table=table.name), vacuum_txn)
+                self.commit_transaction(vacuum_txn, checkpoint=False)
+            finally:
+                self._in_autovacuum = False
+        except (StorageError, OSError):
+            # 回收是提交后的维护动作；这里不清账、也不记欠账——死行计数还
+            # 挂在高位，下一条自动提交语句的提交点自然会再试一次。
+            try:
+                self.txns.abort(vacuum_txn)
+            except Exception:
+                pass
+        except BaseException:
+            try:
+                self.txns.abort(vacuum_txn)
+            except Exception:
+                pass
+            raise
+
+    def run_pending_autovacuum(self) -> None:
+        """把 ``_maybe_autovacuum`` 记下的欠账收一次。
+
+        调用方必须已经退出自己的那道门（读者名额/写者锁都放掉了），否则
+        会自己等自己。没有欠账时是一次纯读内存的快速返回。
+        """
+        if not self._autovacuum_pending:
+            return
+        self._maybe_autovacuum(None)
+
+    def maybe_autovacuum(self) -> None:
+        """给服务端等非 ``Database._run`` 提交路径使用的公开钩子。"""
+        self._maybe_autovacuum(None)
+
+    def dead_rows_since_vacuum(self, table_name: str) -> int:
+        """这张表还没被 VACUUM 收掉的死行数（内存账，重启归零）。"""
+        table = self.catalog.get_table(table_name)
+        return int(table.rows_deleted_since_vacuum)
 
     def _resolve_catalog_root(self) -> dict:
         """把 page 0 的目录根退到第一版"根页真的能用"的目录。
