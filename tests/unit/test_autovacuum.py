@@ -192,3 +192,120 @@ def test_autovacuum_rejects_bad_threshold(tmp_path):
         except ValueError:
             continue
         raise AssertionError(f"应当拒绝 {kwargs}")
+
+
+# -- 按页增量回收（VACUUM ... PAGES n）---------------------------------------
+
+
+def test_incremental_vacuum_reclaims_one_window_at_a_time(tmp_path):
+    """一窗只收 n 页：没轮到的死行还在，游标接着往下走。"""
+    db = Database(str(tmp_path / "win"), autovacuum=False)
+    try:
+        _fill(db, "t", 400)
+        dirty_pages = _show(db, "SHOW STORAGE FROM t")["heap_pages"]
+        assert dirty_pages > 3
+        db.execute_one("DELETE FROM t WHERE id % 2 = 0")
+        # 增量路径不清零脏账：它只收了这一窗里的死版本。
+        assert db.dead_rows_since_vacuum("t") == 200
+
+        result = db.execute_one("VACUUM t PAGES 1")
+        assert "incremental" in result.tag
+        assert "1-page window" in result.tag
+        assert "rows kept" not in result.tag
+        # 一页里收掉一部分，但整表还有别的页没轮到。
+        assert 0 < db.dead_rows_since_vacuum("t") <= 200
+        assert _show(db, "SHOW STORAGE FROM t")["vacuum_cursor_page"] != 4294967295
+    finally:
+        db.close()
+
+
+def test_incremental_vacuum_wraps_to_root_at_tail(tmp_path):
+    """窗口够大就扫到链尾，游标复位成 INVALID_PAGE_ID，账也清了。"""
+    db = Database(str(tmp_path / "wrap"), autovacuum=False)
+    try:
+        _fill(db, "t", 200)
+        db.execute_one("DELETE FROM t WHERE id < 100")
+        db.execute_one("VACUUM t PAGES 1000")
+        assert db.dead_rows_since_vacuum("t") == 0
+        assert _show(db, "SHOW STORAGE FROM t")["vacuum_cursor_page"] == 4294967295
+        # 行还在，索引也没被动过：增量路径只做 tombstone + compact。
+        assert db.execute_one("SELECT COUNT(*) FROM t").rows[0][0] == 100
+        assert db.execute_one("SELECT id FROM t WHERE id = 150").rows == [(150,)]
+        assert db.execute_one("SELECT id FROM t WHERE id = 50").rows == []
+    finally:
+        db.close()
+
+    reopened = Database(str(tmp_path / "wrap"))
+    try:
+        assert reopened.execute_one("SELECT COUNT(*) FROM t").rows[0][0] == 100
+    finally:
+        reopened.close()
+
+
+def test_incremental_vacuum_keeps_rows_visible_to_other_snapshot(tmp_path):
+    """别的活跃事务还看得见旧版本时，增量回收不许删它。"""
+    db = Database(str(tmp_path / "viewer"), autovacuum=False)
+    try:
+        _fill(db, "t", 50, pad="v")
+        # 快照必须开在删除之前：这样那 10 行对它是可见的，回收就得让路。
+        other = db.txns.begin()
+        try:
+            db.execute_one("DELETE FROM t WHERE id < 10")
+            db.execute_one("VACUUM t PAGES 64")
+            assert db.dead_rows_since_vacuum("t") == 10
+        finally:
+            db.txns.abort(other)
+        db.execute_one("VACUUM t PAGES 64")
+        assert db.dead_rows_since_vacuum("t") == 0
+    finally:
+        db.close()
+
+
+def test_incremental_vacuum_rejects_conflicting_options(tmp_path):
+    db = Database(str(tmp_path / "opts"), autovacuum=False)
+    try:
+        _fill(db, "t", 10)
+        for sql in (
+            "VACUUM PAGES 4",
+            "VACUUM FULL t PAGES 4",
+            "VACUUM t PAGES 4 SHRINK",
+        ):
+            try:
+                db.execute_one(sql)
+            except Exception as exc:  # noqa: BLE001 - 只关心它拒绝了
+                assert "PAGES" in str(exc) or "表名" in str(exc), (sql, exc)
+            else:
+                raise AssertionError(f"应当拒绝 {sql}")
+    finally:
+        db.close()
+
+
+def test_autovacuum_incremental_mode_allows_concurrent_snapshots(tmp_path):
+    """``autovacuum_pages`` 非零时改走按页增量：别人开着事务也不挡触发。"""
+    db = Database(
+        str(tmp_path / "inc"),
+        autovacuum_threshold=5,
+        autovacuum_scale_percent=0,
+        autovacuum_pages=2,
+    )
+    try:
+        _fill(db, "t", 60)
+        assert _show(db, "SHOW STORAGE FROM t")["heap_pages"] > 2
+        other = db.txns.begin()
+        try:
+            db.execute_one("DELETE FROM t WHERE id < 20")
+            # 它确实跑了（游标从根页往下挪了一窗），不是像整表回收那样
+            # 一看有人开着事务就整笔放弃。
+            assert _show(db, "SHOW STORAGE FROM t")["vacuum_cursor_page"] != 4294967295
+            # 但那个快照还看得见这 20 行，所以一条都不许删。
+            assert db.dead_rows_since_vacuum("t") == 20
+        finally:
+            db.txns.abort(other)
+        db.execute_one("VACUUM t PAGES 64")
+        assert db.dead_rows_since_vacuum("t") == 0
+        assert db.execute_one("SELECT COUNT(*) FROM t").rows[0][0] == 40
+        # 增量路径不重建索引：主键查询仍然打得中。
+        assert db.execute_one("SELECT id FROM t WHERE id = 45").rows == [(45,)]
+        assert db.execute_one("SELECT id FROM t WHERE id = 5").rows == []
+    finally:
+        db.close()

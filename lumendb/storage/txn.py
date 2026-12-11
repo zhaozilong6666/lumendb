@@ -934,6 +934,25 @@ class TransactionManager:
         return list(self._active)
 
     @property
+    def oldest_active_xid(self) -> int:
+        """最老活跃事务的 xid；没有活跃事务时是下一个待分配 xid。
+
+        这是回收侧的水位：``xid < 水位`` 的事务结局已经完全确定——它删除或
+        改写掉的版本不会再被任何活跃快照看到，物理删掉是安全的。水位取
+        "最老活跃事务"而不是"最老快照"，是因为快照号单调，最老活跃事务
+        的快照不比任何人新，它看不见的版本别人也看不见。
+
+        与 ``_prune_states`` 用的是同一个边界（那里把它叫 ``floor``）：结局表
+        只允许丢掉 ``xid < 最老活跃事务`` 的条目，所以水位以下的 xid 即使
+        在 ``_states`` 里查不到，也一定"已经结束且已提交或已回滚并被物理
+        撤销"。
+        """
+        with self._lock:
+            if self._active:
+                return min(self._active)
+            return self._next_xid
+
+    @property
     def active_first_lsn(self) -> int | None:
         """最老的活跃事务 BEGIN LSN；没有活跃事务时返回 None。"""
         with self._lock:

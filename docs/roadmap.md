@@ -137,6 +137,28 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
      一起暴露。`SHOW STORAGE FROM t` 增加 `dead_rows_since_vacuum` 便于运维。
      `tests/unit/test_autovacuum.py` 锁定阈值形状、关闭开关、显式事务推迟到
      COMMIT 出口补收、纯读提交不自锁。
+5. **oldest-xmin 水位 + 按页增量回收**：不再整表重排才能收死行。
+   - **已完成**：`TransactionManager.oldest_active_xid` 给出水位——`xid < 水位`
+     的事务结局已经完全确定，它改写的版本不会再被任何活跃快照看到。
+     `HeapFile.vacuum_pages(txn, active_txns, max_pages=64, start_page=...)`
+     按窗收版本：判据是"对所有活跃事务都不可见"（`dead_for_all`），只做
+     tombstone + `compact`，**不**复位页、**不**重建索引、不改 RID。
+     根记录只在整行都不可见时才删（`_row_has_visible_version` 沿 `newest`
+     回溯），aborted 版本一律保留（它可能是"新版本回滚、旧版本重新可见"
+     那段链上的桥）。游标 `TableDef.vacuum_cursor_page`（内存账，不落盘）
+     记住下一窗起点，走到链尾复位成 `INVALID_PAGE_ID`，下次从根页重扫。
+     SQL 面：`VACUUM <表> PAGES n`（必须指定表名，与
+     `FULL`/`SHRINK`/`RETAIN` 互斥）；自动回收用
+     `Database(autovacuum_pages=n)` / CLI `--autovacuum-pages n` 切到这条
+     路径。切换后**不必**等别的活跃事务退出、也不必拿 `exclusive_guard`
+     ——这是自动回收第一次能和并发快照共存。增量路径按实际收掉的版本数
+     扣减脏账（整表路径清零），否则尾部那批死行再也等不到下一轮。
+     `SHOW STORAGE FROM t` 增加 `vacuum_cursor_page`。
+     `tests/unit/test_autovacuum.py` 覆盖：一窗只收一间页、扫到链尾复位、
+     别的快照看得见时一条不删、与 FULL/SHRINK/RETAIN 互斥、
+     `autovacuum_pages` 下并发事务不挡触发。
+   - **仍未做**：增量路径不回收空洞槽位与根记录（那两件仍属整表重排），
+     也没有后台 worker——触发点仍旧挂在提交路径上。
 
 完成标准：崩溃注入测试覆盖“提交后、checkpoint 中、WAL 轮转后”三个时点；
 恢复结果与未崩溃基线一致。

@@ -3601,6 +3601,24 @@ class Executor:
                 hint="先 COMMIT 或 ROLLBACK 整个事务，再单独执行 VACUUM；"
                 "需要事务内 VACUUM 时改用默认串行模式",
             )
+        window = getattr(stmt, "pages", None)
+        if window is not None:
+            # 按页增量回收只对单表有意义（游标是每表一份），而且它放弃
+            # "复位页 + 重建索引"那一档，与 FULL / SHRINK / RETAIN 的语义
+            # 两两冲突：FULL 要整表重排，SHRINK 要尾部页真的空出来，
+            # RETAIN 要按目标点判可见性——这里一律拒绝而不是悄悄忽略。
+            if not stmt.table:
+                raise BinderError(
+                    "VACUUM ... PAGES 必须指定表名",
+                    detail="增量回收的游标按表保存，没有表名就不知道从哪继续",
+                    hint="写成 VACUUM <表名> PAGES 64",
+                )
+            if stmt.full or stmt.shrink or retain is not None:
+                raise NotSupportedError(
+                    "VACUUM ... PAGES 不能与 FULL / SHRINK / RETAIN 同时使用",
+                    detail="增量路径只做 tombstone + compact，不重排页、不重建索引",
+                    hint="要整表整理就单独跑一次 VACUUM FULL；要截尾就单独跑 SHRINK",
+                )
         tables = (
             [self._catalog.get_table(stmt.table)]
             if stmt.table
@@ -3679,6 +3697,28 @@ class Executor:
                     keep_versions_after_lsn=retain if retain_range else 0,
                 )
                 online_tables += 1
+            elif window is not None:
+                # 增量路径：只收这一窗页的死版本，不重排、不重建索引。
+                # 第三项是从链上续下去的位置；走到链尾就回到根页，
+                # 下一窗从头再来。
+                visited_total = 0
+                reclaimed_total = 0
+                while visited_total < window:
+                    visited, reclaimed, follow = heap.vacuum_pages(
+                        txn,
+                        active_others,
+                        max_pages=window - visited_total,
+                        start_page=table.vacuum_cursor_page,
+                    )
+                    visited_total += visited
+                    reclaimed_total += reclaimed
+                    table.vacuum_cursor_page = follow
+                    if visited == 0 or follow == INVALID_PAGE_ID:
+                        # 走到链尾：这一轮扫完了，下一窗回到根页重新开始。
+                        table.vacuum_cursor_page = INVALID_PAGE_ID
+                        break
+                # 增量回收不数存活行、不重写整页，kept / pages 都记 0。
+                k, d, p = 0, reclaimed_total, 0
             else:
                 k, d, p = heap.vacuum(txn)
                 self._rebuild_indexes(table, txn)
@@ -3688,19 +3728,40 @@ class Executor:
             # 这张表的死行已经回收掉，脏账清零；自动回收的阈值从零重新累计。
             # 账是内存提示值，即便这条 VACUUM 在显式事务里回滚，最多是让
             # 自动回收晚一点触发，不会丢数据。
-            table.rows_deleted_since_vacuum = 0
+            # 增量路径例外：它一次只收一间页，表里可能还有成片的死行没轮
+            # 到，所以按实际收掉的版本数扣减，而不是清零（清零会让自动回收
+            # 误以为这张表干净了，尾部那批死行再也等不到下一轮）。
+            if window is None:
+                table.rows_deleted_since_vacuum = 0
+            else:
+                table.rows_deleted_since_vacuum = max(
+                    0, table.rows_deleted_since_vacuum - d
+                )
         # 在线 VACUUM 可能只清死版本/索引陈旧项，不动 root_page/last_page/
         # 索引根；这时不必每次重写整份目录（否则每次 VACUUM 都会新建一条
         # 目录页链，文件随维护次数增长）。离线 VACUUM 会换 RID 和根页，
         # 指纹变化后仍会落盘。
         self._persist_if_structure_changed(before, txn)
         suffix = ", online" if online_tables else ""
+        if window is not None:
+            suffix += f", incremental {window} pages"
         if retain is not None:
             suffix += f", retain LSN {retain}"
         if relocated_tables:
             suffix += ", rebuilt into low pages"
         elif rebuild_tables:
             suffix += ", packed in place"
+        if window is not None:
+            # 增量路径不重排页、不数存活行，套用整表回收的说法会写出
+            # "0 rows kept, 0 pages rewritten"这种误导性回执。
+            return Result(
+                affected=dead,
+                tag=(
+                    f"VACUUM {len(tables)} tables incremental "
+                    f"({dead} versions reclaimed in a {window}-page window"
+                    f"{suffix})"
+                ),
+            )
         return Result(
             affected=dead,
             tag=(
@@ -4052,6 +4113,10 @@ class Executor:
         # 自动回收的脏账：还没被 VACUUM 收掉的死行数（内存值，重启归零）。
         # 它只用来解释"为什么自动回收还没触发"，不是精确的物理版本数。
         rows.append(("dead_rows_since_vacuum", table.rows_deleted_since_vacuum))
+        # 增量回收的游标：下一窗从哪一页开始。哨兵值 4294967295
+        # （``INVALID_PAGE_ID``）表示上一轮已经走到链尾，再跑一次会从根页
+        # 重新开始。
+        rows.append(("vacuum_cursor_page", table.vacuum_cursor_page))
         return Result(
             columns=columns,
             rows=rows,

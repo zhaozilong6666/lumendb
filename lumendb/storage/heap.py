@@ -983,6 +983,159 @@ class HeapFile:
         del stale_index_entries
         return len(live_roots), dead, len(rewritten)
 
+    def vacuum_pages(
+        self,
+        txn: Transaction,
+        active_txns: Sequence[Transaction] = (),
+        *,
+        max_pages: int = 64,
+        start_page: int = INVALID_PAGE_ID,
+    ) -> tuple[int, int, int]:
+        """按页增量回收死版本：一次只看一窗页，不重置页、不动索引。
+
+        返回 ``(本次访问页数, 回收版本数, 下次起点页)``；第三项是
+        ``INVALID_PAGE_ID`` 表示已经走到链尾、这一轮扫完了。
+
+        与 :meth:`vacuum_online` 的分工：后者为了在页内复位槽位，必须知道
+        整表的版本链（内存账按物理版本数封顶 250k），还要全量扫一遍每个
+        索引清陈旧项；这里放弃"复位页"这一档，只做 tombstone + ``compact``，
+        于是单页的判定完全局部——大表可以一批批地收，不必一次吃下整表。
+
+        **为什么能只按页判定**：判据是"对所有活跃快照都不可见"。
+        - 版本 V 不可见且不是 aborted，则 V 的 ``prev`` 也不可见（V 若被
+          更新/删除取代，``prev`` 早一步被取代；V 若来自未提交事务，它对该
+          事务自己可见，不会进删除集）。所以任何"还活着的行"的链前缀里
+          都不会有被删的版本，``find_version`` 的链式回溯不会断。
+        - aborted 版本一律保留：它可能是"新版本回滚后、旧版本重新可见"那段
+          链上的桥，删掉会让链头指向一个空槽位，行直接查不到。清 aborted
+          版本需要同时修根记录的 ``newest``，留给整表重排的路径。
+        - 根记录只有在整行都不可见时才删；否则索引里的根 RID 就再也回不到
+          存活版本上了。
+
+        页复位（``_reclaim_empty_pages``）不在这里做：槽位一旦被复用，指向
+        旧 RID 的陈旧索引项就可能命中新行，那必须先全量清索引。增量路径只
+        回收记录体空间，交给后续 INSERT 的 ``_find_page_with_space`` 复用。
+
+        水位由调用方通过 ``active_txns`` 传入（``exclusive_guard`` 下空闲即可）；
+        真正的界是"这些快照都看不见"，所以不需要单独维护一个 xid 门槛。
+        """
+        txn.require_active()
+        txn.wrote = True
+        window = int(max_pages)
+        if window <= 0:
+            raise ValueError("max_pages 必须是正整数")
+
+        viewers: list[Transaction] = [txn]
+        viewers.extend(t for t in active_txns if t.xid != txn.xid)
+
+        def dead_for_all(header: RecordHeader) -> bool:
+            return not any(
+                self._txns.is_visible(
+                    viewer, header.xmin, header.xmax, header.flags
+                )
+                for viewer in viewers
+            )
+
+        # 先把这一窗页的记录头收集进来，再统一改页：判定要读别的页（根记录
+        # 的整行可见性），不能在持有本页 latch 时再去 fetch 另一页。
+        page_ids: list[int] = []
+        headers: dict[RID, RecordHeader] = {}
+        page_id = (
+            self.table.root_page if start_page == INVALID_PAGE_ID else start_page
+        )
+        while page_id != INVALID_PAGE_ID and len(page_ids) < window:
+            page = self._fetch(page_id)
+            try:
+                with page.latch:
+                    next_id = page.next_page
+                    raws = [
+                        page.get_record(slot) for slot in range(page.nslots)
+                    ]
+            finally:
+                self._release(page)
+            page_ids.append(page_id)
+            for slot, raw in enumerate(raws):
+                if raw is None:
+                    continue
+                headers[(page_id, slot)] = decode_header(raw)
+            page_id = next_id
+        next_page = page_id
+
+        removed = 0
+        dead_roots = 0
+        for pid in page_ids:
+            page = self._fetch(pid)
+            dirty = False
+            try:
+                with page.latch:
+                    old = bytes(page.buf)
+                    gone = 0
+                    for slot in range(page.nslots):
+                        rid = (pid, slot)
+                        header = headers.get(rid)
+                        if header is None or page.record_length(slot) == 0:
+                            continue
+                        if header.flags & FLAG_ABORTED:
+                            continue
+                        if not dead_for_all(header):
+                            continue
+                        if header.is_root and self._row_has_visible_version(
+                            rid, viewers
+                        ):
+                            continue
+                        page.delete_record(slot)
+                        gone += 1
+                        if header.is_root:
+                            dead_roots += 1
+                    if gone:
+                        page.compact()
+                        self._log_page_image(txn, page, old)
+                        removed += gone
+                        dirty = True
+            finally:
+                self._release(page, dirty=dirty)
+
+        if dead_roots:
+            self.table.row_count_hint = max(
+                0, self.table.row_count_hint - dead_roots
+            )
+        return len(page_ids), removed, next_page
+
+    def _row_has_visible_version(
+        self, root_rid: RID, viewers: Sequence[Transaction]
+    ) -> bool:
+        """整行是否还有任何一个版本对这些快照可见（根记录能不能删的判据）。
+
+        只沿 ``newest`` 往回走，不碰索引：索引里存的正是这个根 RID，删错了
+        等于把一整行从索引视角抹掉。链断/记录缺失按"没有可见版本"处理——
+        那说明这一行早就被回收干净了。
+        """
+        newest = self._newest_for_root(root_rid)
+        if newest is None:
+            return False
+        cur: Optional[RID] = newest
+        seen: set[RID] = set()
+        while cur is not None and cur not in seen and len(seen) < 10_000:
+            seen.add(cur)
+            got = self._read_rid(cur)
+            if got is None:
+                return False
+            page, rec = got
+            try:
+                header = rec.header
+                prev = header.prev_rid
+            finally:
+                self._release(page)
+            if any(
+                self._txns.is_visible(
+                    viewer, header.xmin, header.xmax, header.flags
+                )
+                for viewer in viewers
+            ):
+                return True
+            cur = prev
+        return False
+
     def vacuum(self, txn: Transaction) -> tuple[int, int, int]:
         """回收死版本，并把存活行重排成"每行只剩一条根元组"。
 

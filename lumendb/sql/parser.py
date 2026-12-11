@@ -462,7 +462,7 @@ class Parser:
             full = self._match_kw("FULL") is not None
             table = None
             if self._cur.kind == "ident" and not (
-                self._cur.value.upper() in ("RETAIN", "SHRINK", "FULL")
+                self._cur.value.upper() in ("RETAIN", "SHRINK", "FULL", "PAGES")
             ):
                 table = self._parse_ident("表名")
             retain = None
@@ -494,6 +494,11 @@ class Parser:
                         "VACUUM ... RETAIN 之后期望 LSN n、TIME '<时间>' 或 "
                         "INTERVAL '<时长>'"
                     )
+            pages = None
+            if self._match_word("PAGES"):
+                pages = self._expect_int()
+                if pages < 1:
+                    raise self._error("VACUUM ... PAGES 的页数必须为正整数")
             shrink = self._match_word("SHRINK") is not None
             return Vacuum(
                 table,
@@ -502,6 +507,7 @@ class Parser:
                 retain_interval=retain_interval,
                 shrink=shrink,
                 full=full,
+                pages=pages,
             )
         if kw == "TRUNCATE":
             self._advance()

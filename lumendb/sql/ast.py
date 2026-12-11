@@ -781,6 +781,10 @@ class Vacuum(Statement):
 
     ``SHRINK`` 在语句提交后尝试把文件尾的空闲页还给操作系统：先 checkpoint，
     再把压在尾部的目录链搬到低页，最后截掉尾页。显式事务里不能用。
+
+    ``PAGES n`` 走按页增量回收：一次只收 n 页里的死版本，不动索引、不复位
+    页，靠 ``TableDef.vacuum_cursor_page`` 记住下一窗的起点，因此大表可以
+    被一批批地收而不用一次吃下整表。它要求指定表名，且与 ``FULL`` 互斥。
     """
 
     table: Optional[str] = None
@@ -796,6 +800,8 @@ class Vacuum(Statement):
     shrink: bool = False
     #: 整表重排到空闲表低页（``VACUUM FULL``）；RID 变化，索引整体重建。
     full: bool = False
+    #: ``PAGES n``：只回收这一窗 n 页的死版本（增量路径），None 表示整表。
+    pages: Optional[int] = None
 
 
 @dataclass

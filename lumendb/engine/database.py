@@ -302,6 +302,7 @@ class Database:
         autovacuum: bool = True,
         autovacuum_threshold: int = 50,
         autovacuum_scale_percent: int = 10,
+        autovacuum_pages: int = 0,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -356,6 +357,14 @@ class Database:
         self._autovacuum_enabled = bool(autovacuum)
         self._autovacuum_threshold = floor
         self._autovacuum_scale_percent = scale
+        window = int(autovacuum_pages)
+        if window < 0:
+            raise ValueError("autovacuum_pages 不能为负")
+        #: 自动回收一次最多收多少页（0 = 整表离线回收，行为与以前一致）。
+        #: 非零时改走按页增量路径：只做 tombstone + ``compact``，不重排页、
+        #: 不重建索引，因此**不必**独占等所有活跃事务退出，大表也不会因为
+        #: 一次回收就停顿整表——这正是 PG 的 autovacuum 与小事务共存的做法。
+        self._autovacuum_pages = window
         #: 自动回收进行中：它自己的提交也必须走 ``commit_transaction``，
         #: 这个标志防止递归再触发一轮。
         self._in_autovacuum = False
@@ -1709,20 +1718,25 @@ class Database:
         if not candidates:
             self._autovacuum_pending = False
             return
+        # 按页增量回收不动索引、不重排 RID，和别人的快照可以共存：它只删
+        # "对所有活跃事务都不可见"的版本。所以这条路径不必等别人退出，
+        # 也不必拿独占门——只在整表离线回收时需要那两道关卡。
+        incremental = self._autovacuum_pages > 0
         active = [t for t in self.txns.active_transactions() if t is not txn]
-        if active:
+        if active and not incremental:
             # 别人还在跑：留给它提交或下一条自动提交语句再收。
             self._autovacuum_pending = True
             return
         # 调用方可能还占着读者名额（并发写模式的 DML 走 ``read_guard``），
         # 或握着 ``_write_lock``；两种情况都不能在这里拿独占门。
-        with self._readers_lock:
-            if self._readers:
+        if not incremental:
+            with self._readers_lock:
+                if self._readers:
+                    self._autovacuum_pending = True
+                    return
+            if self._write_lock._is_owned():
                 self._autovacuum_pending = True
                 return
-        if self._write_lock._is_owned():
-            self._autovacuum_pending = True
-            return
         try:
             vacuum_txn = self.txns.begin()
             vacuum_txn.statement_scoped = True
@@ -1734,12 +1748,19 @@ class Database:
             # 那里，不清零就会套娃再触发一轮。
             self._in_autovacuum = True
             try:
-                with self.exclusive_guard():
-                    if self._closed:
-                        self.txns.abort(vacuum_txn)
-                        return
+                if incremental:
                     for table in candidates:
-                        self.executor.run(Vacuum(table=table.name), vacuum_txn)
+                        self.executor.run(
+                            Vacuum(table=table.name, pages=self._autovacuum_pages),
+                            vacuum_txn,
+                        )
+                else:
+                    with self.exclusive_guard():
+                        if self._closed:
+                            self.txns.abort(vacuum_txn)
+                            return
+                        for table in candidates:
+                            self.executor.run(Vacuum(table=table.name), vacuum_txn)
                 self.commit_transaction(vacuum_txn, checkpoint=False)
             finally:
                 self._in_autovacuum = False

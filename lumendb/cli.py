@@ -346,6 +346,7 @@ def _open_database(args: argparse.Namespace) -> Database:
         autovacuum_scale_percent=int(
             getattr(args, "autovacuum_scale_percent", 10)
         ),
+        autovacuum_pages=int(getattr(args, "autovacuum_pages", 0)),
     )
 
 
@@ -560,6 +561,16 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-autovacuum",
             action="store_true",
             help="关闭自动回收，只允许显式 VACUUM",
+        )
+        p.add_argument(
+            "--autovacuum-pages",
+            type=int,
+            default=0,
+            help=(
+                "自动回收一次最多收多少页（默认 0 = 整表回收）。非零时改走"
+                "按页增量路径：不重排页、不重建索引，因此不必等其它事务退出，"
+                "大表也不会被一次回收整个停顿"
+            ),
         )
         p.add_argument(
             "--async-commit-ms",

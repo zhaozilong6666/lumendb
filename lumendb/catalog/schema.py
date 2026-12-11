@@ -274,6 +274,10 @@ class TableDef:
     #: 的触发阈值用它判断。与 ``rows_modified_since_analyze`` 一样不进
     #: ``to_json``——目录版本按页预算裁剪，派生账落盘会撑破预算语义。
     rows_deleted_since_vacuum: int = 0
+    #: 增量回收（``VACUUM ... PAGES n``）的下一窗起点页；``INVALID_PAGE_ID``
+    #: 表示上一轮已经扫到链尾、下次从根页重新开始。同样是内存账：它只是
+    #: 一个"下次从哪继续"的位置提示，重启后从根页重扫一遍不会有任何错误。
+    vacuum_cursor_page: int = INVALID_PAGE_ID
     indexes: dict[str, IndexDef] = field(default_factory=dict)
     checks: dict[str, CheckDef] = field(default_factory=dict)
     foreign_keys: dict[str, ForeignKeyDef] = field(default_factory=dict)
