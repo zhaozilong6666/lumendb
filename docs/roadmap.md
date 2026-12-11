@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3019 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
-  3014 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3036 passed（默认串行模式）；`LUMEN_CONCURRENT_DML=1` 为
+  3031 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -1273,7 +1273,7 @@ or isinstance(stmt, (Vacuum, VacuumCatalog))`，VACUUM 执行期同样强制记�
 的两个定向用例在并发模式没有被测对象（loser DML 无物理 undo 段），按模式
 skip 而不是假装通过。新增 `tests/crash/test_power_cut_model.py` 3 例直接钉
 "断电后 fsync 必须失败"（正常/ cut 点/ 断电后连续两次），把原来藏在 seed 4
-用例里的模型契约搬到它该在的位置。现在串行 3019 passed、并发 3014 passed
+用例里的模型契约搬到它该在的位置。现在串行 3036 passed、并发 3031 passed
 + 5 skipped，`KNOWN_BAD_SEEDS` 仍为空。
 
 ## 明确不做

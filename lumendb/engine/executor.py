@@ -3670,6 +3670,11 @@ class Executor:
         # DDL 的 abort 会按页面原像回滚，和在线回收整页写日志不能交错。
         # RETAIN 必须走保 RID 的在线路径：离线 vacuum 会把表重排成每行只剩
         # 当前根元组，历史目标点需要的旧版本会被直接丢掉。
+        #
+        # 注意下面的分支顺序：``window``（PAGES 增量）必须排在 ``online``
+        # 之前。显式指定了 PAGES 就是调用方点名要走增量，增量本身又能与
+        # 别人的快照共存；若让 online 先命中，并发模式下 PAGES 会被静默
+        # 吞掉（曾经如此：测试里游标永远停在 INVALID_PAGE_ID）。
         online = retain is not None or (
             self._concurrent_dml
             and bool(active_others)
@@ -3687,6 +3692,45 @@ class Executor:
                 k, d, p, moved = self._vacuum_full_table(table, heap, txn)
                 rebuild_tables += 1
                 relocated_tables += int(moved)
+            elif window is not None:
+                # 增量路径：只收这一窗页的死版本，不重排、不重建索引。
+                # 第三项是从链上续下去的位置；走到链尾就绕回根页。
+                visited_total = 0
+                reclaimed_total = 0
+                start = table.vacuum_cursor_page
+                # 从链头起步时"走到链尾"就是整表扫完，不必再绕一圈；
+                # 从链中间起步（上一窗停在这里）则链头那段还没扫过。
+                wrapped = start == INVALID_PAGE_ID
+                while visited_total < window:
+                    visited, reclaimed, follow = heap.vacuum_pages(
+                        txn,
+                        active_others,
+                        max_pages=window - visited_total,
+                        start_page=start,
+                    )
+                    visited_total += visited
+                    reclaimed_total += reclaimed
+                    if visited == 0:
+                        # 空表/链断了：这一轮没有可扫的页。
+                        table.vacuum_cursor_page = INVALID_PAGE_ID
+                        break
+                    if follow == INVALID_PAGE_ID:
+                        if not wrapped and visited_total < window:
+                            # 这一窗是从链中间起步的，链头那一段还没轮到。
+                            # 窗口还有余量就绕回根页接着扫——否则那批死行
+                            # 要等下一整窗才被看见，`VACUUM t PAGES 64` 在
+                            # 3 页的表上收不干净，很反直觉。
+                            wrapped = True
+                            start = INVALID_PAGE_ID
+                            table.vacuum_cursor_page = INVALID_PAGE_ID
+                            continue
+                        # 整条链都扫完了：下一窗回到根页重新开始。
+                        table.vacuum_cursor_page = INVALID_PAGE_ID
+                        break
+                    start = follow
+                    table.vacuum_cursor_page = follow
+                # 增量回收不数存活行、不重写整页，kept / pages 都记 0。
+                k, d, p = 0, reclaimed_total, 0
             elif online:
                 k, d, p = heap.vacuum_online(
                     txn,
@@ -3697,28 +3741,6 @@ class Executor:
                     keep_versions_after_lsn=retain if retain_range else 0,
                 )
                 online_tables += 1
-            elif window is not None:
-                # 增量路径：只收这一窗页的死版本，不重排、不重建索引。
-                # 第三项是从链上续下去的位置；走到链尾就回到根页，
-                # 下一窗从头再来。
-                visited_total = 0
-                reclaimed_total = 0
-                while visited_total < window:
-                    visited, reclaimed, follow = heap.vacuum_pages(
-                        txn,
-                        active_others,
-                        max_pages=window - visited_total,
-                        start_page=table.vacuum_cursor_page,
-                    )
-                    visited_total += visited
-                    reclaimed_total += reclaimed
-                    table.vacuum_cursor_page = follow
-                    if visited == 0 or follow == INVALID_PAGE_ID:
-                        # 走到链尾：这一轮扫完了，下一窗回到根页重新开始。
-                        table.vacuum_cursor_page = INVALID_PAGE_ID
-                        break
-                # 增量回收不数存活行、不重写整页，kept / pages 都记 0。
-                k, d, p = 0, reclaimed_total, 0
             else:
                 k, d, p = heap.vacuum(txn)
                 self._rebuild_indexes(table, txn)

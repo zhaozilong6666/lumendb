@@ -499,7 +499,9 @@ VACUUM [FULL] [table] [RETAIN LSN n | RETAIN TIME '<时间>' |
                          -- 只做 tombstone + compact：不重排页、不重建索引、
                          -- 不改 RID，因此可以和并发的只读快照共存（判据是
                          -- “对所有活跃事务都不可见”）。下一窗起点记在
-                         -- TableDef.vacuum_cursor_page 里，扫到链尾自动回到根页。
+                         -- TableDef.vacuum_cursor_page 里；窗口还有余量就
+                         -- 绕回根页接着扫，所以 `PAGES 64` 在 3 页的表上
+                         -- 一次就收干净，不必再来一轮。
                          -- 必须指定表名，且与 FULL / SHRINK / RETAIN 互斥。
                          -- 典型用法：VACUUM big_table PAGES 64
 VACUUM CATALOG [TO n] [SHRINK];

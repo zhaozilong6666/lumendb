@@ -309,3 +309,39 @@ def test_autovacuum_incremental_mode_allows_concurrent_snapshots(tmp_path):
         assert db.execute_one("SELECT id FROM t WHERE id = 5").rows == []
     finally:
         db.close()
+
+
+def test_explicit_pages_wins_over_online_path(tmp_path):
+    """并发模式下显式 ``PAGES`` 必须走增量，不能被 ``vacuum_online`` 吞掉。
+
+    两条路径都能和别人的快照共存，但只有增量会挪 ``vacuum_cursor_page``。
+    曾经 ``online`` 分支排在 ``window`` 之前：并发模式里 ``VACUUM t PAGES 64``
+    整笔被在线路径接管，游标永远停在 ``INVALID_PAGE_ID``，调用方点名要的
+    "一次只收一窗"完全没发生——而且没有任何报错。
+    """
+    db = Database(
+        str(tmp_path / "prec"),
+        concurrent_dml=True,
+        autovacuum=False,
+        autovacuum_pages=0,
+    )
+    try:
+        _fill(db, "t", 60)
+        assert _show(db, "SHOW STORAGE FROM t")["heap_pages"] > 2
+        # 别人开着事务：这正是 online 分支会被选中的条件。
+        other = db.txns.begin()
+        try:
+            db.execute_one("DELETE FROM t WHERE id < 20")
+            assert _show(db, "SHOW STORAGE FROM t")["vacuum_cursor_page"] == 4294967295
+            result = db.execute_one("VACUUM t PAGES 2")
+            # 回执自己就得说是增量：这是分支选择的对外证据。
+            assert "incremental" in result.tag, result.tag
+            # 游标挪过一窗，说明增量路径真的跑了。
+            assert _show(db, "SHOW STORAGE FROM t")["vacuum_cursor_page"] != 4294967295
+        finally:
+            db.txns.abort(other)
+        db.execute_one("VACUUM t PAGES 64")
+        assert db.dead_rows_since_vacuum("t") == 0
+        assert db.execute_one("SELECT COUNT(*) FROM t").rows[0][0] == 40
+    finally:
+        db.close()

@@ -1144,7 +1144,12 @@ def cmd_drift(args: argparse.Namespace) -> int:
     if latest is None:
         print("账本里没有带 N passed 的测试记录，无法对账")
         return 0
-    want = int(_TEST_RUN_RE.search(latest.claim).group(1))
+    # 一条记录可以同时给多个模式的数量（串行 3034 passed、并发 3029 passed
+    # + 5 skipped）。文档本来就要两个都写，所以"合法数字"是这条记录里出现的
+    # 全部 ``N passed``，不是一个。只认单个数字会把正确文档判成漂移，逼着
+    # 人把并发那行删掉——那是让文档迁就检查器，而不是反过来。
+    want_all = sorted({int(m.group(1)) for m in _TEST_RUN_RE.finditer(latest.claim)})
+    want = want_all[0]
 
     docs = [root / "README.md", root / "docs" / "roadmap.md"]
     drift: list[tuple[str, int, int]] = []
@@ -1154,13 +1159,15 @@ def cmd_drift(args: argparse.Namespace) -> int:
         for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
             for mm in _TEST_RUN_RE.finditer(line):
                 got = int(mm.group(1))
-                if got != want:
+                if got not in want_all:
                     drift.append((str(p.relative_to(root)), lineno, got))
 
     if not drift:
-        print(f"文档测试数一致：全部 {want} passed")
+        listed = " / ".join(f"{n} passed" for n in want_all)
+        print(f"文档测试数一致：账本最新 {listed}")
         return 0
-    print(f"文档测试数漂移（账本最新 {want} passed，改完重跑本命令应归零）：")
+    listed = " / ".join(str(n) for n in want_all)
+    print(f"文档测试数漂移（账本最新 {listed} passed，改完重跑本命令应归零）：")
     for doc, lineno, got in drift:
         print(f"  {doc}:{lineno}  写 {got} passed")
     return 1
