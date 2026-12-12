@@ -6104,6 +6104,8 @@ def _describe_plan(
                 f"loops={calls})"
             )
     yield line
+    for detail in node.explain_details():
+        yield "  " * depth + "  " + detail
     for child in node.children():
         yield from _describe_plan(child, depth + 1, profile)
 

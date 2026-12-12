@@ -1742,21 +1742,25 @@ class Binder:
     def _choose_join_order(
         self, bindings: list[tuple[PlanNode, Schema]], where,
         extra_conditions=(),
-    ) -> tuple[Optional[list[int]], int]:
-        """用左深动态规划选择连接顺序；不满足条件时返回 ``(None, 0)``。
+    ) -> tuple[Optional[list[int]], int, list[tuple[str, float, float]]]:
+        """用左深动态规划选择连接顺序；不满足条件时返回 ``(None, 0, [])``。
 
         对隐式逗号连接和纯 INNER 显式 JOIN 链生效；外连接/混合 JOIN 仍按原序。
         状态是“已选源集合”的最优
         左深顺序；每一步把一个新的源接到左侧，代价取 ``rows + cpu``。源数超过
         8 时直接回退原序，避免为小收益引入指数级状态。
+
+        第三个返回值是**完整集合上的候选顺序代价**：每个能拼出全部源的最后
+        一步都记一条 ``(顺序标签, rows, cpu)``，按代价升序、最多 5 条，第 0 条
+        即胜出者。它只用于 EXPLAIN 展开，不参与决策。
         """
         n = len(bindings)
         if n < 3 or n > 8:
-            return None, 0
+            return None, 0, []
         schemas = [schema for _node, schema in bindings]
         edges = self._join_edges(where, schemas, extra_conditions)
         if not edges:
-            return None, 0
+            return None, 0, []
 
         # mask -> (估算, 顺序, 该顺序拼接出的 schema)
         best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]] = {}
@@ -1807,7 +1811,65 @@ class Binder:
                     if rank < current_rank:
                         best[mask] = (est, order, merged)
         final = best[(1 << n) - 1]
-        return list(final[1]), len(best)
+        trace = self._trace_join_candidates(
+            bindings, where, extra_conditions, best, final[1]
+        )
+        return list(final[1]), len(best), trace
+
+    def _trace_join_candidates(
+        self,
+        bindings: list[tuple[PlanNode, Schema]],
+        where,
+        extra_conditions,
+        best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]],
+        chosen: tuple[int, ...],
+    ) -> list[tuple[str, float, float]]:
+        """把「完整集合」上每个可行收尾顺序的代价整理成可展示的候选列表。
+
+        DP 只保留每个子集的最优解，所以这里重放最后一层：对每个末位源，把
+        ``全集合 - 该源`` 的最优前缀接上它，算出这条完整顺序的代价。这与
+        DP 内部比较的是同一个量（``rows + cpu``），只是把落选者留下来给人看。
+        胜出者（``chosen``）固定排第一，其余按代价升序，最多 5 条。
+
+        标签用逗号连接表名，不用 ``⋈``：EXPLAIN 文本会流到 Windows cp936
+        控制台，那里编不出这个符号。
+        """
+        n = len(bindings)
+        full = (1 << n) - 1
+        labels = [_source_label(bindings[index][0]) for index in range(n)]
+        rows: list[tuple[tuple[int, ...], str, float, float]] = []
+        for last in range(n):
+            previous = full ^ (1 << last)
+            entry = best.get(previous)
+            if entry is None:
+                continue
+            prev_est, prev_order, prev_schema = entry
+            right_schema = bindings[last][1]
+            merged = prev_schema.concat(right_schema)
+            on_expr = self._cross_equalities(where, prev_schema, right_schema)
+            keys: tuple[tuple[int, int], ...] = ()
+            if on_expr is not None:
+                keys, _labels = self._equi_keys(on_expr, merged, len(prev_schema))
+            right_est = self._node_estimate(bindings[last][0])
+            est = join_estimate(
+                prev_est,
+                right_est,
+                equi_keys=len(keys),
+                build_side=choose_build_side(prev_est, right_est),
+            )
+            order = prev_order + (last,)
+            label = ", ".join(labels[index] for index in order)
+            rows.append((order, label, est.rows, est.cpu))
+        rows.sort(
+            key=lambda item: (
+                item[0] != tuple(chosen),
+                item[2] + item[3],
+                item[2],
+                item[3],
+                item[0],
+            )
+        )
+        return [(label, est_rows, est_cpu) for _o, label, est_rows, est_cpu in rows[:5]]
 
     def _restore_output_order(
         self,
@@ -1874,7 +1936,7 @@ class Binder:
                 combined_where = term if combined_where is None else BinaryOp(
                     op="AND", left=combined_where, right=term
                 )
-            chosen, dp_candidates = self._choose_join_order(
+            chosen, dp_candidates, dp_trace = self._choose_join_order(
                 bindings, combined_where
             )
             if chosen is not None and chosen != list(range(len(bindings))):
@@ -1882,16 +1944,21 @@ class Binder:
                 where = combined_where
             else:
                 explicit_chain = None
+                dp_trace = []
         if explicit_chain is None:
             bindings = [self._bind_table_ref(ref) for ref in refs]
             order = list(range(len(refs)))
             dp_candidates = 0
+            dp_trace = []
             if all(not getattr(ref, "joins", ()) for ref in refs):
-                chosen, dp_candidates = self._choose_join_order(bindings, where)
+                chosen, dp_candidates, dp_trace = self._choose_join_order(
+                    bindings, where
+                )
                 if chosen is not None:
                     order = chosen
         reordered = order != list(range(len(bindings)))
         dp_candidates = dp_candidates if reordered else 0
+        dp_trace = dp_trace if reordered else []
 
         # 逗号连接和纯 INNER 链都是内连接，单源谓词下推不改变结果；
         # 显式外连接/混合 JOIN 仍走 _bind_table_ref，不做这一步。
@@ -1930,6 +1997,13 @@ class Binder:
                 build_left=build_left,
                 order_reason="dp" if reordered else "",
                 dp_candidates=dp_candidates,
+                # 候选代价只挂在最外层连接上：它代表"整个集合的顺序选择"，
+                # 内层 Join 再带一份会让 EXPLAIN 重复打印同一批候选。
+                dp_trace=(
+                    tuple(dp_trace)
+                    if reordered and index == order[-1]
+                    else ()
+                ),
                 estimated=join_estimate(
                     left_est,
                     right_est,
@@ -2454,6 +2528,18 @@ def _merge_branch_types(current, candidate):
         detail=f"{current.sql} 与 {candidate.sql}",
         hint="用 CAST 把各分支统一到同一个类型",
     )
+
+
+def _source_label(node: PlanNode) -> str:
+    """连接顺序候选里给一个源起的短名：表名优先，其余退回节点类型。"""
+    table = getattr(node, "table", None)
+    if table:
+        alias = getattr(node, "alias", "") or ""
+        return f"{table} AS {alias}" if alias and alias != table else str(table)
+    name = getattr(node, "name", None)
+    if name:
+        return str(name)
+    return type(node).__name__
 
 
 def _conjuncts(expr: Expr) -> Iterator[Expr]:

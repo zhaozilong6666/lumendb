@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3049 passed（默认串行模式，本机 333s）；`LUMEN_CONCURRENT_DML=1` 为
-  3044 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3051 passed（默认串行模式，本机 583s）；`LUMEN_CONCURRENT_DML=1` 为
+  3046 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -101,7 +101,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 **验收补充**：`tests/unit/test_optimizer_acceptance.py` 用三表固定数据集锁定
 “SQL 书写顺序不是最优时重排、输出列还原、`NULL` 行保留”；EXPLAIN 现在同时
-输出 DP 搜索过的状态数 `[candidates=N]`。逗号连接与纯 INNER 显式链均覆盖，
+输出 DP 搜索过的状态数 `[candidates=N]`，并在最外层连接下逐条展开候选顺序的
+代价（`candidate 1/N* ...: rows≈ cpu≈ total≈`）。逗号连接与纯 INNER 显式链均覆盖，
 单源谓词下推已实现；外连接仍不下推。
 
 ### 第 3 层：存储耐久性
@@ -429,7 +430,7 @@ FREE 页 next 链（page 0 只存链头），链随元数据持久化，重启�
 UPDATE 的 READ COMMITTED 色彩与显式事务的快照隔离已写成契约并由测试钉住。
 2026-11-26 D 连接淘汰原因可见：`EXPLAIN` 的连接行估算 `reason` 写明
 “几个等值键、build 哪一侧”，无等值键时写明嵌套循环；DP 候选数继续由
-`[candidates=N]` 暴露。候选逐项代价仍不展开。
+`[candidates=N]` 暴露。候选逐项代价在 2026-12-12 起展开（见下）。
 
 2026-11-26 D 统计目录视图：`SHOW STATISTICS [FROM table]` 只读输出
 表/列/行数/n_distinct/null_frac/min/max/桶数/sample_rows，支持
@@ -1306,6 +1307,19 @@ skip 而不是假装通过。新增 `tests/crash/test_power_cut_model.py` 3 例�
 close 停线程、只读不起、负 naptime 报错、worker 忙时 close 仍能停），全量
 3044 例通过（488.22s）。代价见 README 的 A/B：autovacuum 让批量插入慢约
 4.9%（0.829 → 0.869 s / 2000 行），后台线程只在 naptime 到点时才碰目录。
+
+2026-12-12 DP 候选顺序的代价展开到 `EXPLAIN`：此前只暴露状态数
+`[candidates=N]`，看得见"搜了 15 个状态"，看不见落选顺序贵在哪。现在最外层
+连接下面先一行 `选择 a, b, c`，再逐条列 `candidate 1/N* a, b, c: rows≈N cpu≈N
+total≈N`（`*` 为胜出者，其余按 `rows + cpu` 升序，最多 5 条）。实现是重放 DP
+最后一层：对每个末位源，取"全集合减去该源"的最优前缀，接上它再算一次
+`join_estimate`——与 DP 内部比较的是同一个量，所以这是决策依据的展开，不是
+事后复算。三个约束：候选只挂最外层连接（内层 Join 再带一份会重复打印）；
+标签用逗号连接表名而非 `⋈`（EXPLAIN 文本会流到 cp936 控制台）；两表连接不走
+DP，不能凭空冒候选。`tests/unit/test_optimizer_acceptance.py` 新增 2 例
+（候选条数=源数、胜出者排第一且带 `*`、total 升序、整份 EXPLAIN 能
+`encode("cp936")`；两表连接无候选），全量 3051 例通过（582.88s）。
+`docs/portfolio.md` 里"下一步是把每个候选顺序的代价展开"的说法同步改成已完成。
 
 ## 明确不做
 

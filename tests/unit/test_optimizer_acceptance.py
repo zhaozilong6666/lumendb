@@ -78,3 +78,66 @@ def test_tpch_style_result_order_and_nulls(tmp_path):
         assert rows(db, query) == [("a1", "b1", "c1"), (None, "b2", "c2")]
     finally:
         db.close()
+
+
+def test_dp_candidate_costs_are_expanded_in_explain(tmp_path):
+    """DP 选出的顺序必须能自证：EXPLAIN 里逐条列出候选顺序的代价。"""
+    db = Database(tmp_path / "dp-trace")
+    try:
+        db.execute_one("CREATE TABLE big (id INT)")
+        db.execute_one("CREATE TABLE small (id INT)")
+        db.execute_one("CREATE TABLE mid (id INT)")
+        for i in range(1, 11):
+            db.execute_one(f"INSERT INTO big VALUES ({i})")
+        db.execute_one("INSERT INTO small VALUES (1), (2)")
+        db.execute_one("INSERT INTO mid VALUES (1), (2), (3)")
+
+        plan = "\n".join(
+            r[0]
+            for r in rows(
+                db,
+                "EXPLAIN SELECT * FROM big, small, mid "
+                "WHERE big.id = small.id AND small.id = mid.id",
+            )
+        )
+        candidates = [
+            line.strip() for line in plan.splitlines() if "candidate " in line
+        ]
+        # 三个源各作末位就是三条候选，不多不少。
+        assert len(candidates) == 3, plan
+        # 胜出者排第一并带 ``*``；其余不带。
+        assert candidates[0].startswith("candidate 1/3*"), plan
+        assert all(not line.startswith("candidate 1/3*") for line in candidates[1:])
+        # 胜出的顺序与真正的计划一致：small 是最小源，应当先扫。
+        assert "small" in candidates[0].split(":")[0]
+        assert plan.index("SeqScan small") < plan.index("SeqScan big")
+
+        # 候选按 total 升序：第一条不会比后面任何一条更贵。
+        totals = [float(line.rsplit("total≈", 1)[1]) for line in candidates]
+        assert totals == sorted(totals), candidates
+
+        # EXPLAIN 文本要能原样编进 Windows cp936 控制台（不含 ⋈ 之类的符号）。
+        plan.encode("cp936")
+    finally:
+        db.close()
+
+
+def test_dp_candidate_trace_absent_without_reordering(tmp_path):
+    """两表连接不走 DP，EXPLAIN 里不应凭空出现候选代价。"""
+    db = Database(tmp_path / "dp-none")
+    try:
+        db.execute_one("CREATE TABLE a (id INT, v TEXT)")
+        db.execute_one("CREATE TABLE b (id INT, v TEXT)")
+        db.execute_one("INSERT INTO a VALUES (1, 'a1')")
+        db.execute_one("INSERT INTO b VALUES (1, 'b1')")
+        plan = "\n".join(
+            r[0]
+            for r in rows(
+                db, "EXPLAIN SELECT a.v FROM a, b WHERE a.id = b.id"
+            )
+        )
+        assert "candidate " not in plan
+        assert "选择 " not in plan
+        assert "[candidates=" not in plan
+    finally:
+        db.close()

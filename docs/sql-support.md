@@ -562,7 +562,8 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
   中提取跨表的 `列 = 列` 作为哈希键；完整 `WHERE` 仍保留为 `Filter` 兜底。
 - 3–8 个无显式 `JOIN` 的逗号连接源可能被左深动态规划重排；输出列顺序会
   还原为 SQL 书写顺序，`EXPLAIN` 标记 `[order=dp]`，但无 `ORDER BY` 时行
-  顺序不保证稳定。
+  顺序不保证稳定。最外层连接下还会逐条展开候选顺序的代价
+  （`candidate 1/N* a, b, c: rows≈N cpu≈N total≈N`，`*` 为胜出者）。
 - `HAVING` 作用在聚合输出行上：分组键与聚合结果之外的原表列不可见。
 - `GROUP BY` 表达式按语法树同形匹配：`SELECT id % 2 ... GROUP BY id % 2` 合法；
   `GROUP BY id % 2` 与 `GROUP BY id%2` 视为同一个表达式。

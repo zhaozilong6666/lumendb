@@ -59,6 +59,10 @@ class PlanNode:
     def describe(self) -> str:  # 每个节点覆写
         return type(self).__name__
 
+    def explain_details(self) -> list[str]:
+        """跟在 EXPLAIN 本节点行下面的附加说明，默认没有。"""
+        return []
+
 
 def _as_of_suffix(lsn: int, when: Optional[str]) -> str:
     """EXPLAIN 里的历史读标注：按时间回溯时把解析到的 LSN 一并给人看。"""
@@ -230,6 +234,8 @@ class Join(PlanNode):
     order_reason: str = ""
     #: 动态规划搜索过的状态数；0 表示没有走连接顺序枚举
     dp_candidates: int = 0
+    #: 候选顺序的逐项代价，形如 ``(顺序标签, rows, cpu)``；EXPLAIN 展开用
+    dp_trace: tuple = ()
 
     def children(self):
         return [c for c in (self.left, self.right) if c is not None]
@@ -245,6 +251,32 @@ class Join(PlanNode):
                 suffix += f" [candidates={self.dp_candidates}]"
             return f"HashJoin ({self.kind}) on {keys}{suffix}"
         return f"{self.kind} Join"
+
+    def explain_details(self) -> list[str]:
+        """把 DP 候选顺序的逐项代价展开到 EXPLAIN 里。
+
+        只在本节点是连接顺序枚举的结果时才有内容：每条候选写成
+        ``顺序标签: rows≈N cpu≈N total≈N``，被选中的那条前缀打 ``*``。
+        这样看 EXPLAIN 的人不必再猜“为什么这个顺序胜出”。
+        """
+        if not self.dp_trace:
+            return []
+        chosen = ""
+        lines: list[str] = []
+        for index, (label, rows, cpu) in enumerate(self.dp_trace):
+            total = float(rows) + float(cpu)
+            mark = " "
+            if index == 0:
+                mark = "*"
+                chosen = f"选择 {label}"
+            lines.append(
+                f"candidate {index + 1}/{len(self.dp_trace)}{mark} "
+                f"{label}: rows≈{float(rows):.0f} cpu≈{float(cpu):.0f} "
+                f"total≈{total:.0f}"
+            )
+        if chosen:
+            lines.insert(0, chosen)
+        return lines
 
 
 @dataclass
