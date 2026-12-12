@@ -157,8 +157,22 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
      `tests/unit/test_autovacuum.py` 覆盖：一窗只收一间页、扫到链尾复位、
      别的快照看得见时一条不删、与 FULL/SHRINK/RETAIN 互斥、
      `autovacuum_pages` 下并发事务不挡触发。
-   - **仍未做**：增量路径不回收空洞槽位与根记录（那两件仍属整表重排），
-     也没有后台 worker——触发点仍旧挂在提交路径上。
+   - **仍未做**：增量路径不回收空洞槽位与根记录（那两件仍属整表重排）。
+
+6. **autovacuum 后台 worker**：不再只在提交路径上顺手收。
+   - **已完成**：`Database(autovacuum_interval_ms=n)`（CLI
+     `--autovacuum-interval-ms n`，默认 0 = 不起线程，行为与上一版一致）
+     非零时起一个 daemon 线程 `lumendb-autovacuum`，`Condition.wait(naptime)`
+     睡够或被叫醒就扫一遍目录，把死行跨过阈值的表收掉。提交点记下欠账
+     （`_defer_autovacuum`）时顺手 `notify` 叫醒它，不必干等一个 naptime；
+     起线程后提交点不再自己扫 `_autovacuum_backlog`（那是全表遍历，白扫）。
+     提交点与后台线程之间用非阻塞的 `_autovacuum_gate` 互斥：两边同时判定
+     "该收了"时只有一边真的跑，另一边直接返回。线程在 `close()` 里先于
+     `stop_async_committer`/`flush_all`/关句柄停下（`stop_autovacuum_worker`
+     join 10s），`_autovacuum_stop` 一旦置真不复位。只读副本与
+     `--no-autovacuum` 都不起线程。`tests/unit/test_autovacuum.py` 覆盖：
+     默认不起线程、没有新语句也能靠 worker 收干净、close 后线程退出、
+     只读副本不起线程、负数 naptime 报 `ValueError`。
 
 完成标准：崩溃注入测试覆盖“提交后、checkpoint 中、WAL 轮转后”三个时点；
 恢复结果与未崩溃基线一致。
@@ -1275,6 +1289,22 @@ skip 而不是假装通过。新增 `tests/crash/test_power_cut_model.py` 3 例�
 "断电后 fsync 必须失败"（正常/ cut 点/ 断电后连续两次），把原来藏在 seed 4
 用例里的模型契约搬到它该在的位置。现在串行 3038 passed、并发 3033 passed
 + 5 skipped，`KNOWN_BAD_SEEDS` 仍为空。
+
+2026-12-12 autovacuum 后台 worker：不再只在提交路径上顺手收。此前
+`_maybe_autovacuum` 只在 `commit_transaction` 尾部被调一次，写多停少的库
+（批量灌完就没人再发语句）攒下的死行要等下一次提交才回收。现在
+`--autovacuum-interval-ms n`（默认 0 = 保持旧行为，不起线程）会让
+`Database` 起一个 daemon 线程 `lumendb-autovacuum`：`Condition.wait(naptime)`
+睡够就扫一遍目录，把死行跨过阈值的表收掉；提交点判定"该收了"却因为条件
+不满足只能记欠账时，顺手 `notify` 叫醒它，不必等满一个 naptime。提交路径与
+后台线程之间用一把非阻塞的 `_autovacuum_gate` 互斥——两边同时判定时只有一边
+真的跑，另一边直接返回，不排队。`close()` 里线程**先于** `flush_all` 和关句柄
+停下（`join(timeout=10.0)`），否则 worker 一醒就要新开事务拿写者锁、而 close
+正握着独占门等它，只能干等超时。只读副本与 `--no-autovacuum` 不起线程。
+`tests/unit/test_autovacuum.py` 新增 6 例（默认不起线程、后台自行回收、
+close 停线程、只读不起、负 naptime 报错、worker 忙时 close 仍能停），全量
+3043 例通过（485.96s）。代价见 README 的 A/B：autovacuum 让批量插入慢约
+4.9%（0.829 → 0.869 s / 2000 行），后台线程只在 naptime 到点时才碰目录。
 
 ## 明确不做
 

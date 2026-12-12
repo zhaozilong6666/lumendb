@@ -358,7 +358,11 @@ RID 重排会串改未提交视图），且必须等库里没有别的活跃事�
 之后的 `run_pending_autovacuum()` 补收（进程内 `Database._run`、线协议的
 自动提交与 COMMIT/保存点提交出口都接了这一处）。
 维护动作失败只吞 `StorageError`/`OSError`，不会把已经持久化的提交改判为失败。
-没有后台线程。除整表重排之外还有一条**按页增量**路径（`VACUUM <表> PAGES n`，
+`--autovacuum-interval-ms n`（默认 0）会让 `Database` 起一个 daemon 线程
+`lumendb-autovacuum`：睡够 n 毫秒就扫一遍目录，把死行跨过阈值的表收掉；提交点
+记下欠账时顺手 `notify` 叫醒它，不必干等一个 naptime。提交点与后台线程之间用
+一把非阻塞的 `_autovacuum_gate` 互斥——两边同时判定"该收了"时只有一边真的跑，
+另一边直接返回。线程在 `close()` 里先于 `flush_all`/关句柄停下。除整表重排之外还有一条**按页增量**路径（`VACUUM <表> PAGES n`，
 或 `--autovacuum-pages n` 让自动回收走它）：一次只收 n 页里的死版本，判据是
 "对所有活跃事务都不可见"，只做 tombstone + `compact`，**不**复位页、**不**重建
 索引，于是单页的判定完全是局部的。它靠 `TableDef.vacuum_cursor_page`（同样是

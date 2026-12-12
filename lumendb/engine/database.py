@@ -303,6 +303,7 @@ class Database:
         autovacuum_threshold: int = 50,
         autovacuum_scale_percent: int = 10,
         autovacuum_pages: int = 0,
+        autovacuum_interval_ms: int = 0,
     ) -> None:
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -365,12 +366,27 @@ class Database:
         #: 不重建索引，因此**不必**独占等所有活跃事务退出，大表也不会因为
         #: 一次回收就停顿整表——这正是 PG 的 autovacuum 与小事务共存的做法。
         self._autovacuum_pages = window
+        interval_ms = int(autovacuum_interval_ms)
+        if interval_ms < 0:
+            raise ValueError("autovacuum_interval_ms 不能为负")
+        #: 后台回收的 naptime（秒）。0 = 不起后台线程，只靠提交路径的钩子
+        #: （与以前一致）。非零时按 PG 的 autovacuum_naptime 同形状：睡够就醒
+        #: 一次扫一遍目录，死行够阈值的表当场收；提交点记欠账时也会提前叫醒。
+        self._autovacuum_interval = interval_ms / 1000.0
         #: 自动回收进行中：它自己的提交也必须走 ``commit_transaction``，
         #: 这个标志防止递归再触发一轮。
         self._in_autovacuum = False
         #: 提交点上条件不满足（自己还占着读者名额 / 写者锁，或别人还在跑）
         #: 时记下的欠账，由 ``run_pending_autovacuum`` 在语句退出所有门之后收。
         self._autovacuum_pending = False
+        #: 后台回收线程的睡眠/唤醒通道。``_autovacuum_stop`` 一旦置真就不再
+        #: 复位：close 之后这个库句柄不该再干活。
+        self._autovacuum_cv = threading.Condition()
+        self._autovacuum_stop = False
+        self._autovacuum_worker: Optional[threading.Thread] = None
+        #: 同一时刻只允许一条路径真的去收：提交点（语句线程）和后台线程
+        #: 可能同时判定"该收了"，重复跑一遍只是白扫页。
+        self._autovacuum_gate = threading.Lock()
         #: 写并发模式：DML 不拿 ``_write_lock``，改由行/键锁 + 页 latch +
         #: ``read_guard`` 与 DDL/close 互斥。默认关闭；环境变量可让全套测试
         #: 用同一条路径跑一遍（CI 门禁用）。
@@ -561,6 +577,9 @@ class Database:
         #: 当前持有保存点独占门的事务。线协议事务不挂在 ``_txn`` 上，close
         #: 时也要靠它找到并释放保存点模式。
         self._savepoint_txn: Optional[Transaction] = None
+
+        # 后台回收线程最后起：它一醒就要用上面的目录/事务管理器。
+        self._start_autovacuum_worker()
 
     # ------------------------------------------------------------------
 
@@ -1468,12 +1487,17 @@ class Database:
         # freed_pages 已经还回空闲页表，否则这次 VACUUM 又能先占住那批页。
         if txn.statement_scoped:
             self._maybe_autovacuum(txn)
+        elif self._autovacuum_worker is not None:
+            # 后台线程在跑：它按 naptime 自己扫目录，提交点只负责叫醒它。
+            # 这里再扫一遍 ``_autovacuum_backlog`` 是白扫——它要遍历全部表。
+            if self._autovacuum_pending:
+                self.wake_autovacuum()
         elif self._autovacuum_backlog:
             # 显式事务的 COMMIT：这条语句自己还握着写者锁，当场拿独占门
             # 会自锁。记一笔欠账，由语句退出所有门之后的
             # ``run_pending_autovacuum`` 收。没有死行够阈值的表时连欠账
             # 都不记，免得每次 COMMIT 都白扫一遍目录。
-            self._autovacuum_pending = True
+            self._defer_autovacuum()
 
     def _release_freed_pages(self, txn) -> int:
         """把已提交事务摘链/重建留下的页交给空闲页表。
@@ -1678,7 +1702,26 @@ class Database:
             self._autovacuum_worthwhile(table) for table in self.catalog.list_tables()
         )
 
+    def _defer_autovacuum(self) -> None:
+        """记一笔欠账，并顺手叫醒后台线程（没起线程时是一次纯内存操作）。"""
+        self._autovacuum_pending = True
+        if self._autovacuum_worker is not None:
+            self.wake_autovacuum()
+
     def _maybe_autovacuum(self, txn) -> None:
+        """拿回收闸门，只有一条路径真的去收。
+
+        提交点（语句线程）和后台线程可能同时判定"该收了"：闸门是
+        ``blocking=False`` 的，抢不到就直接返回——对方这一轮会把账结清。
+        """
+        if not self._autovacuum_gate.acquire(blocking=False):
+            return
+        try:
+            self._autovacuum_pass(txn)
+        finally:
+            self._autovacuum_gate.release()
+
+    def _autovacuum_pass(self, txn) -> None:
         """提交后顺手回收死行（对称 ``_maybe_checkpoint``）。
 
         和 ANALYZE 不同，VACUUM 会重排 RID 并重建索引，必须等其它活跃事务
@@ -1704,11 +1747,11 @@ class Database:
         if txn is not None and not getattr(txn, "statement_scoped", False):
             # 显式事务的 COMMIT：这条语句的 RID 视图刚被别人按住过，
             # 交给下一条自动提交语句再收。
-            self._autovacuum_pending = True
+            self._defer_autovacuum()
             return
         if self._txn is not None:
             # 有显式事务还开着：VACUUM 会重排 RID，串改它没提交的视图。
-            self._autovacuum_pending = True
+            self._defer_autovacuum()
             return
         candidates = [
             table
@@ -1725,17 +1768,17 @@ class Database:
         active = [t for t in self.txns.active_transactions() if t is not txn]
         if active and not incremental:
             # 别人还在跑：留给它提交或下一条自动提交语句再收。
-            self._autovacuum_pending = True
+            self._defer_autovacuum()
             return
         # 调用方可能还占着读者名额（并发写模式的 DML 走 ``read_guard``），
         # 或握着 ``_write_lock``；两种情况都不能在这里拿独占门。
         if not incremental:
             with self._readers_lock:
                 if self._readers:
-                    self._autovacuum_pending = True
+                    self._defer_autovacuum()
                     return
             if self._write_lock._is_owned():
-                self._autovacuum_pending = True
+                self._defer_autovacuum()
                 return
         try:
             vacuum_txn = self.txns.begin()
@@ -1791,6 +1834,66 @@ class Database:
     def maybe_autovacuum(self) -> None:
         """给服务端等非 ``Database._run`` 提交路径使用的公开钩子。"""
         self._maybe_autovacuum(None)
+
+    def _start_autovacuum_worker(self) -> None:
+        """``autovacuum_interval_ms`` 非零时起一个 daemon 回收线程。
+
+        形状照抄 :class:`~lumendb.storage.txn.TransactionManager` 的异步刷盘
+        线程：一个 ``Condition`` 兼作睡眠与叫醒通道，``_autovacuum_stop`` 一旦
+        置真就不再复位。默认（0）不起线程，行为与以前完全一致——只在提交
+        路径上顺手收，进程退出也就不会有非 daemon 线程拖住。
+        """
+        if self._autovacuum_interval <= 0:
+            return
+        if not self._autovacuum_enabled or self._read_only:
+            return
+        with self._autovacuum_cv:
+            if self._autovacuum_worker is not None or self._autovacuum_stop:
+                return
+            worker = threading.Thread(
+                target=self._autovacuum_loop,
+                name="lumendb-autovacuum",
+                daemon=True,
+            )
+            self._autovacuum_worker = worker
+        worker.start()
+
+    def _autovacuum_loop(self) -> None:
+        """睡够 naptime 或被叫醒，就扫一遍目录收够阈值的表。
+
+        回收本身失败只吞存储层错误（维护动作不该把库拖垮）；``close`` 之后
+        醒来立刻退出，绝不再碰已经关掉的页缓存。
+        """
+        while True:
+            with self._autovacuum_cv:
+                if not self._autovacuum_stop:
+                    self._autovacuum_cv.wait(self._autovacuum_interval)
+                if self._autovacuum_stop:
+                    return
+            if self._closed:
+                return
+            try:
+                self._maybe_autovacuum(None)
+            except (StorageError, OSError):
+                # 页缓存/磁盘暂时不可用：等下一轮 naptime。
+                continue
+            except Exception:  # noqa: BLE001 - 后台线程不能把异常抛给谁
+                _log.exception("后台自动回收失败，等下一轮再试")
+
+    def stop_autovacuum_worker(self) -> None:
+        """叫停后台回收线程并等它退出（``close`` 在关句柄之前调）。"""
+        with self._autovacuum_cv:
+            self._autovacuum_stop = True
+            self._autovacuum_cv.notify_all()
+            worker = self._autovacuum_worker
+        if worker is not None:
+            worker.join(timeout=10.0)
+            self._autovacuum_worker = None
+
+    def wake_autovacuum(self) -> None:
+        """提交点记下欠账时顺手叫醒后台线程，别干等一个 naptime。"""
+        with self._autovacuum_cv:
+            self._autovacuum_cv.notify_all()
 
     def dead_rows_since_vacuum(self, table_name: str) -> int:
         """这张表还没被 VACUUM 收掉的死行数（内存账，重启归零）。"""
@@ -2018,6 +2121,10 @@ class Database:
         会在另一个线程里调到这里，若直接 ``flush_all`` + 关 fd，正在执行的
         语句会把页写到已经关闭的句柄上。
         """
+        # 后台回收线程必须先停：它一醒就要新开事务、拿写者锁扫页，而 close
+        # 接下来要独占写者锁。停在线程外面（拿写者锁之前），否则它正卡在
+        # ``exclusive_guard`` 里等这把锁，join 只能干等到超时。
+        self.stop_autovacuum_worker()
         with self._write_lock:
             if self._closed:
                 return  # 幂等：step_down() 之后 Replica.close() 还会再调一次

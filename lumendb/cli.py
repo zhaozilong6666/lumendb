@@ -347,6 +347,7 @@ def _open_database(args: argparse.Namespace) -> Database:
             getattr(args, "autovacuum_scale_percent", 10)
         ),
         autovacuum_pages=int(getattr(args, "autovacuum_pages", 0)),
+        autovacuum_interval_ms=int(getattr(args, "autovacuum_interval_ms", 0)),
     )
 
 
@@ -570,6 +571,16 @@ def build_parser() -> argparse.ArgumentParser:
                 "自动回收一次最多收多少页（默认 0 = 整表回收）。非零时改走"
                 "按页增量路径：不重排页、不重建索引，因此不必等其它事务退出，"
                 "大表也不会被一次回收整个停顿"
+            ),
+        )
+        p.add_argument(
+            "--autovacuum-interval-ms",
+            type=int,
+            default=0,
+            help=(
+                "后台回收线程的 naptime 毫秒数（默认 0 = 不起线程，只在提交"
+                "路径上顺手收）。非零时起一个 daemon 线程，睡够就扫一遍目录，"
+                "把死行跨过阈值的表收掉；提交点记下欠账时也会提前叫醒它"
             ),
         )
         p.add_argument(

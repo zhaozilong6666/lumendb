@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 
 from lumendb.engine.database import Database
 from lumendb.server.pgwire import PGWireServer, Session
@@ -345,3 +347,116 @@ def test_explicit_pages_wins_over_online_path(tmp_path):
         assert db.execute_one("SELECT COUNT(*) FROM t").rows[0][0] == 40
     finally:
         db.close()
+
+
+# -- 后台 worker（--autovacuum-interval-ms）-----------------------------------
+
+
+def _wait_for(predicate, timeout: float = 10.0, interval: float = 0.02) -> bool:
+    """轮询等到 predicate 为真；后台线程没有"通知"，只能这样等。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def test_no_worker_thread_by_default(tmp_path):
+    """默认 interval 为 0：不起线程，行为与只有提交钩子时完全一致。"""
+    db = Database(str(tmp_path / "nothread"))
+    try:
+        assert db._autovacuum_worker is None
+    finally:
+        db.close()
+
+
+def test_background_worker_reclaims_without_any_further_statement(tmp_path):
+    """提交点收不了（别人开着事务）时，后台线程自己按 naptime 把它收掉。
+
+    这条钉住的是"没有新语句也能回收"：放开那个事务之后，测试**不再发任何
+    SQL**，死行账只能由 worker 结清。
+    """
+    db = Database(
+        str(tmp_path / "worker"),
+        autovacuum_threshold=5,
+        autovacuum_interval_ms=50,
+    )
+    try:
+        _fill(db, "t", 40)
+        other = db.txns.begin()
+        try:
+            db.execute_one("DELETE FROM t WHERE id < 20")
+        finally:
+            db.txns.abort(other)
+        # 提交点上别人还活着 → 只记欠账，没收。
+        assert db.dead_rows_since_vacuum("t") > 0
+        assert _wait_for(lambda: db.dead_rows_since_vacuum("t") == 0)
+    finally:
+        db.close()
+
+
+def test_background_worker_stops_on_close(tmp_path):
+    """close 之后线程必须退出，句柄不再被后台碰。"""
+    db = Database(
+        str(tmp_path / "stop"),
+        autovacuum_interval_ms=20,
+    )
+    worker = db._autovacuum_worker
+    assert worker is not None and worker.is_alive()
+    db.close()
+    assert db._autovacuum_stop is True
+    assert db._autovacuum_worker is None
+    assert not worker.is_alive()
+
+
+def test_background_worker_not_started_for_read_only(tmp_path):
+    """只读副本不回收：它连 VACUUM 都不该跑。"""
+    source = Database(str(tmp_path / "src"))
+    source.execute("CREATE TABLE t (id INT PRIMARY KEY)")
+    source.close()
+    db = Database(str(tmp_path / "ro"), read_only=True, autovacuum_interval_ms=50)
+    try:
+        assert db._autovacuum_worker is None
+    finally:
+        db.close()
+
+
+def test_autovacuum_rejects_negative_interval(tmp_path):
+    try:
+        Database(str(tmp_path / "badinterval"), autovacuum_interval_ms=-1)
+    except ValueError:
+        return
+    raise AssertionError("应当拒绝 autovacuum_interval_ms=-1")
+
+
+def test_close_works_while_worker_is_busy(tmp_path):
+    """worker 正抢着写者锁干活时，close 也要能干净收场。
+
+    ``close`` 自己也要独占写者锁；worker 一轮 VACUUM 会握着这把锁不放。
+    所以停线程必须排在拿写者锁**之前**：反过来的话 close 先占锁、worker
+    在 ``exclusive_guard`` 里等锁，``join(10s)`` 只能干等到超时，之后 close
+    继续关句柄，而 worker 醒来正好撞上已关闭的页缓存。
+    """
+    db = Database(
+        str(tmp_path / "busy"),
+        autovacuum_threshold=1,
+        autovacuum_interval_ms=10,
+    )
+    _fill(db, "t", 200)
+    # 制造一堆死行，让 worker 每轮都想干活（反复抢写者锁）。
+    for round_no in range(3):
+        db.execute("DELETE FROM t WHERE id % 2 = 0")
+        for i in range(200):
+            db.execute(f"INSERT INTO t VALUES ({1000 + round_no * 1000 + i}, 'y')")
+    worker = db._autovacuum_worker
+    closer = threading.Thread(target=db.close, daemon=True)
+    closer.start()
+    closer.join(timeout=20.0)
+    assert not closer.is_alive(), "close 卡在 worker 的锁上"
+    # 关完之后线程必须已经退出，且不会再被唤醒复活。
+    assert db._autovacuum_stop is True
+    assert db._autovacuum_worker is None
+    assert not worker.is_alive()
+    db.wake_autovacuum()
+    assert not worker.is_alive()

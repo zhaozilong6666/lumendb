@@ -374,8 +374,10 @@ PostgreSQL 有 tuple 的 `xmin/xmax`、clog（commit log）、快照 xip 列表�
 `VACUUM` 是有的：它要求没有并发事务，扫描出当前快照可见的每一版，把
 "根元组 + 版本链"重排成每行一条记录，再重建索引；`VACUUM FULL` 能把表搬到
 低页配合 `SHRINK` 真正缩文件。自动触发也有了：提交后按"死行数跨过
-max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状——区别是我
-没有后台 worker，触发点挂在提交路径上。oldest-xmin 水位也有了：
+max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状；
+`--autovacuum-interval-ms n` 还能起一个 daemon 回收线程，睡够 naptime 就
+自己扫一遍目录，提交点记下欠账时顺手叫醒它——两边的入口用一把非阻塞闸门
+互斥，同时判定"该收了"也只有一边真的跑。oldest-xmin 水位也有了：
 `TransactionManager.oldest_active_xid` 给出"结局已完全确定"的那条线，
 `HeapFile.vacuum_pages` 用它按窗收版本（判据是"对所有活跃事务都不可见"），
 一次只做 tombstone + `compact`，不重排页、不重建索引、不改 RID——所以这条
