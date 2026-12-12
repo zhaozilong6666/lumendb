@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3038 passed（默认串行模式，本机 474s）；`LUMEN_CONCURRENT_DML=1` 为
-  3033 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3044 passed（默认串行模式，本机 488s）；`LUMEN_CONCURRENT_DML=1` 为
+  3039 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -1303,7 +1303,7 @@ skip 而不是假装通过。新增 `tests/crash/test_power_cut_model.py` 3 例�
 正握着独占门等它，只能干等超时。只读副本与 `--no-autovacuum` 不起线程。
 `tests/unit/test_autovacuum.py` 新增 6 例（默认不起线程、后台自行回收、
 close 停线程、只读不起、负 naptime 报错、worker 忙时 close 仍能停），全量
-3043 例通过（485.96s）。代价见 README 的 A/B：autovacuum 让批量插入慢约
+3044 例通过（488.22s）。代价见 README 的 A/B：autovacuum 让批量插入慢约
 4.9%（0.829 → 0.869 s / 2000 行），后台线程只在 naptime 到点时才碰目录。
 
 ## 明确不做
