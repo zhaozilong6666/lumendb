@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3056 passed（默认串行模式，本机 583s）；`LUMEN_CONCURRENT_DML=1` 为
-  3051 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3058 passed（默认串行模式，本机 590s）；`LUMEN_CONCURRENT_DML=1` 为
+  3053 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -1341,6 +1341,22 @@ DP，不能凭空冒候选。`tests/unit/test_optimizer_acceptance.py` 新增 2 
 `tests/unit/test_quorum.py` 新增 5 例（祖先落在最后一个一致字节而非分段起点、
 祖先被 match_lsn 夹住、分歧响应带回祖先与分段表、回调两种契约、端到端截断
 后分叉数据真的消失），全量 3056 例通过（582.94s）。
+
+2026-12-12 增量重建后副本拿到的是自己的旧元数据（真 bug）：`rebase_from_server`
+用一个短命的 `DiskManager` 往暂存文件里逐页写 leader 的页，而它在 `close()`
+时会 `_persist_meta`——把**打开暂存文件时**读到的旧元数据写回 page 0，正好
+盖掉刚写进来的 leader 元数据。副本于是带着 leader 早已用掉的 `next_page_id`
+和一份过期空闲表：只读时看不出来，一旦提升成主库，分配器就会把 leader 正在
+用的页当空闲页发出去。修法是给 `DiskManager` 加 `reload_meta()`（重读
+page 0、`validate`、重建空闲表与溢出链），在写完所有页之后、`truncate_to_leader`
+之前调用。回归用例 `test_incremental_rebase_takes_the_leaders_meta_page` 断言
+`next_page_id` / `num_pages` 与 leader 一致；去掉修法即失败（已实测）。
+全量 3058 例通过（589.95s）。
+
+顺带记一个账本工具坑：`add --kind measurement` 默认不带 tags，而 `drift` 只
+采信 tags 含 `tests`/`ci` 的记录。跑完测试记新基线时忘了 `--tags tests`，
+drift 会退回上一条旧基线，把**改对了的**文档判成漂移。回归用例
+`test_drift_ignores_a_test_run_record_without_the_tests_tag` 钉住这条语义。
 
 ## 明确不做
 

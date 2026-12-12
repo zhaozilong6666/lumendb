@@ -942,6 +942,45 @@ def test_backup_carries_commit_ledger_and_replica_history_read(tmp_path):
         primary.close()
 
 
+def test_incremental_rebase_takes_the_leaders_meta_page(tmp_path):
+    """增量重建后，副本的 page 0 必须是 leader 的，不是自己的旧快照。
+
+    回归用例：``rebase_from_server`` 用一个短命的 ``DiskManager`` 往暂存
+    文件里写页。它 ``close()`` 时会 ``_persist_meta``——把**打开暂存文件
+    时**读到的旧元数据写回 page 0，把刚盖进来的 leader 元数据覆盖掉。
+    副本于是带着 leader 早已用掉的 ``next_page_id`` 和一份过期空闲表。
+    只读时看不出来；一旦提升成主库，分配器就会把 leader 正在用的页当
+    空闲页发出去。
+    """
+    primary = make_primary(tmp_path)
+    primary.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    primary.execute_one("INSERT INTO t VALUES (0, 'seed')")
+    server = WALServer(primary).start()
+    replica = None
+    try:
+        replica = Replica.bootstrap_from_server(
+            server.host, server.port, tmp_path / "replica"
+        )
+        before = replica.db.disk.meta.next_page_id
+        # 主库长到远超副本已知的页数，元数据必须跟着涨。
+        for i in range(1, 400):
+            primary.execute_one(f"INSERT INTO t VALUES ({i}, 'bulk-{i}')")
+        primary.recovery.checkpoint()
+        leader_next = primary.disk.meta.next_page_id
+        assert leader_next > before
+
+        replica.rebase_from_server(server.host, server.port)
+
+        assert replica.db.disk.meta.next_page_id == leader_next
+        assert replica.db.disk.num_pages == primary.disk.num_pages
+        assert replica.execute_one("SELECT COUNT(*) FROM t").rows == [(400,)]
+    finally:
+        if replica is not None:
+            replica.db.close()
+        server.stop()
+        primary.close()
+
+
 def test_incremental_backup_refreshes_replica_commit_ledger(tmp_path):
     primary = make_primary(tmp_path)
     primary.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")

@@ -1340,6 +1340,13 @@ class Replica:
                     for path in sorted(temp.glob("*.page")):
                         page_id = int(path.stem)
                         disk.write_page_bytes(page_id, path.read_bytes())
+                    # 上面可能刚把 leader 的 page 0 盖进来（它总在增量里）。
+                    # 内存里的 _meta 还是"打开 staged 文件时"的旧快照，
+                    # 直接 close() 会让 _persist_meta 把旧值写回去，覆盖掉
+                    # leader 的 next_page_id / checkpoint / 空闲表——副本
+                    # 于是带着一份过期元数据被提升成主库，分配器会把
+                    # leader 正在用的页当空闲页发出去。
+                    disk.reload_meta()
                     if truncate_to_leader:
                         # 分叉尾巴截断：分叉历史可能给副本分配过 leader 从未
                         # 有过的页，覆盖页内容截不掉它们，必须按 leader 的

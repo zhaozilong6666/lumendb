@@ -731,6 +731,24 @@ class DiskManager:
                 raise PageNotFoundError("页 0 不存在")
             self._write_page_locked(0, self._overlay_meta_fields(data))
 
+    def reload_meta(self) -> None:
+        """从磁盘上的 page 0 重新读回内存 meta 字段。
+
+        给"整页覆盖式"的写入路径用（页级增量重建）：调用方用
+        :meth:`write_page_bytes` 把 leader 的页（**含 page 0**）逐页盖到
+        文件上之后，内存里的 ``_meta`` 还是打开文件时读到的旧快照；
+        如果就这么 ``close()``，``_persist_meta`` 会把那份旧快照写回
+        page 0，把刚拿到的 next_page_id / checkpoint / 空闲表全部覆盖掉。
+
+        这不是"顺手刷新"——它决定重建之后副本的元数据是 leader 的还是
+        自己的。写完页必须调用它，再 ``sync()`` / ``close()``。
+        """
+        with self._io_lock:
+            self._meta = MetaPage(0, self.read_page(0))
+            self._meta.validate()
+            self._sanitize_free_list()
+            self._load_overflow_chain()
+
     def sync(self) -> None:
         """把文件缓冲与元数据刷到磁盘（fsync，不是 fflush）。"""
         with self._io_lock:

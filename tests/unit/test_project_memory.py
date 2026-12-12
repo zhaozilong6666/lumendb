@@ -478,6 +478,33 @@ def test_drift_accepts_both_serial_and_concurrent_counts(tmp_path, capsys):
     assert "3029" in out and "3034" in out, "两个模式的数量都应被认作最新值"
 
 
+def test_drift_ignores_a_test_run_record_without_the_tests_tag(tmp_path, capsys):
+    """``add --kind measurement`` 不给 ``--tags tests`` 时，drift 看不见这条记录。
+
+    这是个真实踩过的坑：刚跑完全量测试，账本记下新数字，文档也改对了，
+    但 ``add`` 默认不带 tags，``_latest_test_run`` 只认 tags 含 tests/ci
+    的记录，于是 drift 退回到上一条旧基线，把正确的文档判成漂移。
+    这里把"没有 tags 的记录不被采信"钉住——想让它参与对账，就得打标签。
+    """
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "roadmap.md").write_text(
+        "## 当前基线\n- 全量测试：3057 passed。\n", encoding="utf-8"
+    )
+    ledger = Ledger(tmp_path / "ledger.jsonl", root=tmp_path)
+    ledger.append(
+        _fact("old", "全量测试 3051 passed", tags=["tests"], created="2026-12-11T10:00:00+08:00")
+    )
+    ledger.append(
+        _fact("new", "全量测试 3057 passed", tags=[], created="2026-12-12T10:00:00+08:00")
+    )
+
+    from tools.project_memory import main
+
+    assert main(["--ledger", str(ledger.path), "--root", str(tmp_path), "drift"]) == 1
+    out = capsys.readouterr().out
+    assert "3051" in out, "没有 tests 标签的记录不该被当成最新测试结果"
+
+
 def test_drift_still_flags_number_outside_the_ledger_record(tmp_path, capsys):
     """放宽到"多个数字"不等于放行任意数字：没被记录过的数仍然算漂移。"""
     (tmp_path / "docs").mkdir(exist_ok=True)
