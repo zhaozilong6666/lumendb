@@ -375,6 +375,73 @@ def test_monitor_exposes_push_rejections(tmp_path):
         primary.close()
 
 
+def test_divergent_follower_truncates_only_the_diverged_tail(tmp_path):
+    """分叉自愈走"截断尾巴"而不是整库重建，且分叉数据真的被丢掉。
+
+    这是 `docs/roadmap.md` 第 4 层"仍没有分歧尾巴截断"的验收：follower
+    先追了一段后来被 leader 另一条历史覆盖的 WAL，leader 提升后写了自己的
+    版本。截断必须同时做到三件事——覆盖分叉页、丢掉本地多出来的页、把
+    复制进度对齐到新基线；只做其中两件，下一轮仍会分歧。
+    """
+    primary = _make_primary(tmp_path)
+    primary.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    for i in range(50):
+        primary.execute_one(f"INSERT INTO t VALUES ({i}, 'base')")
+    server = WALServer(primary).start()
+    follower = None
+    leader = None
+    leader_server = None
+    try:
+        follower = Replica.bootstrap_from_server(
+            server.host, server.port, tmp_path / "follower"
+        )
+        leader = Replica.bootstrap_from_server(
+            server.host, server.port, tmp_path / "leader"
+        )
+        ancestor = follower.applied_lsn
+        # follower 追上 50..59 这段"后来被覆盖"的历史。
+        for i in range(50, 60):
+            primary.execute_one(f"INSERT INTO t VALUES ({i}, 'old')")
+        follower.replicate_from_server(server.host, server.port)
+        assert follower.execute_one("SELECT COUNT(*) FROM t").rows == [(60,)]
+        server.stop()
+        primary.close()
+
+        # leader 提升后在同一区间写另一条历史：删 50..59、插 50..74。
+        leader.promote()
+        for i in range(50, 60):
+            leader.execute_one(f"DELETE FROM t WHERE id = {i}")
+        for i in range(50, 75):
+            leader.execute_one(f"INSERT INTO t VALUES ({i}, 'leader')")
+        leader.db.recovery.checkpoint()
+        assert leader.execute_one("SELECT COUNT(*) FROM t").rows == [(75,)]
+        leader_server = WALServer(leader.db).start()
+
+        dirty = follower.db.pages_dirty_since(ancestor)
+        assert dirty, "祖先之后写过的页必须能被列出来，否则截断无从点名"
+        truncated = follower._truncate_divergent_tail(
+            leader_server.host, leader_server.port, ancestor
+        )
+        assert truncated == len(dirty)
+        # 数据面：行数、内容都对上 leader，分叉版的数据一条不剩。
+        assert follower.execute_one("SELECT COUNT(*) FROM t").rows == [(75,)]
+        assert follower.execute_one(
+            "SELECT COUNT(*) FROM t WHERE v = 'leader'"
+        ).rows == [(25,)]
+        assert follower.execute_one(
+            "SELECT COUNT(*) FROM t WHERE v = 'old'"
+        ).rows == [(0,)], "分叉尾巴的内容必须被丢掉"
+    finally:
+        if leader_server is not None:
+            leader_server.stop()
+        if follower is not None:
+            follower.close()
+        if leader is not None:
+            leader.close()
+        server.stop()
+        primary.close()
+
+
 def test_diverged_follower_rebuilds_from_leader_hint(tmp_path):
     """历史分叉的 follower 收到 leader 的重建端点后自动重新基准备份并追平。"""
     primary = _make_primary(tmp_path)
@@ -781,6 +848,35 @@ def test_vote_state_term_segments_persist_and_query(tmp_path):
     assert reloaded.term_at(250) == 3
 
 
+def test_common_ancestor_returns_last_agreed_lsn_not_segment_start(tmp_path):
+    """共同祖先要落在"最后一个一致的字节"，不是任期分段的起点。
+
+    分段语义是"从 start 起任期是 T"：在 101 处分歧说明 [1, 101) 两边一致，
+    祖先应是 100。只回分段起点 1 会把 100 个字节的一致历史也当成分叉尾巴
+    重发——截断就退化成整段重放。
+    """
+    state = VoteState(tmp_path / "state.json")
+    state.record_term(1, 1)
+    state.record_term(101, 3)
+    state.observe_applied(200, term=3)
+    # leader 认为 101 起是任期 2：同一 LSN 两条历史，分叉点在 101。
+    assert state.common_ancestor([[1, 1], [101, 2]]) == 100
+    # 完全一致：整段历史都是共同的，祖先应到本地已知末尾。
+    assert state.common_ancestor([[1, 1], [101, 3]]) == 200
+    # 对方没有任何知识：不能据此断言一致，退回 None（调用方整库重建）。
+    assert state.common_ancestor([]) is None
+    assert state.common_ancestor(None) is None
+
+
+def test_common_ancestor_is_capped_by_match_lsn(tmp_path):
+    """祖先不能超过拼接点：拼接点之后的历史还没被对方确认过。"""
+    state = VoteState(tmp_path / "state.json")
+    state.record_term(1, 1)
+    state.observe_applied(500, term=1)
+    state.match_lsn = 300
+    assert state.common_ancestor([[1, 1]]) == 300
+
+
 def test_append_entries_records_exact_terms_from_entry_terms(tmp_path):
     nodes = _cluster(tmp_path)
     try:
@@ -848,6 +944,94 @@ def test_append_entries_detects_divergent_history_at_the_join_point(tmp_path):
         assert rejected["reason"].startswith("日志分歧")
         assert rejected.get("rebuild_required") is True
         assert len(applied) == 2, "分歧批次不得重放"
+    finally:
+        _stop(nodes)
+
+
+def test_append_entries_divergence_reports_common_ancestor(tmp_path):
+    """leader 带上任期分段时，分歧响应要回一个可用的共同祖先。
+
+    这是"分歧尾巴截断"的信息来源：follower 只有拿到 leader 的分段表才能
+    知道自己该回退到哪，否则只能整库重建。
+    """
+    nodes = _cluster(tmp_path)
+    try:
+        nodes[0].set_log_applier(lambda records: len(records))
+        nodes[0].state.observe_applied(100, term=3)
+        # 本节点必须有自己的任期分段，否则共同祖先无从计算（没有"我知道
+        # 的历史长什么样"这个前提），只能退回整库重建。
+        nodes[0].state.record_term(100, 3)
+        first = LogRecord(101, 7, LogType.BEGIN, b"")
+        ok = nodes[0].append_entries(
+            3,
+            "leader",
+            100,
+            3,
+            [_record_to_json(first)],
+            commit_lsn=first.lsn,
+            entry_terms=[3],
+        )
+        assert ok["ok"] is True
+        # 拼接点 = match_lsn，但 leader 声称这里的任期是 9，本地记的是 3：
+        # 同一 LSN 两条历史。leader 的分段表说 101 起才是 9 → 两边在 100
+        # 处还一致，分叉尾巴从 101 开始。
+        rejected = nodes[0].append_entries(
+            4,
+            "leader",
+            first.lsn,
+            9,
+            [],
+            leader_terms=[[1, 3], [101, 9]],
+        )
+        assert rejected["ok"] is False
+        assert rejected["rebuild_required"] is True
+        assert rejected["common_ancestor"] == 100
+        assert rejected["responder_terms"], "响应要带回本节点的分段表"
+        # leader 不带分段表（旧服务端）：只能回 None，调用方整库重建。
+        legacy = nodes[0].append_entries(4, "leader", first.lsn, 9, [])
+        assert legacy["ok"] is False
+        assert legacy["common_ancestor"] is None
+    finally:
+        _stop(nodes)
+
+
+def test_divergence_callback_gets_the_ancestor_when_it_accepts_four_args(tmp_path):
+    """重建回调的两种契约：能收第四个参数就传祖先，只收三个就照旧。
+
+    祖先决定走"截断"还是"整库重建"。回调签名不认识祖先时不能硬塞——
+    那会 TypeError 把自愈路径整个打断。
+    """
+    nodes = _cluster(tmp_path)
+    try:
+        calls: list[tuple] = []
+        nodes[0].set_log_applier(lambda records: len(records))
+        nodes[0].state.record_term(100, 3)
+        nodes[0].state.observe_applied(100, term=3)
+        nodes[0].rebuild_callback = lambda *args: calls.append(args)
+        first = LogRecord(101, 7, LogType.BEGIN, b"")
+        nodes[0].append_entries(
+            3, "leader", 100, 3, [_record_to_json(first)],
+            commit_lsn=first.lsn, entry_terms=[3],
+        )
+        nodes[0].append_entries(
+            4, "leader", first.lsn, 9, [],
+            leader_terms=[[1, 3], [101, 9]],
+            rebuild_host="127.0.0.1", rebuild_port=1234,
+        )
+        assert len(calls) == 1
+        assert calls[0] == ("127.0.0.1", 1234, first.lsn, 100)
+
+        # 三参数回调（旧契约）：祖先被吞掉，仍然被调用一次。
+        calls.clear()
+        nodes[0].rebuild_callback = (
+            lambda host, port, prev: calls.append((host, port, prev))
+        )
+        nodes[0].append_entries(
+            4, "leader", first.lsn, 9, [],
+            leader_terms=[[1, 3], [101, 9]],
+            rebuild_host="127.0.0.1", rebuild_port=1234,
+        )
+        assert calls == [("127.0.0.1", 1234, first.lsn)]
     finally:
         _stop(nodes)
 

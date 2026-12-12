@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3051 passed（默认串行模式，本机 583s）；`LUMEN_CONCURRENT_DML=1` 为
-  3046 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3056 passed（默认串行模式，本机 583s）；`LUMEN_CONCURRENT_DML=1` 为
+  3051 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -262,7 +262,12 @@ follower 分叉时经 `QuorumNode.rebuild_callback` 后台重新基准备份并
 已收敛：心跳轮检测到本节点的仲裁节点改投别人（`voted_for != 自己`）
 时旧主库立即降级，不留双主窗口；`fence_path` 在无租约时也默认把
 `assert_writable` 接进写路径，新主库提升后旧主库下一笔写即被拒。
-仍没有分歧尾巴截断（重建是唯一修复手段）和完整 commit index 协商；
+分歧尾巴截断已实现（`Replica._truncate_divergent_tail`）：leader 把任期
+分段随 `append_entries` 下发，follower 用 `VoteState.common_ancestor` 算出
+最后一个共同历史点，只把"祖先之后写过"的本地页点名要回（`snapshot_pages`
+的并集语义：变化页 ∪ 点名页）、按 leader 的总页数截短文件、进度回退到新
+基线重放重叠段；拿不到祖先（旧服务端 / 无共同知识）时仍退回整库重建，
+全量重建仍是最后兜底。仍没有完整 commit index 协商；
 重建路径已是**增量优先 + 全量回退**：`rebase_from_server` 页级增量失败
 （本地页损坏 / 主库已回收旧页）时自动 `rebuild_from_scratch` 全量重拉，
 旧数据文件改名到 `broken-<时间戳>/` 保留取证、不删除，重建后仍是只读副本。
@@ -1320,6 +1325,22 @@ DP，不能凭空冒候选。`tests/unit/test_optimizer_acceptance.py` 新增 2 
 （候选条数=源数、胜出者排第一且带 `*`、total 升序、整份 EXPLAIN 能
 `encode("cp936")`；两表连接无候选），全量 3051 例通过（582.88s）。
 `docs/portfolio.md` 里"下一步是把每个候选顺序的代价展开"的说法同步改成已完成。
+
+2026-12-12 分歧尾巴截断：此前 follower 判出历史分叉后只有"整库重建"一条
+路——哪怕只差最后几页，也要重拉整份基准备份、把旧文件改名留证。现在
+`append_entries` 的请求带 leader 的任期分段、拒绝响应带 follower 的分段表
+和 `common_ancestor`，follower 据此只回退分叉那一截：`pages_dirty_since(祖先)`
+列出本地在祖先之后写过的页（这些页的 pageLSN 在 leader 侧可能低于祖先，
+按"变化的页"永远筛不出来），`snapshot_pages` 按**并集**语义导出（变化页 ∪
+点名页），`DiskManager.truncate_to_pages` 按 leader 的总页数截短文件（分叉
+历史可能分配过 leader 从未有过的页，覆盖内容截不掉），最后进度退到新基线、
+重放一段重叠 WAL。三个约束：截断模式下允许新基线早于共同祖先（页可以领先
+于 checkpoint，进度就是要往回退，物理重放幂等）；leader 没报总页数（旧服务端）
+时宁可不截；拿不到共同祖先就退回整库重建，全量重建仍是最后兜底。回调契约
+兼容两种签名（四参数收祖先、三参数照旧），旧回调不会被 TypeError 打断自愈。
+`tests/unit/test_quorum.py` 新增 5 例（祖先落在最后一个一致字节而非分段起点、
+祖先被 match_lsn 夹住、分歧响应带回祖先与分段表、回调两种契约、端到端截断
+后分叉数据真的消失），全量 3056 例通过（582.94s）。
 
 ## 明确不做
 

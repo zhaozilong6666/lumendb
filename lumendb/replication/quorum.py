@@ -42,6 +42,22 @@ def _validate_node_id(node_id: str) -> str:
     return value
 
 
+def _term_at_in(pairs: list[tuple[int, int]], lsn: int) -> int | None:
+    """在一份 ``(start_lsn, term)`` 分段表里查 ``lsn`` 处的任期。
+
+    与 :meth:`VoteState._term_at_locked` 的语义一致，只是数据来自 peer 而不是
+    本地。``pairs`` 必须按 ``start_lsn`` 升序；表里没有覆盖到 ``lsn`` 的分段
+    时返回 ``None``（"对方对这段历史没有知识"），而不是猜一个 0。
+    """
+    found: int | None = None
+    for start_lsn, term in pairs:
+        if start_lsn <= lsn:
+            found = term
+        else:
+            break
+    return found
+
+
 def _encode_line(payload: dict[str, Any]) -> bytes:
     return (
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -201,14 +217,72 @@ class VoteState:
         ``term`` 代替：当前任期可能比该 LSN 处日志的任期新。
         """
         with self._lock:
-            value = max(0, int(lsn))
-            found: int | None = None
-            for start_lsn, term in self.log_terms:
-                if start_lsn <= value:
-                    found = int(term)
-                else:
+            return self._term_at_locked(lsn)
+
+    def _term_at_locked(self, lsn: int) -> int | None:
+        """``term_at`` 的无锁版：调用方已经持有 ``self._lock``。"""
+        value = max(0, int(lsn))
+        found: int | None = None
+        for start_lsn, term in self.log_terms:
+            if start_lsn <= value:
+                found = int(term)
+            else:
+                break
+        return found
+
+    def common_ancestor(self, other_terms: Any) -> int | None:
+        """与给定任期分段序列的**最后一个共同历史点**（LSN）。
+
+        ``other_terms`` 是 peer（典型：leader）的 ``[[start_lsn, term], ...]``
+        分段表。两边都把"同一段历史"记成"从某个 LSN 起任期是 T"，于是共同
+        祖先就是双方任期第一次出现分歧之前的那个分段起点——分叉尾巴从它之后
+        开始，把本地页回退到那个位置再按 leader 重放，就能收敛到一条历史。
+
+        **不要**拿 ``match_lsn`` 当共同祖先：拼接点不一致恰恰说明 ``match_lsn``
+        处的历史已经分叉，从那里截断等于什么都没截。返回值已被夹到
+        ``match_lsn`` 以内；返回 ``None`` 表示双方没有任何可确认的共同点
+        （例如对方完全没有这段历史的知识），调用方应退回全量重建。
+        """
+        with self._lock:
+            pairs = sorted(
+                (
+                    (max(0, int(start)), max(0, int(term)))
+                    for start, term in (other_terms or [])
+                ),
+                key=lambda pair: pair[0],
+            )
+            candidates = {0}
+            candidates.update(int(start) for start, _ in self.log_terms)
+            candidates.update(start for start, _ in pairs)
+            best: int | None = None
+            diverged_at: int | None = None
+            for lsn in sorted(candidates):
+                mine = self._term_at_locked(lsn)
+                theirs = _term_at_in(pairs, lsn)
+                if mine is None or theirs is None:
+                    # 一方对这段历史没有知识，不能据此断言"一致"。
+                    continue
+                if mine != theirs:
+                    # 分段起点有序，一旦分歧，之后的历史就是两条了。
+                    diverged_at = lsn
                     break
-            return found
+                best = lsn
+            if best is None:
+                return None
+            if diverged_at is None:
+                # 所有已知分段起点都一致：没有可定位的分叉，整段历史都可
+                # 以当成共同的。别只回到最后一个分段起点——那会把 leader
+                # 明知一致的尾巴也重发一遍。
+                return min(int(self.match_lsn), int(self.last_lsn))
+            if diverged_at > 0:
+                # 分段语义是"从 start 起任期是 T"：在 ``diverged_at`` 处
+                # 分歧，意味着 ``[best, diverged_at)`` 这一段两边其实一致。
+                # 只回 ``best``（分段起点）会把整段一致历史也当成分叉尾巴
+                # 重发；回 ``diverged_at - 1`` 才是真正"最后一个共同点"。
+                # LSN 是字节偏移、不必是记录边界——调用方只用它当页过滤
+                # 阈值和增量基准，多带一个字节最多多发一页。
+                best = max(best, diverged_at - 1)
+            return min(best, int(self.match_lsn))
 
     def record_term(self, lsn: int, term: int) -> None:
         """记录 ``lsn`` 处日志的任期（append_entries 逐条携带时精确记录）。
@@ -229,6 +303,49 @@ class VoteState:
                     return  # 不能写入比已知分段更早的任期
             self.log_terms.append([value, t])
             self.save()
+
+    def truncate_after(self, lsn: int) -> int:
+        """把本节点的日志进度**回退**到 ``lsn``，丢弃其后的任期分段。
+
+        这是"分歧尾巴截断"的状态侧动作：leader 与本节点在 ``lsn`` 之后
+        是两条不同的历史，本节点那些尾巴既不能应用也不能再上报给 leader
+        （上报会让 leader 以为它已经持有到那儿）。返回被丢弃的任期分段数。
+
+        只动复制进度（``match_lsn`` / ``last_lsn``），不动选举状态
+        （``term`` / ``voted_for``）：任期单调不减，回退日志不等于回退任期。
+
+        **调用方必须先让数据文件也回到 ``lsn``**（否则状态说 100、数据是
+        120，下一次拼接点校验会拿一段不存在的历史去比）。本项目的数据面
+        回退靠"点名要页"的增量基准备份完成，见
+        ``Replica.rebase_from_server(page_ids=...)``。
+        """
+        with self._lock:
+            value = max(0, int(lsn))
+            dropped = 0
+            kept: list[list[int]] = []
+            for start, term in self.log_terms:
+                if int(start) <= value:
+                    kept.append([int(start), int(term)])
+                else:
+                    dropped += 1
+            changed = dropped > 0
+            self.log_terms = kept
+            if self.match_lsn > value:
+                self.match_lsn = value
+                # 回退点处的任期若已知就沿用，否则清零——让下一次
+                # append_entries 走"首次接触信任 leader"的分支，而不是拿
+                # 一段被截掉的历史的任期去比对。
+                tail = self._term_at_locked(value)
+                self.match_term = int(tail) if tail is not None else 0
+                changed = True
+            if self.last_lsn > value:
+                self.last_lsn = value
+                tail = self._term_at_locked(value)
+                self.last_term = int(tail) if tail is not None else 0
+                changed = True
+            if changed:
+                self.save()
+            return dropped
 
     def observe_applied(self, lsn: int, term: int | None = None) -> None:
         """记录本节点***真正复制到***的 LSN；心跳会把它报给 leader。
@@ -410,6 +527,7 @@ class QuorumClient:
         rebuild_host: str | None = None,
         rebuild_port: int | None = None,
         rebuild_hint: bool = False,
+        leader_terms: list[Any] | None = None,
         timeout: float = 2.0,
         token: str | None = None,
     ) -> dict[str, Any]:
@@ -441,6 +559,10 @@ class QuorumClient:
         if rebuild_host:
             payload["rebuild_host"] = str(rebuild_host)
             payload["rebuild_port"] = int(rebuild_port or 0)
+        if leader_terms is not None:
+            payload["leader_terms"] = [
+                [int(start), int(term)] for start, term in leader_terms
+            ]
         if rebuild_hint:
             payload["rebuild_hint"] = True
         if token is not None:
@@ -946,6 +1068,7 @@ class QuorumNode:
         rebuild_host: str | None = None,
         rebuild_port: int | None = None,
         rebuild_hint: bool = False,
+        leader_terms: list[Any] | None = None,
     ) -> dict[str, Any]:
         """处理一批 append_entries。
 
@@ -1032,6 +1155,17 @@ class QuorumNode:
                     # 而是同一 LSN 上存在两条不同的历史。重放会把本节点
                     # 已提交的日志静默覆盖成分叉版本，唯一安全的修复是
                     # 重新基准备份。leader 端据此跳过该 peer 的推进。
+                    # 把自己的任期分段一起发回去：follower 只有拿到两边
+                    # 的分段表才能算出共同祖先，从而只回退"分叉的那一截"。
+                    # 没有它就只能整库重做基准备份。
+                    # leader 把它的任期分段一起发过来时，先算共同祖先：
+                    # 分叉只发生在祖先之后，把本地回退到那里再按 leader
+                    # 覆盖，就不必整库重做基准备份。
+                    ancestor = (
+                        self.state.common_ancestor(leader_terms)
+                        if leader_terms
+                        else None
+                    )
                     divergence = self._append_rejection(
                         (
                             f"日志分歧: lsn={previous} 本地任期 "
@@ -1039,6 +1173,13 @@ class QuorumNode:
                         ),
                         term=self.state.term,
                         rebuild_required=True,
+                        extra={
+                            "responder_terms": [
+                                [int(start), int(term)]
+                                for start, term in self.state.log_terms
+                            ],
+                            "common_ancestor": ancestor,
+                        },
                     )
                 applier = self._log_applier
                 if divergence is None and entries and applier is None:
@@ -1050,12 +1191,30 @@ class QuorumNode:
                 # 返回响应前触发；回调要自己去重并异步执行。
                 callback = self.rebuild_callback
                 if callback is not None and rebuild_host:
+                    ancestor = divergence.get("common_ancestor")
                     try:
-                        callback(
-                            str(rebuild_host),
-                            int(rebuild_port or 0),
-                            previous,
-                        )
+                        if ancestor is None:
+                            callback(
+                                str(rebuild_host),
+                                int(rebuild_port or 0),
+                                previous,
+                            )
+                        else:
+                            # 四参数形式：多带一个共同祖先，回调据此只截断
+                            # 分叉尾巴。旧回调（三参数）退回整库重建。
+                            try:
+                                callback(
+                                    str(rebuild_host),
+                                    int(rebuild_port or 0),
+                                    previous,
+                                    int(ancestor),
+                                )
+                            except TypeError:
+                                callback(
+                                    str(rebuild_host),
+                                    int(rebuild_port or 0),
+                                    previous,
+                                )
                     except Exception:  # noqa: BLE001 - 回调异常不能吞掉拒绝响应
                         _log.exception("append_entries 分叉重建回调抛出异常")
                 return divergence
@@ -1125,6 +1284,7 @@ class QuorumNode:
         *,
         term: int | None = None,
         rebuild_required: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             response: dict[str, Any] = {
@@ -1137,6 +1297,8 @@ class QuorumNode:
             }
             if rebuild_required:
                 response["rebuild_required"] = True
+            if extra:
+                response.update(extra)
             return response
 
     def _rebuild_required_response(
@@ -1599,6 +1761,7 @@ class QuorumNode:
                     rebuild_host=request.get("rebuild_host"),
                     rebuild_port=request.get("rebuild_port"),
                     rebuild_hint=bool(request.get("rebuild_hint")),
+                    leader_terms=request.get("leader_terms"),
                 )
             else:
                 conn.sendall(

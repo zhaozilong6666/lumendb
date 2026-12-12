@@ -818,11 +818,22 @@ class Replica:
             # 基准备份端点自动重建自己（后台执行、去重）。
             quorum.rebuild_callback = self._schedule_rebuild
 
-    def _schedule_rebuild(self, host: str, port: int, prev_lsn: int) -> None:
-        """拼接点分叉后的自愈：从 leader 重新基准备份（后台线程，去重）。
+    def _schedule_rebuild(
+        self,
+        host: str,
+        port: int,
+        prev_lsn: int,
+        ancestor_lsn: int | None = None,
+    ) -> None:
+        """拼接点分叉后的自愈：先试"分歧尾巴截断"，失败再整库重建。
 
         由 ``QuorumNode.append_entries`` 的分叉分支回调；重建期间在途的
         apply 会因锁竞争而排队，leader 侧短暂超时后下一轮心跳会重试。
+
+        ``ancestor_lsn`` 是双方任期分段算出的共同祖先（可能为 ``None``：
+        leader 没带任期表，或双方没有可确认的共同点）。有它就走
+        :meth:`_truncate_divergent_tail`——只回退祖先之后那一截；没有就
+        退回原来的整库基准备份。三参数调用仍然可用（旧回调契约）。
         """
         # 已提升（可写）的节点绝不能被"重建"覆盖数据目录：重建会关闭并
         # 重开句柄、用 leader 的基准备份替换数据文件，而本地可能已经有
@@ -842,20 +853,42 @@ class Replica:
 
         def _rebuild() -> None:
             try:
-                _log.warning(
-                    "检测到历史分叉（lsn=%s），从 %s:%s 重新基准备份",
-                    prev_lsn, host, port,
+                ancestor = (
+                    int(ancestor_lsn)
+                    if ancestor_lsn is not None and int(ancestor_lsn) >= 0
+                    else None
                 )
-                try:
-                    self.rebase_from_server(
-                        host, int(port), token=self.rebuild_token
+                mode = "truncate" if ancestor is not None else "rebase"
+                if ancestor is not None:
+                    _log.warning(
+                        "检测到历史分叉（lsn=%s，共同祖先 lsn=%s），"
+                        "从 %s:%s 截断分叉尾巴",
+                        prev_lsn, ancestor, host, port,
                     )
+                else:
+                    _log.warning(
+                        "检测到历史分叉（lsn=%s，无共同祖先），"
+                        "从 %s:%s 重新基准备份",
+                        prev_lsn, host, port,
+                    )
+                truncated_pages = 0
+                try:
+                    if ancestor is not None:
+                        truncated_pages = self._truncate_divergent_tail(
+                            host, int(port), ancestor
+                        )
+                    else:
+                        self.rebase_from_server(
+                            host, int(port), token=self.rebuild_token
+                        )
                 except Exception as exc:  # noqa: BLE001 - 增量重建失败才回退
                     # 页级增量在"本地文件损坏 / 主库已回收旧页"时无法完成，
                     # 此时只剩全量重建一条路。全量重建会保留旧文件取证明。
                     _log.warning(
                         "增量重建失败（%s），回退到全量重建", exc
                     )
+                    mode = "scratch"
+                    truncated_pages = 0
                     self.rebuild_from_scratch(
                         host, int(port), token=self.rebuild_token
                     )
@@ -867,16 +900,23 @@ class Replica:
                 )
                 if reset is not None:
                     # 旧历史的 match/任期分段全部作废，否则 leader 下一轮
-                    # 推送会按旧位置发，永远 prefix_mismatch。
+                    # 推送会按旧位置发，永远 prefix_mismatch。截断模式下
+                    # 数据虽然已经换成 leader 在 checkpoint 处的镜像，但
+                    # 那段历史原本是"分叉版"，任期分段同样不能再信。
                     reset(applied)
                 self.last_rebuild = {
                     "host": host,
                     "port": int(port),
                     "prev_lsn": int(prev_lsn),
                     "applied_lsn": applied,
+                    "mode": mode,
+                    "ancestor_lsn": ancestor,
+                    "truncated_pages": int(truncated_pages),
                 }
                 self.last_rebuild_error = None
-                _log.info("分叉重建完成，新基线 lsn=%s", applied)
+                _log.info(
+                    "分叉修复完成（mode=%s），新基线 lsn=%s", mode, applied
+                )
             except Exception as exc:  # noqa: BLE001 - 重建失败不能打死后台线程
                 _log.exception("分叉重建失败: %s", exc)
                 self.last_rebuild_error = str(exc)
@@ -887,6 +927,50 @@ class Replica:
         threading.Thread(
             target=_rebuild, name="lumendb-replica-rebuild", daemon=True
         ).start()
+
+    def _truncate_divergent_tail(
+        self, host: str, port: int, ancestor_lsn: int
+    ) -> int:
+        """把本地分叉尾巴回退到共同祖先，返回被覆盖的本地页数。
+
+        这是"分歧尾巴截断"的落地：不再整库重做基准备份，而是
+
+        1. 在关闭句柄**之前**，用 :meth:`Database.pages_dirty_since` 找出
+           本地所有 ``pageLSN > ancestor_lsn`` 的页——它们在祖先之后被写过，
+           内容可能是 leader 没有的分叉版本；
+        2. 点名让 leader 把这些页的**当前内容**发回来（增量基准备份的并集
+           语义：leader 自己变过的页也照发），并按 leader 的总页数把本地
+           文件截短（分叉历史可能分配过 leader 从未有过的页）；
+        3. 换文件、重开句柄，复制进度由调用方用 ``truncate_after`` 对齐。
+
+        为什么必须点名：leader 侧那些页的 ``pageLSN`` 可能**低于**祖先
+        （它很久没动过），按"pageLSN > base_lsn"筛根本筛不出来，副本就会
+        把自己的分叉内容原地留着——重建白做，下一轮照样分歧。
+
+        代价是传回本地脏页的数量（通常远小于整库），换来的是不必重拉整份
+        基准备份、也不必把旧文件改名留证。
+        """
+        with self._lock:
+            db = getattr(self, "db", None)
+            dirty: list[int] = []
+            if db is not None:
+                try:
+                    dirty = db.pages_dirty_since(ancestor_lsn)
+                except Exception:  # noqa: BLE001 - 点名失败就退回整库增量
+                    _log.warning(
+                        "无法列出祖先之后写过的页，退回按 pageLSN 增量重建",
+                        exc_info=True,
+                    )
+                    dirty = []
+            self.rebase_from_server(
+                host,
+                int(port),
+                token=self.rebuild_token,
+                page_ids=dirty or None,
+                truncate_to_leader=True,
+                since_lsn=int(ancestor_lsn),
+            )
+            return len(dirty)
 
     def push_entries_to_peers(
         self,
@@ -985,6 +1069,9 @@ class Replica:
                     entry_terms=entry_terms,
                     rebuild_host=rebuild_from[0] if rebuild_from else None,
                     rebuild_port=rebuild_from[1] if rebuild_from else None,
+                    # 带上自己的任期分段：follower 判出分歧时据此求共同
+                    # 祖先，只回退分叉的那一截，而不是整库重建。
+                    leader_terms=list(node.state.log_terms),
                     timeout=node.timeout,
                     token=node.token,
                 )
@@ -1169,6 +1256,9 @@ class Replica:
         ssl_context: ssl.SSLContext | None = None,
         server_hostname: str | None = None,
         replica_id: str | None = None,
+        page_ids: list[int] | None = None,
+        truncate_to_leader: bool = False,
+        since_lsn: int | None = None,
     ) -> int:
         """用主库的页级增量备份重建数据文件，并返回新的基础 LSN。
 
@@ -1176,6 +1266,19 @@ class Replica:
         pageLSN 大于本地 ``applied_lsn`` 的页，副本关掉只读句柄、逐页写回
         数据文件、重新打开，再从新的 checkpoint 继续追 WAL。比全量基准备份
         少传大量未变化页；如果本地文件损坏，仍应重新 bootstrap。
+
+        ``page_ids`` / ``truncate_to_leader`` 是**分歧尾巴截断**用的两个
+        开关，配合 :meth:`Replica._truncate_divergent_tail`：
+
+        * ``page_ids``：点名让 leader 把这些页的当前内容发回来（并集语义，
+          leader 自己变过的页仍然会发）；
+        * ``truncate_to_leader``：按 leader 报的总页数把本地文件截短。分叉
+          历史可能给副本分配过 leader 从未有过的页，覆盖内容截不掉它们。
+
+        ``since_lsn`` 覆盖增量基准备份的比对基准（默认 ``applied_lsn``）。
+        分叉截断必须传**共同祖先**：拿 ``applied_lsn`` 当基准会把 leader
+        在祖先之后写的页判成"副本已有"，于是分叉内容原地留着，重建等于
+        白做。
         """
         with self._lock:
             from .wal_stream import WALClient
@@ -1198,16 +1301,35 @@ class Replica:
                     ssl_context=ssl_context, server_hostname=server_hostname,
                     replica_id=replica_id,
                 )
-                checkpoint_lsn, _count = client.incremental_to(
-                    temp, self._applied_lsn
+                base = (
+                    int(since_lsn)
+                    if since_lsn is not None
+                    else int(self._applied_lsn)
                 )
-                if checkpoint_lsn < self._applied_lsn:
-                    raise StorageError(
-                        "主库 checkpoint 落后于副本 applied_lsn",
-                        detail=(
-                            f"checkpoint={checkpoint_lsn} "
-                            f"applied={self._applied_lsn}"
-                        ),
+                checkpoint_lsn, _count = client.incremental_to(
+                    temp, base, page_ids=page_ids
+                )
+                if checkpoint_lsn < base:
+                    if since_lsn is None:
+                        # 常规增量重建：新基线比本地进度还旧说明主库状态
+                        # 不对（页会比副本还旧），不能换文件。
+                        raise StorageError(
+                            "主库 checkpoint 落后于副本请求的基准 LSN",
+                            detail=(
+                                f"checkpoint={checkpoint_lsn} base={base} "
+                                f"applied={self._applied_lsn}"
+                            ),
+                        )
+                    # 分歧尾巴截断：base 是共同祖先，leader 的 checkpoint
+                    # 落在它之前是正常的——页可以领先于 checkpoint 这个
+                    # "持久化点"。此时进度就是要往回退：副本会从
+                    # checkpoint+1 起重放一段已经见过的 WAL，物理重放是
+                    # 幂等的（页镜像/页更新都是绝对值），只多跑几轮。
+                    _log.info(
+                        "分歧截断：新基线 lsn=%s 早于共同祖先 %s，"
+                        "进度回退并重放重叠段",
+                        checkpoint_lsn,
+                        base,
                     )
                 data_path = self.path / "lumendb.data"
                 staged_path = self.path / "lumendb.data.rebase.tmp"
@@ -1218,6 +1340,16 @@ class Replica:
                     for path in sorted(temp.glob("*.page")):
                         page_id = int(path.stem)
                         disk.write_page_bytes(page_id, path.read_bytes())
+                    if truncate_to_leader:
+                        # 分叉尾巴截断：分叉历史可能给副本分配过 leader 从未
+                        # 有过的页，覆盖页内容截不掉它们，必须按 leader 的
+                        # 总页数把文件截短。leader 没报页数（旧服务端）时
+                        # 宁可不动——截错了会丢数据。
+                        leader_pages = getattr(
+                            client, "last_incremental_num_pages", None
+                        )
+                        if leader_pages is not None:
+                            disk.truncate_to_pages(int(leader_pages))
                     disk.sync()
                 finally:
                     disk.close()

@@ -17,7 +17,7 @@ from collections import deque
 from dataclasses import fields, is_dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from ..catalog.catalog import Catalog
 from ..storage.commit_ledger import format_commit_time
@@ -33,6 +33,7 @@ from ..errors import (
     BinderError,
     CatalogError,
     NotSupportedError,
+    PageNotFoundError,
     SerializationError,
     StorageError,
     TransactionError,
@@ -1611,18 +1612,59 @@ class Database:
             self.disk.copy_to(target)
             return self.disk.meta.checkpoint_lsn
 
+    def pages_dirty_since(self, since_lsn: int) -> list[int]:
+        """列出本地 ``pageLSN > since_lsn`` 的页号（升序）。
+
+        分叉尾巴截断用：副本自己要回退到共同祖先 ``since_lsn``，那么本地
+        所有"在那之后被写过"的页都可能装着 leader 没有的分叉内容，必须
+        点名让 leader 把它们（leader 版本）发回来。只读元数据页 0 不算
+        ——它由增量备份无条件携带。
+
+        只读文件头，不碰 Buffer Pool：调用方在关闭句柄后用它点名。
+        """
+        value = max(0, int(since_lsn))
+        dirty: list[int] = []
+        for page_id in range(1, self.disk.num_pages):
+            try:
+                data = self.disk.read_page(page_id)
+            except PageNotFoundError:
+                break
+            page_lsn = int.from_bytes(data[24:32], "little")
+            if page_lsn > value:
+                dirty.append(page_id)
+        return dirty
+
     def snapshot_pages(
-        self, base_lsn: int, target_dir: str | Path
+        self,
+        base_lsn: int,
+        target_dir: str | Path,
+        *,
+        page_ids: Sequence[int] | None = None,
     ) -> tuple[int, int]:
         """导出页级增量基准备份：只写 pageLSN > base_lsn 的页。
 
         返回 ``(checkpoint_lsn, page_count)``。页 0 总是包含，因为元数据页
         保存文件头、checkpoint LSN 和目录指针。调用方在拿到页文件后自行
         传输；写锁只覆盖 checkpoint 和页扫描，不覆盖网络发送。
+
+        ``page_ids`` 是**点名要页**：分叉尾巴截断时，副本本地可能写过
+        leader 从未碰过的页，那些页的 pageLSN 在 leader 侧不高于 base_lsn，
+        按"变化的页"筛是筛不出来的。点名模式导出的页集合是**并集**：
+
+        * ``pageLSN > base_lsn`` 的页（leader 自己也变过的，必须发）；
+        * 被点名的页，**无条件**发（要的就是"leader 现在认为这页是什么样"，
+          哪怕它很旧甚至已经空闲）。
+
+        只取其一都不对：只发变化页会让副本保留自己的分叉页，只发点名页
+        会丢掉 leader 在共同祖先之后的新写入。副本按自己的页表点名，
+        leader 的文件可能更短，不存在的页号静默跳过（副本会自行截断）。
         """
         target = Path(target_dir)
         target.mkdir(parents=True, exist_ok=True)
         base_lsn = max(0, int(base_lsn))
+        wanted: set[int] | None = None
+        if page_ids is not None:
+            wanted = {max(0, int(pid)) for pid in page_ids}
         with self._write_lock:
             if self.txns.active_xids:
                 raise TransactionError(
@@ -1633,12 +1675,17 @@ class Database:
             self._commits_since_checkpoint = 0
             checkpoint_lsn = self.disk.meta.checkpoint_lsn
             count = 0
-            for page_id in range(self.disk.num_pages):
+            num_pages = self.disk.num_pages
+            for page_id in range(num_pages):
                 data = self.disk.read_page(page_id)
                 page_lsn = int.from_bytes(data[24:32], "little")
-                if page_id == 0 or page_lsn > base_lsn:
-                    (target / f"{page_id:08d}.page").write_bytes(data)
-                    count += 1
+                if wanted is not None:
+                    if page_id != 0 and page_lsn <= base_lsn and page_id not in wanted:
+                        continue
+                elif page_id != 0 and page_lsn <= base_lsn:
+                    continue
+                (target / f"{page_id:08d}.page").write_bytes(data)
+                count += 1
         return checkpoint_lsn, count
 
     def _maybe_checkpoint(self) -> None:

@@ -640,7 +640,10 @@ Raft 的 `(last_term, last_lsn)` 字典序拒绝落后候选（同 LSN 但最后
 以及 prefix-checked `append_entries`；提升后的心跳循环每轮自动追推多批
 entries，拼接点任期分歧与 WAL 缺口都会触发自动重建（leader 侧还会主动
 下发 `rebuild_hint`），逐条任期由 `VoteState.log_terms` 按 LSN 分段持久化；
-没有分歧尾巴截断（重建替代）和完整 commit index，也不能单独处理
+分歧尾巴现在按共同祖先截断（`VoteState.common_ancestor` +
+`Replica._truncate_divergent_tail`：只回拉祖先之后写过的页、按 leader 总页数
+截短文件、进度退到新基线重放重叠段），拿不到祖先才退回整库重建；
+仍没有完整 commit index，也不能单独处理
 “主库还活着但网络分区”的脑裂；提升后仍依赖共享 fence 挡住旧主库。
 
 **写租约 MVP**：`Lease(path, node_id, ttl=...)` 把持有者、任期和到期时间
@@ -747,8 +750,9 @@ MVP（`QuorumClient` / `QuorumNode`，`prev_lsn/prev_term` 前缀检查，entrie
 `max_batches_per_round` 批（默认 10），且推送前先过
 `db.assert_writable()`。逐条日志的 per-entry term 已做
 （`VoteState.log_terms` 按 LSN 分段持久化，拼接点任期分歧拒绝并要求重建，
-leader 还主动下发 `rebuild_hint` 处理 WAL 缺口）。但仍有分歧尾巴截断/回填，
-也没有完整的 commit index 协商。长期失联的旧
+leader 还主动下发 `rebuild_hint` 处理 WAL 缺口）。分歧尾巴已能按共同祖先
+截断（只回拉祖先之后写过的页，不再整库重建），但还没有日志回填，也没有
+完整的 commit index 协商。长期失联的旧
 leader 复辟后仍可能写进一些“多数派没收到”的记录（共享 fence + 租约负责
 挡住这类写入）。当前的 `(last_term, last_lsn)` 投票只能防止“同 LSN 但更旧
 任期”的候选直接当选，`last_term` 来自 `observe_applied` 上报时携带的任期，
@@ -773,8 +777,8 @@ leader 复辟后仍可能写进一些“多数派没收到”的记录（共享 
   写租约、heartbeat RPC 和多数派续租，并有轻量版提交水位（`quorum_commit_lsn`）
   挡住"提升落后副本"，可选开同步复制（多数派追上才回 COMMIT，超时给 `40003`
   结果未知）；已有 prefix-checked `append_entries`、逐条 per-entry term 与
-  gap→rebuild 自动闭环，提升后的心跳循环可每轮推一批 entries，但仍缺分歧
-  尾巴截断和完整 commit index，网络分区时仍可能双写。fencing 依赖共享
+  gap→rebuild 自动闭环，提升后的心跳循环可每轮推一批 entries，分歧尾巴能按
+  共同祖先截断，但仍缺完整 commit index，网络分区时仍可能双写。fencing 依赖共享
   marker 和租约文件（重启双写防护：`fence_path`/`lease_path` 打开即检）；
   客户端重定向已做 MVP；
 - 复制连接支持可选共享 token 校验和可选 TLS；服务端把 `SSLContext.verify_mode`

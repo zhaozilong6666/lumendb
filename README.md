@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3051 个自动化测试**（`python -m pytest tests -q`，本机实测 583 秒；CI 上 Ubuntu 明显更快，
+- **3056 个自动化测试**（`python -m pytest tests -q`，本机实测 583 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
@@ -368,7 +368,7 @@ CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 - [x] 逐条任期与拼接点校验：`VoteState.log_terms` 按 LSN 持久化任期分段，`append_entries(entry_terms=...)` 重放后逐条落段，拼接点 `(prev_lsn, prev_term)` 分歧拒绝并要求重建
 - [x] 分叉/缺口自动重建：leader 下发 `rebuild_from` 端点，follower 后台重新基准备份并对齐进度；提升后空 WAL 的缺口由 leader 主动发 `rebuild_hint`（`test_lagging_follower_gap_triggers_auto_rebuild`）
 - [x] 重启双写防护：`Database(fence_path=/lease_path=)` 打开即检共享 marker 并持续接进写路径，堵住"旧主库崩溃重启后双写"
-- [x] 完整 commit index 协商与分歧尾巴截断：分歧尾巴采用「重建替代截断」（更保守、无截断误删窗口）；commit index 由 leader 按多数派 `match_lsn` 算出 `verified_commit_lsn` 自证，同步屏障/提升闸门只信它，follower 侧口头 `commit_lsn` 属标准 Raft 行为、不做 match 表广播（见 [`docs/replication-commit-index.md`](docs/replication-commit-index.md)）
+- [x] 完整 commit index 协商与分歧尾巴截断：分歧尾巴按共同祖先精确截断（`VoteState.common_ancestor` 算最后一致 LSN，`Replica._truncate_divergent_tail` 只回拉祖先之后写过的页并按 leader 总页数截短文件；拿不到祖先时退回整库重建）；commit index 由 leader 按多数派 `match_lsn` 算出 `verified_commit_lsn` 自证，同步屏障/提升闸门只信它，follower 侧口头 `commit_lsn` 属标准 Raft 行为、不做 match 表广播（见 [`docs/replication-commit-index.md`](docs/replication-commit-index.md)）
 - [x] 同步复制（可选）：`sync_replication=True` 时 COMMIT 要等多数派水位追平，超时给 `40003`（结果未知、不回滚），只读事务不受影响
 - [x] 复制流二进制记录帧：WAL 记录走 `B` + 23 B 定长头 + 原始 payload，8,124 条记录的流体积 1,634,288 B → 863,144 B（1.89x，省 47.2%）；非记录消息仍是 JSON 行，按首字节分派，老客户端不受影响，默认关闭
 - [x] 副本跟随读等待：`Replica.wait_until(lsn, host, port, timeout)` 阻塞到副本应用目标 LSN，用于"写入后重定向到副本"时避免读到旧前缀

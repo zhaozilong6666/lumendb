@@ -7,7 +7,7 @@
 已有 prefix-checked `append_entries` MVP 和 leader 侧
 `Replica.push_entries_to_peers()`（先跑一轮心跳拿 peer 前缀，再推下一批）；
 `promote_with_quorum` 的心跳循环会把后者作为 push callback，每轮推一批。但它还
-**没有 Raft 级日志协商**：没有分歧尾巴截断、逐条 per-entry term，也没有完整
+**没有 Raft 级日志协商**：分歧尾巴能按共同祖先截断，但没有日志回填、没有完整
 commit index 协商。它适合“单写者 + 一个共享目录（fence/租约文件）”的部署，
 不适合跨公网、跨不可靠文件系统的多写场景。
 
@@ -352,7 +352,7 @@ VACUUM t RETAIN INTERVAL '1 hour';   -- 只对这次 VACUUM 生效
 
 | 限制 | 影响 | 缓解 |
 |---|---|---|
-| 日志协商只有 MVP | `append_entries` 能做前缀检查并重放连续条目，`push_entries_to_peers` 可显式推一批，提升后的心跳循环也会自动推；逐条任期已持久化（`VoteState.log_terms`）、拼接点任期分歧与 WAL 缺口都会触发自动重建；但不截断分歧尾巴、没有完整 commit index；长期失联的旧 leader 复辟后仍可能写入"多数派没有"的记录 | 共享 fence + 租约；不要让旧主库重新可写 |
+| 日志协商只有 MVP | `append_entries` 能做前缀检查并重放连续条目，`push_entries_to_peers` 可显式推一批，提升后的心跳循环也会自动推；逐条任期已持久化（`VoteState.log_terms`）、拼接点任期分歧与 WAL 缺口都会触发自愈，分歧尾巴按共同祖先截断（拿不到祖先才整库重建）；但没有完整 commit index；长期失联的旧 leader 复辟后仍可能写入"多数派没有"的记录 | 共享 fence + 租约；不要让旧主库重新可写 |
 | 写并发度为 1 | 写事务串行；读不受影响 | 需要更高写并发要接行级锁（见 `architecture.md` §2.5） |
 | 提升会丢掉主库未发送的尾段 | 未同步复制的写入可能丢失 | 开 `sync_replication`，或提升前确认 `lag_lsn == 0` |
 | 租约用墙钟 | 时钟漂移缩小安全窗口 | 强制 NTP，偏移 < `ttl/3` |

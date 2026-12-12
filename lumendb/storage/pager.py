@@ -738,6 +738,26 @@ class DiskManager:
             _fault_check("disk.sync")
             os.fsync(self._fh.fileno())
 
+    def truncate_to_pages(self, num_pages: int) -> int:
+        """把数据文件截短到 ``num_pages`` 页，返回截掉的页数。
+
+        只用于"分歧尾巴截断"：副本的分叉历史可能分配过 leader 从未有过
+        的页，覆盖页内容截不掉它们，必须把文件本身截短。调用方负责保证
+        没有并发读写，并且**先**把要保留的页都写好再截。
+        """
+        target = max(1, int(num_pages))
+        with self._io_lock:
+            current = self.num_pages
+            if target >= current:
+                return 0
+            self._fh.truncate(target * PAGE_SIZE)
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            if self._meta.next_page_id > target:
+                self._meta.next_page_id = target
+                self._persist_meta()
+            return current - target
+
     def snapshot_bytes(self) -> bytes:
         """读取当前数据文件的完整快照。
 

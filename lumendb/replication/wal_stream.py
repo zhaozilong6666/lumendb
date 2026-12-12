@@ -34,7 +34,7 @@ import tempfile
 import threading
 import zlib
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Sequence
 
 from ..errors import RedirectError, StorageError, TransactionError
 from itertools import islice
@@ -608,9 +608,32 @@ class WALServer:
                 pass
 
     def _handle_incremental(self, conn: socket.socket, request: dict) -> None:
-        """页级增量基准备份：只传 pageLSN > base_lsn 的页。"""
+        """页级增量基准备份：只传 pageLSN > base_lsn 的页。
+
+        请求可以带 ``page_ids`` 点名要页（分叉截断用）：副本本地写过、
+        leader 从未碰过的页按"变化"是筛不出来的，必须由副本点名。
+        """
         compress = bool(request.get("compress"))
         base_lsn = max(0, int(request.get("base_lsn", 0)))
+        raw_ids = request.get("page_ids")
+        page_ids = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list):
+                _send_line(
+                    conn,
+                    {"type": "error", "message": "page_ids 必须是数组"},
+                    compress=compress,
+                )
+                return
+            try:
+                page_ids = [int(pid) for pid in raw_ids]
+            except (TypeError, ValueError):
+                _send_line(
+                    conn,
+                    {"type": "error", "message": "page_ids 必须是整数数组"},
+                    compress=compress,
+                )
+                return
         fd, temp_name = tempfile.mkstemp(prefix="lumendb-pages-", suffix="")
         os.close(fd)
         try:
@@ -622,7 +645,7 @@ class WALServer:
         try:
             try:
                 checkpoint_lsn, count = self.primary.snapshot_pages(
-                    base_lsn, temp_dir
+                    base_lsn, temp_dir, page_ids=page_ids
                 )
             except TransactionError as exc:
                 _send_line(conn, {"type": "error", "message": str(exc)}, compress=compress)
@@ -633,6 +656,10 @@ class WALServer:
                     "type": "incremental_begin",
                     "checkpoint_lsn": checkpoint_lsn,
                     "page_count": count,
+                    # leader 数据文件的总页数。副本在"分歧尾巴截断"时要按
+                    # 这个数把本地文件截短：分叉历史可能给副本分配过
+                    # leader 从未有过的页，光覆盖页内容截不掉它们。
+                    "num_pages": int(self.primary.disk.num_pages),
                 },
                 compress=compress,
             )
@@ -831,6 +858,9 @@ class WALClient:
         self._sock: socket.socket | None = None
         self._io_lock = threading.RLock()
         self.redirects = 0
+        #: 最近一次 ``incremental_to`` 里 leader 报的总页数（None 表示旧
+        #: 服务端没带这个字段）。分叉截断用它把本地文件截短。
+        self.last_incremental_num_pages: int | None = None
 
     def close(self) -> None:
         """关闭 keepalive 连接（普通模式没有长连接，调用无副作用）。"""
@@ -963,25 +993,43 @@ class WALClient:
             raise
 
     def incremental_to(
-        self, target_dir: str | Path, base_lsn: int
+        self,
+        target_dir: str | Path,
+        base_lsn: int,
+        *,
+        page_ids: Sequence[int] | None = None,
     ) -> tuple[int, int]:
         """接收页级增量备份，返回 ``(checkpoint_lsn, page_count)``。
 
         只写回传输来的页文件；调用方负责在副本数据库关闭时把它们落回
         数据文件，然后重新打开数据库。
+
+        ``page_ids`` 让主库**点名**发送这些页（分叉截断用）：本地写过而
+        主库从未碰过的页，靠"pageLSN > base_lsn"永远筛不出来。
         """
         target = Path(target_dir)
         target.mkdir(parents=True, exist_ok=True)
         checkpoint_lsn = None
         expected_count = None
         page_count = 0
+        num_pages = None
         ledger = bytearray()
-        for data in self._request(
-            {"type": "incremental", "base_lsn": int(base_lsn)}
-        ):
+        request: dict[str, Any] = {
+            "type": "incremental",
+            "base_lsn": int(base_lsn),
+        }
+        if page_ids is not None:
+            request["page_ids"] = [int(pid) for pid in page_ids]
+        for data in self._request(request):
             if data.get("type") == "incremental_begin":
                 checkpoint_lsn = int(data["checkpoint_lsn"])
                 expected_count = int(data.get("page_count", 0))
+                raw_pages = data.get("num_pages")
+                if raw_pages is not None:
+                    try:
+                        num_pages = max(1, int(raw_pages))
+                    except (TypeError, ValueError):
+                        num_pages = None
             elif data.get("type") == "page":
                 page_id = int(data["page_id"])
                 page_bytes = _decode_blob(data, what=f"增量页 {page_id}")
@@ -1011,6 +1059,9 @@ class WALClient:
             # 页文件由调用方在关闭数据库后落回数据文件；账本必须先就位，
             # 这样重开后的 AS OF 与 SHOW COMMIT LOG 立即覆盖新 checkpoint。
             self._install_ledger(target, bytes(ledger))
+        if num_pages is not None:
+            # 交给调用方：它决定要不要按这个页数把本地文件截短。
+            self.last_incremental_num_pages = num_pages
         return checkpoint_lsn, page_count
 
     def backup(self) -> tuple[bytes, int]:
