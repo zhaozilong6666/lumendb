@@ -505,6 +505,72 @@ def test_drift_still_flags_number_outside_the_ledger_record(tmp_path, capsys):
     assert not any("3034" in line or "3029" in line for line in listed), out
 
 
+def test_drift_ignores_historical_numbers_outside_the_baseline(tmp_path, capsys):
+    """变更日志里的旧测试数不是漂移——那是当时的事实。
+
+    `docs/roadmap.md` 的"当前基线"只占开头一节，后面几万字的变更日志记着
+    每一轮跑完的数字。整份文件一起扫，等于要求每次跑测试都回去把历史记录
+    改一遍，否则 `drift` 返回 1 直接挡住门禁；早先只有三两个变更条目时没人
+    在意，攒到几十条之后每次都会被判红。
+    """
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "roadmap.md").write_text(
+        "# 路线图\n"
+        "\n"
+        "## 当前基线\n"
+        "- 全量测试：3044 passed（串行）；并发 3039 passed + 5 skipped。\n"
+        "\n"
+        "## 分层路线\n"
+        "\n"
+        "2026-12-11 某轮收尾：现在串行 3038 passed、并发 3033 passed。\n",
+        encoding="utf-8",
+    )
+    ledger = Ledger(tmp_path / "ledger.jsonl", root=tmp_path)
+    ledger.append(
+        _fact(
+            "t1",
+            "全量测试 3044 passed（串行）；并发 3039 passed + 5 skipped",
+            tags=["tests"],
+            created="2026-12-12T10:00:00+08:00",
+        )
+    )
+
+    from tools.project_memory import main
+
+    assert main(["--ledger", str(ledger.path), "--root", str(tmp_path), "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "3038" not in out and "3033" not in out, out
+
+
+def test_drift_still_flags_a_stale_number_inside_the_baseline(tmp_path, capsys):
+    """只扫基线不等于不扫：基线里写错数仍然要被揪出来。"""
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "roadmap.md").write_text(
+        "# 路线图\n"
+        "\n"
+        "## 当前基线\n"
+        "- 全量测试：3038 passed（串行）。\n"
+        "\n"
+        "## 分层路线\n"
+        "\n"
+        "2026-12-11 现在串行 3038 passed。\n",
+        encoding="utf-8",
+    )
+    ledger = Ledger(tmp_path / "ledger.jsonl", root=tmp_path)
+    ledger.append(
+        _fact("t1", "全量测试 3044 passed", tags=["tests"],
+              created="2026-12-12T10:00:00+08:00")
+    )
+
+    from tools.project_memory import main
+
+    assert main(["--ledger", str(ledger.path), "--root", str(tmp_path), "drift"]) == 1
+    out = capsys.readouterr().out
+    listed = [line for line in out.splitlines() if line.startswith("  ")]
+    assert len(listed) == 1, out
+    assert "roadmap.md:4" in listed[0], out
+
+
 def test_plan_command_orders_p0_to_p3(tmp_path, capsys):
     (tmp_path / "README.md").write_text(
         "## 路线图\n- [ ] 分歧尾巴截断\n", encoding="utf-8"

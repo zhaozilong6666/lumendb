@@ -1143,6 +1143,33 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
     return 0
 
 
+_BASELINE_HEADING = "## 当前基线"
+
+
+def _baseline_lines(path: Path) -> list[tuple[int, str]]:
+    """只取"当前基线"这一节的行；没有这一节就退回整份文件。
+
+    变更日志（``docs/roadmap.md`` 里 ``## 明确不做`` 之前那一大段）记的是
+    **当时**的测试数，本来就该停在历史上。整份文件一起扫，等于要求每次跑完
+    测试都把过去所有记录改一遍，否则门禁红——那是让文档迁就检查器。
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if line.strip() == _BASELINE_HEADING:
+            start = index + 1
+            break
+    if start is None:
+        return list(enumerate(lines, 1))
+    end = len(lines)
+    for index in range(start, len(lines)):
+        stripped = lines[index].lstrip()
+        if stripped.startswith("## ") or stripped.startswith("# "):
+            end = index
+            break
+    return [(index + 1, lines[index]) for index in range(start, end)]
+
+
 def cmd_drift(args: argparse.Namespace) -> int:
     """文档漂移对账：把**当前基线**里的 ``N passed`` 测试数拿去和账本最新一次
     测试结果对比，揪出"更新了账本却忘了改文档"的旧数字。
@@ -1171,7 +1198,7 @@ def cmd_drift(args: argparse.Namespace) -> int:
     for p in docs:
         if not p.exists() or "milestone" in p.name:
             continue
-        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        for lineno, line in _baseline_lines(p):
             for mm in _TEST_RUN_RE.finditer(line):
                 got = int(mm.group(1))
                 if got not in want_all:
@@ -1396,7 +1423,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _harden_stdout() -> None:
+    """把 stdout 定成 utf-8，否则 GBK 控制台上中文/符号会直接抛异常。
+
+    账本里的 claim 含 `−`（U+2212）这类字符，cp936 编不出来：`print` 抛
+    ``UnicodeEncodeError``，于是 `verify --check` 的退出码变成 1——看起来
+    像"有证据失败"，实际一条都没判定。门禁要的是判定结果，不是控制台
+    编码兼容性。
+    """
+    stream = getattr(sys.stdout, "reconfigure", None)
+    if stream is None:
+        return
+    try:
+        stream(encoding="utf-8", errors="replace")
+    except (ValueError, OSError):
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _harden_stdout()
     args = build_parser().parse_args(argv)
     return int(args.func(args))
 

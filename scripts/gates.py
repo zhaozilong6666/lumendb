@@ -23,6 +23,25 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+def _harden_stdout() -> None:
+    """让门禁能在 GBK 控制台（Windows 默认）下跑完。
+
+    这里的对勾/叉号是 U+2713 / U+2717，cp936 编不出来：`print` 直接抛
+    ``UnicodeEncodeError``，于是**测试全绿、门禁却崩在第 38 行**——退出码
+    非零，看起来像"某一步失败"，实际什么都没判定。子进程已经用
+    ``encoding="utf-8"`` 收输出，父进程这边也要把 stdout 定成 utf-8；
+    没有 ``reconfigure`` 的老解释器（<3.7）就退化成可替换字符，宁可有乱码
+    也不能把判定搞成崩溃。
+    """
+    stream = getattr(sys.stdout, "reconfigure", None)
+    if stream is None:
+        return
+    try:
+        stream(encoding="utf-8", errors="replace")
+    except (ValueError, OSError):
+        pass
+
+
 def _run(label: str, command: list[str], cwd: pathlib.Path = ROOT) -> bool:
     print(f"\n=== {label}\n$ {' '.join(command)}")
     result = subprocess.run(
@@ -40,6 +59,7 @@ def _run(label: str, command: list[str], cwd: pathlib.Path = ROOT) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _harden_stdout()
     parser = argparse.ArgumentParser(description="LumenDB 质量门禁")
     parser.add_argument("--skip-tests", action="store_true", help="跳过全量测试")
     parser.add_argument("--full", action="store_true", help="追加变异检查（分钟级）")

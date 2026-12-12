@@ -335,7 +335,19 @@ def _run_mutation(mutation: Mutation, workdir: pathlib.Path) -> bool:
     return True
 
 
+def _harden_stdout() -> None:
+    """对勾/叉号是 U+2713 / U+2717，cp936 编不出来，GBK 控制台下会崩在打印。"""
+    stream = getattr(sys.stdout, "reconfigure", None)
+    if stream is None:
+        return
+    try:
+        stream(encoding="utf-8", errors="replace")
+    except (ValueError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _harden_stdout()
     parser = argparse.ArgumentParser(description="变异检查：护栏改坏后必须有用例变红")
     parser.add_argument("--check", action="store_true", help="只校验清单有效性，不跑变异")
     parser.add_argument(
