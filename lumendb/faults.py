@@ -33,7 +33,11 @@ with faults.disabled():            # 测试收尾时确保干净
 * ``wal.fsync@3``：该点第 3 次被触发时抛错（只抛一次，之后恢复正常）；
 * ``wal.fsync@0.3``：每次触发有 30% 概率抛错；
 * ``:`` 后可写 ``io``（`OSError`，默认）、``diskfull``（`OSError` 带 ENOSPC）、
-  ``torn``（只写一半，用于页写）。
+  ``torn``（只写一半，用于页写）、``reset``（`ConnectionResetError`）、
+  ``timeout``（`TimeoutError`）。
+
+网络故障注入（``replication.*``）只覆盖**本进程的 socket 调用**：它模拟"连接被拒/
+写到一半对端没了/读超时"，不模拟真实链路的丢包、重传、乱序。
 """
 
 from __future__ import annotations
@@ -43,6 +47,14 @@ import random
 import threading
 from dataclasses import dataclass, field
 from typing import Optional
+
+#: 错误种类白名单。``io``/``diskfull`` 是"完整写失败"，``torn`` 是"只写一半"，
+#: ``reset``/``timeout`` 是网络层失败（``ConnectionResetError`` / ``TimeoutError``）。
+_KINDS = ("io", "diskfull", "torn", "reset", "timeout")
+
+#: ``check()`` 认的种类：凡是"整次调用失败"的语义都在这里。``torn`` 不在——
+#: 它是"写一半"，由 ``torn_after()`` 单独轮询，不能在这里提前抛成完整失败。
+_CHECK_KINDS = frozenset({"io", "diskfull", "reset", "timeout"})
 
 #: 已知的注入点（也是文档）：新增调用点时请同时加到这里和 tests/unit/test_faults.py
 POINTS = frozenset(
@@ -55,6 +67,9 @@ POINTS = frozenset(
         "page.fetch",
         "disk.sync",
         "disk.allocate_page",
+        "replication.connect",
+        "replication.send",
+        "replication.recv",
     }
 )
 
@@ -85,7 +100,7 @@ def arm(spec: str) -> None:
     target, _, kind = rest.partition(":")
     target = target.strip()
     kind = (kind or "io").strip()
-    if kind not in ("io", "diskfull", "torn"):
+    if kind not in _KINDS:
         raise ValueError(f"未知错误类型 {kind!r}")
     spec_obj = _Spec(kind=kind)
     if "." in target:
@@ -132,6 +147,10 @@ class disabled:
 def _error(kind: str) -> BaseException:
     if kind == "diskfull":
         return OSError(getattr(os, "ENOSPC", 28), "No space left on device")
+    if kind == "reset":
+        return ConnectionResetError(104, "injected connection reset")
+    if kind == "timeout":
+        return TimeoutError("injected socket timeout")
     return OSError(5, "injected I/O error")
 
 
@@ -174,7 +193,7 @@ def check(point: str) -> None:
     调用点必须把这里的异常当成**普通 I/O 失败**处理——也就是说，任何"已提交"
     的判定必须发生在 fsync 成功之后。注入测试就是在验证这一点。
     """
-    kind = _fire(point, frozenset({"io", "diskfull"}))
+    kind = _fire(point, _CHECK_KINDS)
     if kind is not None:
         raise _error(kind)
 

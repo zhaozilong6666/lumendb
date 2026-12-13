@@ -50,6 +50,29 @@ class TestFaultSpec:
             faults.check("wal.fsync")
         assert exc.value.errno == getattr(os, "ENOSPC", 28)
 
+    def test_network_kinds_carry_the_right_exception(self):
+        """网络注入必须抛调用方能识别的异常类型。
+
+        ``OSError`` 家族里 ``ConnectionResetError`` 与 ``TimeoutError`` 都被
+        ``except OSError`` 捕获，但复制/仲裁的恢复路径靠类型区分"重连"与
+        "对端无响应"；退化成裸 ``OSError`` 会让测试测不到真实分支。
+        """
+        faults.arm("replication.connect@1:reset")
+        with pytest.raises(ConnectionResetError):
+            faults.check("replication.connect")
+
+        faults.disarm()
+        faults.arm("replication.recv@1:timeout")
+        with pytest.raises(TimeoutError):
+            faults.check("replication.recv")
+
+    def test_network_points_are_registered(self):
+        for point in ("replication.connect", "replication.send", "replication.recv"):
+            assert point in faults.POINTS
+            faults.arm(f"{point}@1")
+            assert point in faults.armed_points()
+            faults.disarm()
+
     def test_every_n_fires_once(self):
         faults.arm("wal.fsync@2")
         faults.check("wal.fsync")  # 第 1 次不抛

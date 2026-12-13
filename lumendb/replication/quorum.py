@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import NotSupportedError, StorageError
+from ..faults import check as _fault_check
 from ..services import ServiceRegistry
 from ._atomic import atomic_replace
 from .fence import PromotionFence
@@ -457,10 +458,13 @@ class QuorumClient:
             payload["pre_vote"] = True
         if token is not None:
             payload["token"] = token
+        _fault_check("replication.connect")
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
             sock.settimeout(timeout)
+            _fault_check("replication.send")
             sock.sendall(_encode_line(payload))
+            _fault_check("replication.recv")
             line = sock.makefile("rb").readline()
             if not line:
                 raise StorageError("投票节点没有返回响应")
@@ -493,10 +497,13 @@ class QuorumClient:
         payload: dict[str, Any] = {"type": "status"}
         if token is not None:
             payload["token"] = token
+        _fault_check("replication.connect")
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
             sock.settimeout(timeout)
+            _fault_check("replication.send")
             sock.sendall(_encode_line(payload))
+            _fault_check("replication.recv")
             line = sock.makefile("rb").readline()
             if not line:
                 raise StorageError("仲裁节点没有返回状态响应")
@@ -567,10 +574,13 @@ class QuorumClient:
             payload["rebuild_hint"] = True
         if token is not None:
             payload["token"] = token
+        _fault_check("replication.connect")
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
             sock.settimeout(timeout)
+            _fault_check("replication.send")
             sock.sendall(_encode_line(payload))
+            _fault_check("replication.recv")
             line = sock.makefile("rb").readline()
             if not line:
                 raise StorageError("仲裁节点没有返回日志追加响应")
@@ -609,10 +619,13 @@ class QuorumClient:
         }
         if token is not None:
             payload["token"] = token
+        _fault_check("replication.connect")
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
             sock.settimeout(timeout)
+            _fault_check("replication.send")
             sock.sendall(_encode_line(payload))
+            _fault_check("replication.recv")
             line = sock.makefile("rb").readline()
             if not line:
                 raise StorageError("仲裁节点没有返回心跳响应")

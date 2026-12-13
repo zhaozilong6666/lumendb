@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3058 passed（默认串行模式，本机 590s）；`LUMEN_CONCURRENT_DML=1` 为
-  3053 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3065 passed（默认串行模式，本机 357s）；`LUMEN_CONCURRENT_DML=1` 为
+  3060 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -337,6 +337,15 @@ keeper 续租失败通知；`lease_loss_stepdown=True` 时 keeper 失败会直�
     可以走标准库 TLS；服务端 `SSLContext.verify_mode = CERT_REQUIRED` + 客户端
     证书即双向认证，已有测试覆盖。证书分发和轮换仍需部署层补齐；主机名校验由客户端 `server_hostname`
   控制，已有“错误主机名必须握手失败”的测试。
+  - **网络故障注入已做 MVP**：`faults` 新增 `replication.connect` / `replication.send` /
+    `replication.recv` 三个传输动作粒度的注入点，错误种类加了 `reset`
+    （`ConnectionResetError`）与 `timeout`（`TimeoutError`）。`WALClient._connect`
+    在建连前、`_exchange` 在发送与读取前，`QuorumClient` 的四个 RPC 在同样的三处
+    各插一次。已钉住的不变量：链路故障走 `OSError` 分支计入
+    `ReplicationMonitor.failures` 并能在达阈值后自动提升（旧主库随即
+    `NotSupportedError`）、链路恢复后 `failures` 归零、keepalive 客户端在发送失败
+    后丢弃坏连接且下一次请求能重连。**覆盖面**：只模拟本进程 socket 调用的失败，
+    不模拟真实链路丢包/重传/乱序，也没有跨进程时钟注入。
 - 副本查询与 apply 的并发调度**已做，原子单元是事务**：`Replica.apply`
   仍按 `_apply_chunk_size`（默认 512）分组、组间释放数据锁，但**切点只落在
   COMMIT/ABORT 之后**，服务端 `fetch` 也回退到批内最后一个事务边界——读者在

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from ..errors import RedirectError, StorageError, TransactionError
+from ..faults import check as _fault_check
 from itertools import islice
 
 from ..storage.page import PAGE_SIZE
@@ -874,6 +875,9 @@ class WALClient:
                 pass
 
     def _connect(self) -> socket.socket:
+        # 注入点放在建连之前：模拟"对端进程不在/端口没人听"，也就是
+        # ConnectionRefusedError 这一类，而不是连上之后才出错。
+        _fault_check("replication.connect")
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         if self.ssl_context is not None:
             sock = self.ssl_context.wrap_socket(
@@ -883,7 +887,11 @@ class WALClient:
         return sock
 
     def _exchange(self, sock: socket.socket, payload: dict, _depth: int) -> Iterable[dict]:
+        # 发送/接收分开注入：真实现场里"发不出去"（对端已断）和"发出去收不到"
+        # 是两种不同的故障，恢复路径也不一样（前者立刻重连，后者可能已经半提交）。
+        _fault_check("replication.send")
         _send_line(sock, payload)
+        _fault_check("replication.recv")
         file = sock.makefile("rb")
         for data in _iter_messages(file):
             if data.get("type") == "error":
