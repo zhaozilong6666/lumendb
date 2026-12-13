@@ -32,6 +32,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -296,6 +297,12 @@ class WALServer:
         #: 服务"停了"却还在应答，探活/故障判断会被骗。``stop()`` 要把它一起关掉。
         self._conns: set[socket.socket] = set()
         self._conns_lock = threading.Lock()
+        #: 待续传的快照缓存槽。只留一份：新请求顶掉旧的，旧的临时文件删除。
+        #: 续传身份是 ``token`` 而不是 ``checkpoint_lsn``——后者每次
+        #: ``snapshot_file`` 都会前进，无法用来判断"是不是同一份快照"。
+        self._snapshot: dict[str, Any] | None = None
+        self._snapshot_token: str | None = None
+        self._snapshot_lock = threading.Lock()
 
     def _replica_id(self, request: dict) -> str | None:
         raw = request.get("replica_id")
@@ -559,38 +566,120 @@ class WALServer:
             compress=compress,
         )
 
+    def _snapshot_cache_put(self, path: Path, checkpoint_lsn: int, total: int) -> str:
+        """把刚拷好的快照登记为"唯一可续传的那份"，返回它的 token。
+
+        缓存只留一份：顶掉旧的就删旧的临时文件。多留几份会让长期运行的
+        主库攒一屋子快照文件，而并发续传两份不同快照本身也没有意义。
+        """
+        token = uuid.uuid4().hex
+        with self._snapshot_lock:
+            stale = self._snapshot
+            self._snapshot = {
+                "token": token,
+                "path": str(path),
+                "checkpoint_lsn": int(checkpoint_lsn),
+                "total_bytes": int(total),
+            }
+            self._snapshot_token = token
+        if stale is not None:
+            try:
+                Path(stale["path"]).unlink()
+            except OSError:
+                # Windows 上文件可能还被上一次续传的读句柄占着；留着不影响
+                # 正确性，下次顶掉时再试一次。
+                pass
+        return token
+
     def _handle_backup_stream(self, conn: socket.socket, request: dict) -> None:
+        """分块发送整份数据文件，支持断点续传。
+
+        续传的身份是**快照 token**，不是 checkpoint_lsn：``snapshot_file``
+        每次调用都会先跑一次 checkpoint，``checkpoint_lsn`` 因此每次都会
+        前进（哪怕库完全没变），拿它当"是不是同一份快照"的判据等于永远
+        判 false，续传永远不会命中。所以服务端把拷好的临时文件留在缓存槽
+        里、给它一个 token，客户端下次带同一个 token 回来就能接着发。
+        """
         compress = bool(request.get("compress"))
-        chunk_size = max(4096, min(int(request.get("chunk_size", 256 * 1024)), 8 * 1024 * 1024))
-        fd, temp_name = tempfile.mkstemp(prefix="lumendb-backup-", suffix=".data")
-        os.close(fd)
-        temp_path = Path(temp_name)
-        try:
+        chunk_size = max(
+            4096, min(int(request.get("chunk_size", 256 * 1024)), 8 * 1024 * 1024)
+        )
+        resume_token = request.get("resume_token")
+        offset = max(0, int(request.get("offset", 0) or 0))
+        replica_id = self._replica_id(request)
+
+        temp_path: Path
+        fh = None
+        with self._snapshot_lock:
+            cached = dict(self._snapshot) if self._snapshot is not None else None
+        if (
+            cached is not None
+            and resume_token is not None
+            and str(resume_token) == cached["token"]
+            and 0 <= offset <= cached["total_bytes"]
+        ):
+            checkpoint_lsn = cached["checkpoint_lsn"]
+            total_bytes = cached["total_bytes"]
+            temp_path = Path(cached["path"])
+            start = offset
+            resume_ok = True
+        else:
+            fd, name = tempfile.mkstemp(prefix="lumendb-backup-", suffix=".data")
+            os.close(fd)
+            temp_path = Path(name)
             try:
                 checkpoint_lsn = self.primary.snapshot_file(temp_path)
             except TransactionError as exc:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
                 _send_line(conn, {"type": "error", "message": str(exc)}, compress=compress)
                 return
-            replica_id = self._replica_id(request)
+            total_bytes = temp_path.stat().st_size
+            start = 0
+            resume_ok = False
+
+        try:
+            # 先拿到读句柄再登记缓存：登记后别的请求可能把这份文件顶掉并
+            # 删除，句柄在手就不会读到半截。
+            fh = open(temp_path, "rb")
+            if not resume_ok:
+                self._snapshot_cache_put(temp_path, checkpoint_lsn, total_bytes)
             if replica_id is not None:
                 self._record_replica_ack(replica_id, checkpoint_lsn)
             retain = getattr(self.primary.wal, "retain_lsn", None)
             if retain is not None and self.slot_dir is None:
                 self.primary.wal.retain_lsn = checkpoint_lsn
-            with open(temp_path, "rb") as fh:
-                while True:
-                    chunk = fh.read(chunk_size)
-                    if not chunk:
-                        break
-                    _send_line(
-                        conn,
-                        {
-                            "type": "backup_chunk",
-                            "data": base64.b64encode(chunk).decode("ascii"),
-                            "crc": _crc32(chunk),
-                        },
-                        compress=compress,
-                    )
+            with self._snapshot_lock:
+                token = self._snapshot_token
+            _send_line(
+                conn,
+                {
+                    "type": "backup_begin",
+                    "checkpoint_lsn": checkpoint_lsn,
+                    "resume_ok": bool(resume_ok),
+                    "offset": start,
+                    "total_bytes": total_bytes,
+                    "snapshot_token": token,
+                },
+                compress=compress,
+            )
+            if start:
+                fh.seek(start)
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                _send_line(
+                    conn,
+                    {
+                        "type": "backup_chunk",
+                        "data": base64.b64encode(chunk).decode("ascii"),
+                        "crc": _crc32(chunk),
+                    },
+                    compress=compress,
+                )
             self._send_ledger_chunks(
                 conn,
                 compress=compress,
@@ -603,10 +692,11 @@ class WALServer:
                 compress=compress,
             )
         finally:
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
     def _handle_incremental(self, conn: socket.socket, request: dict) -> None:
         """页级增量基准备份：只传 pageLSN > base_lsn 的页。
@@ -821,6 +911,16 @@ class WALServer:
             self._thread.join(timeout=2)
         for handler in list(self._handlers):
             handler.join(timeout=1)
+        # 缓存的待续传快照是临时文件，服务停了就没有续传对象了。
+        with self._snapshot_lock:
+            cached = self._snapshot
+            self._snapshot = None
+            self._snapshot_token = None
+        if cached is not None:
+            try:
+                Path(cached["path"]).unlink()
+            except OSError:
+                pass
 
 
 class WALClient:
@@ -862,6 +962,13 @@ class WALClient:
         #: 最近一次 ``incremental_to`` 里 leader 报的总页数（None 表示旧
         #: 服务端没带这个字段）。分叉截断用它把本地文件截短。
         self.last_incremental_num_pages: int | None = None
+        #: 最近一次 ``backup_to`` 的续传协商结果（诊断/测试用）：主库是否
+        #: 接受了断点、从第几个字节开始发、整份快照有多大。
+        self.last_backup_resume_ok: bool | None = None
+        self.last_backup_resume_offset: int | None = None
+        self.last_backup_total_bytes: int | None = None
+        #: 最近一次 ``backup_to`` 实际收到的字节数（续传时明显小于总量）。
+        self.last_backup_received_bytes: int = 0
 
     def close(self) -> None:
         """关闭 keepalive 连接（普通模式没有长连接，调用无副作用）。"""
@@ -963,20 +1070,97 @@ class WALClient:
         finally:
             os.close(dir_fd)
 
-    def backup_to(self, target: str | Path, *, chunk_size: int = 256 * 1024) -> int:
-        """分块接收基准备份并落盘，返回基础 checkpoint LSN。"""
+    def backup_to(
+        self,
+        target: str | Path,
+        *,
+        chunk_size: int = 256 * 1024,
+        resume: bool = False,
+    ) -> int:
+        """分块接收基准备份并落盘，返回基础 checkpoint LSN。
+
+        ``resume=True`` 时若目标旁边留着上次中断的 ``<name>.part`` 与它的
+        进度文件，就把进度文件里的**快照 token** 带回给主库，主库认这个
+        token 才接着发剩余字节；不认（换了快照、服务重启过、或它根本不
+        支持续传）就从头覆盖。
+
+        **为什么用 token 而不是 checkpoint_lsn**：主库的 ``snapshot_file``
+        每次调用都会先跑一次 checkpoint，``checkpoint_lsn`` 因此每次都
+        前进（库完全没变也一样）。拿它当"是不是同一份快照"的判据永远为
+        false，续传永远不会命中。token 由服务端在拷完快照后生成并随
+        ``backup_begin`` 下发，是唯一能稳定标识"这份字节序列"的东西。
+        """
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".part")
+        sidecar = target.with_name(target.name + ".part.progress")
+        resume_token: str | None = None
+        offset = 0
+        self.last_backup_resume_ok = None
+        self.last_backup_resume_offset = None
+        self.last_backup_total_bytes = None
+        self.last_backup_received_bytes = 0
+        if resume and tmp.exists() and sidecar.exists():
+            recorded_token: str | None = None
+            recorded_off = -1
+            try:
+                parts = sidecar.read_text(encoding="utf-8").split()
+                recorded_token = parts[0]
+                recorded_off = int(parts[1])
+            except (OSError, ValueError, IndexError):
+                recorded_token, recorded_off = None, -1
+            size = tmp.stat().st_size
+            # 只信任"进度文件说的字节数"：崩在 write 与写进度之间时文件
+            # 可能比进度多出半块，按文件大小续会把这半块当已确认收下。
+            if recorded_token and 0 <= recorded_off <= size:
+                resume_token = recorded_token
+                offset = recorded_off
         try:
             checkpoint_lsn = None
             ledger = bytearray()
-            with open(tmp, "wb") as fh:
-                for data in self._request(
-                    {"type": "backup_stream", "chunk_size": chunk_size}
-                ):
-                    if data.get("type") == "backup_chunk":
-                        fh.write(_decode_blob(data, what="基准备份分块"))
+            mode = "r+b" if offset else "wb"
+            with open(tmp, mode) as fh:
+                if offset:
+                    fh.seek(offset)
+                    fh.truncate()
+                else:
+                    fh.truncate(0)
+                request = {"type": "backup_stream", "chunk_size": chunk_size}
+                token_for_request: str | None = None
+                if resume_token is not None and offset:
+                    request["resume_token"] = resume_token
+                    request["offset"] = offset
+                started = False
+                for data in self._request(request):
+                    kind = data.get("type")
+                    if kind == "backup_begin":
+                        checkpoint_lsn = int(data["checkpoint_lsn"])
+                        self.last_backup_resume_ok = bool(data.get("resume_ok"))
+                        self.last_backup_resume_offset = int(
+                            data.get("offset", 0) or 0
+                        )
+                        self.last_backup_total_bytes = int(
+                            data.get("total_bytes", 0) or 0
+                        )
+                        token_for_request = data.get("snapshot_token")
+                        if not data.get("resume_ok"):
+                            # 主库换了快照（或它根本不支持续传）：丢掉本地
+                            # 残片，从这个偏移重写。
+                            start = max(0, int(data.get("offset", 0) or 0))
+                            fh.seek(start)
+                            fh.truncate()
+                        started = True
+                        self._write_progress(
+                            sidecar, token_for_request, checkpoint_lsn, fh.tell()
+                        )
+                    elif kind == "backup_chunk":
+                        chunk = _decode_blob(data, what="基准备份分块")
+                        fh.write(chunk)
+                        self.last_backup_received_bytes += len(chunk)
+                        if checkpoint_lsn is not None:
+                            self._write_progress(
+                                sidecar, token_for_request, checkpoint_lsn, fh.tell()
+                            )
                     elif data.get("type") == "ledger_chunk":
                         ledger.extend(
                             _decode_blob(data, what="提交账本分块")
@@ -987,6 +1171,10 @@ class WALClient:
             if checkpoint_lsn is None:
                 raise StorageError("基准备份流没有结束标记")
             atomic_replace(tmp, target)
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:
+                pass
             if ledger:
                 # 数据文件先就位，账本再原子替换：如果中途崩溃，最坏是
                 # 新数据没有账本（历史读显式不可用），而不是旧账本配新
@@ -994,11 +1182,40 @@ class WALClient:
                 self._install_ledger(target.parent, bytes(ledger))
             return checkpoint_lsn
         except Exception:
-            try:
-                tmp.unlink()
-            except FileNotFoundError:
-                pass
+            # ``resume=True`` 时**保留**残片和进度：下一次调用正是靠它们
+            # 接着收。普通调用保留原语义（失败即清干净），免得用户以为
+            # 目录里那个 .part 是有效数据。
+            if not resume:
+                for path in (tmp, sidecar):
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
             raise
+
+    @staticmethod
+    def _write_progress(
+        sidecar: Path,
+        token: str | None,
+        checkpoint_lsn: int,
+        offset: int,
+    ) -> None:
+        """把"哪份快照的第几个字节"写进进度文件。
+
+        第一段是服务端下发的快照 token（续传的唯一身份），第二段是已收到
+        的字节数，第三段是 checkpoint_lsn（仅用于诊断/日志）。每块都写
+        一次：崩溃丢掉的最多是最后一块，重发一块的代价远小于整份快照。
+        用 ``str`` 而不是二进制，方便人工查看与排错。
+        """
+        if not token:
+            # 没有 token 就没有续传身份，进度文件写出去也没人认。
+            return
+        payload = f"{token} {int(offset)} {int(checkpoint_lsn)}"
+        try:
+            sidecar.write_text(payload, encoding="utf-8")
+        except OSError:
+            # 进度文件写不了不影响正确性：下次只是从更早的位置重传。
+            pass
 
     def incremental_to(
         self,

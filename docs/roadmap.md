@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3065 passed（默认串行模式，本机 357s）；`LUMEN_CONCURRENT_DML=1` 为
-  3060 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3076 passed（默认串行模式，本机 344s）；`LUMEN_CONCURRENT_DML=1` 为
+  3071 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -267,7 +267,10 @@ follower 分叉时经 `QuorumNode.rebuild_callback` 后台重新基准备份并
 最后一个共同历史点，只把"祖先之后写过"的本地页点名要回（`snapshot_pages`
 的并集语义：变化页 ∪ 点名页）、按 leader 的总页数截短文件、进度回退到新
 基线重放重叠段；拿不到祖先（旧服务端 / 无共同知识）时仍退回整库重建，
-全量重建仍是最后兜底。仍没有完整 commit index 协商；
+全量重建仍是最后兜底。commit index 由 leader 按多数派 `match_lsn` 算出
+`verified_commit_lsn` 自证，同步屏障/提升闸门只信它；follower 侧抄 leader
+口头值的做法保留（标准 Raft 行为，不做 match 表广播），理由见
+[`docs/replication-commit-index.md`](replication-commit-index.md)。
 重建路径已是**增量优先 + 全量回退**：`rebase_from_server` 页级增量失败
 （本地页损坏 / 主库已回收旧页）时自动 `rebuild_from_scratch` 全量重拉，
 旧数据文件改名到 `broken-<时间戳>/` 保留取证、不删除，重建后仍是只读副本。
@@ -314,9 +317,15 @@ keeper 续租失败通知；`lease_loss_stepdown=True` 时 keeper 失败会直�
 - 自动故障切换的 **MVP 已做**（`ReplicationMonitor` 连续网络失败后自动
   `promote` + 共享 fence），客户端重定向 MVP 已做（`WALServer(redirect_to=...)` + `RedirectError`，
   `ReplicationMonitor` 会跟随最多 3 次），多数派投票和 TTL 写租约 MVP 已做
-  （`QuorumNode.campaign()` / `Replica.promote_with_quorum()` / `Lease`），但
-  完整 leader 选举、日志复制协商和网络分区下的双写防护仍未完成。
-- 复制流认证/TLS、压缩、二进制帧、长连接、断点续传与真实网络故障注入。
+  （`QuorumNode.campaign()` / `Replica.promote_with_quorum()` / `Lease`）。
+  leader 选举已有预投票、任期推进、心跳看门狗与双候选收敛；日志复制协商已有
+  逐条任期 + 拼接点校验 + 共同祖先截断 + `verified_commit_lsn` 自证。**仍未完成
+  的只剩一条**：网络分区下没有多数派写确认，双写防护靠共享 fence + TTL 租约
+  两层兜底（能拦住双写，但不是"写必须被多数派确认"）。
+- 复制流认证/TLS、压缩、二进制帧、长连接、断点续传与真实网络故障注入：
+  **六项 MVP 都已做**，但都停在"能跑通、有测试钉住"这一级，离可运维还有距离
+  （证书轮换要靠部署层；故障注入只覆盖本进程 socket 调用；续传在服务端重启后
+  会退化成整份重传，这条有测试，但"跨重启保留快照"没做也不打算做）。
   - **长连接复用已做**：`WALClient(keepalive=True)` /
     `Replica.replicate_from_server(keepalive=True)`；服务端 `_handle` 按请求
     循环，同一连接可混用压缩与二进制帧，空闲超时回收，断连由客户端丢弃重连。
@@ -337,6 +346,20 @@ keeper 续租失败通知；`lease_loss_stepdown=True` 时 keeper 失败会直�
     可以走标准库 TLS；服务端 `SSLContext.verify_mode = CERT_REQUIRED` + 客户端
     证书即双向认证，已有测试覆盖。证书分发和轮换仍需部署层补齐；主机名校验由客户端 `server_hostname`
   控制，已有“错误主机名必须握手失败”的测试。
+  - **基准备份断点续传已做**：`WALClient.backup_to(target, resume=True)` 会读
+    目标旁边的 `<name>.part.progress`，把上次拿到的**快照 token** 带回给主库；
+    主库认这个 token 就只补剩余字节（`backup_begin` 回 `resume_ok=true` +
+    `offset`），不认就整份重传。token 由 `WALServer` 在拷完快照后生成并缓存，
+    缓存只留一份（新快照顶掉旧的并删旧临时文件），`stop()` 时收走。
+    `Replica.rejoin_from_server(..., resume=True)` / `lumendb rejoin --resume`
+    在"目录里只有半份下载"时接着收，不归档。
+    **为什么不是按 `checkpoint_lsn` 判断**：`snapshot_file` 每次调用都会先跑
+    一次 checkpoint，`checkpoint_lsn` 因此每次都会前进（库完全没变也一样），
+    拿它当"是不是同一份快照"的判据永远为 false。实测两次独立快照在偏移 40
+    处不同（就是 checkpoint_lsn 字段），所以逐字节相等只可能来自"复用同一份
+    缓存"。
+    **代价与边界**：续传省的是重传字节，不省主库那次 checkpoint 与拷贝；
+    主库换了快照（哪怕只多一条提交）就必须整份重传——宁可多传，不能拼。
   - **网络故障注入已做 MVP**：`faults` 新增 `replication.connect` / `replication.send` /
     `replication.recv` 三个传输动作粒度的注入点，错误种类加了 `reset`
     （`ConnectionResetError`）与 `timeout`（`TimeoutError`）。`WALClient._connect`
@@ -369,6 +392,8 @@ keeper 续租失败通知；`lease_loss_stepdown=True` 时 keeper 失败会直�
   只导出 pageLSN 大于基础 LSN 的页，副本可在 WAL 已回收时重建文件。
   基准备份的压缩已做：`WALClient(compress=True)` 会让 backup_stream /
   incremental 的分块响应行同样走 zlib（压缩 roundtrip 有测试覆盖）。
+  断点续传已做：`backup_to(target, resume=True)` 按服务端快照 token 续传，
+  换快照/重启即整份重传，见 [`docs/replication-resume.md`](replication-resume.md)。
 - 基准备份的写冻结依赖 `Database._write_lock`；它把主库写语句串行化，
   读查询仍可并发。跨进程/绕过 Database 的直接磁盘写不受保护。
 

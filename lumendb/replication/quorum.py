@@ -1094,10 +1094,19 @@ class QuorumNode:
         leader 也不确定），follower 逐条记进 ``VoteState.log_terms``。它
         支撑**拼接点任期校验**：同一 LSN、不同任期 = 两条历史分叉了，
         直接重放会把正确的已提交日志静默覆盖，所以拒绝并标记
-        ``rebuild_required``。这里仍然没有日志截断/回填——分叉后的修复
-        手段是重新基准备份，而不是截断。leader 可同时给出
+        ``rebuild_required``。leader 可同时给出
         ``rebuild_host/rebuild_port``（自己服务的基准备份端点），follower
-        判定分叉时会回调 ``rebuild_callback`` 触发自动重建。
+        判定分叉时会回调 ``rebuild_callback`` 触发自愈。
+
+        分叉的修复**优先截断、整库重建兜底**：拒绝响应里带上
+        ``responder_terms`` 与 ``common_ancestor``，leader 把 ``leader_terms``
+        下发后 follower 用 ``VoteState.common_ancestor`` 算出最后一个共同
+        历史点；回调因此优先以四参数形式 ``(host, port, previous, ancestor)``
+        被调用，上层据此只回拉祖先之后写过的页（
+        ``Replica._truncate_divergent_tail``）并截短文件。算不出祖先
+        （对端是旧服务端 / 双方没有共同知识）或回调只接受三参数时才退回
+        整库重建。**回填仍然不做**：被截掉的那一截不尝试从别处补齐，
+        只按 leader 的内容重写。
         """
         leader = _validate_node_id(leader_id)
         requested = max(0, int(term))

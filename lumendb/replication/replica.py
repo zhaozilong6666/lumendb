@@ -210,8 +210,15 @@ class Replica:
         ssl_context: ssl.SSLContext | None = None,
         server_hostname: str | None = None,
         replica_id: str | None = None,
+        resume: bool = False,
     ) -> "Replica":
-        """通过 TCP 拉取主库基准备份并打开副本。"""
+        """通过 TCP 拉取主库基准备份并打开副本。
+
+        ``resume=True`` 允许接着上次中断的 ``lumendb.data.part`` 继续收：
+        进度文件里的快照 token 被主库认下来就只补剩余字节，不认（换了
+        快照、主库重启过）就整份重传（见 ``WALClient.backup_to``）。默认
+        关闭，避免"目录里有残片"这种隐含状态影响普通调用。
+        """
         from .wal_stream import WALClient
 
         target = Path(path)
@@ -227,7 +234,7 @@ class Replica:
             ssl_context=ssl_context, server_hostname=server_hostname,
             replica_id=replica_id, binary_records=binary_records,
         )
-        base_lsn = client.backup_to(data_path)
+        base_lsn = client.backup_to(data_path, resume=resume)
         if replica_id is not None:
             client.ack(base_lsn)
         return cls(target, applied_lsn=base_lsn)
@@ -247,6 +254,7 @@ class Replica:
         ssl_context: ssl.SSLContext | None = None,
         server_hostname: str | None = None,
         replica_id: str | None = None,
+        resume: bool = False,
     ) -> tuple["Replica", Path | None]:
         """把曾当过主库/旧副本的本地目录归档，全量基准备份后作为只读副本返回。
 
@@ -260,12 +268,36 @@ class Replica:
         （给了 ``archive_dir`` 就移进去），现场保留供事后审计、人工捞数据。
         调用方必须先确保本地句柄已经关闭（``step_down()`` 或 ``close()``）。
 
+        ``resume=True`` 时，如果目标目录里只有一份**没收完**的基准备份
+        （``lumendb.data.part`` 存在、``lumendb.data`` 不存在），就不归档、
+        直接接着收：上一次 rejoin 传到一半断掉留下的进度没必要扔掉。目录里
+        一旦有完整的 ``lumendb.data``，仍然是归档重建——那才是"分叉尾巴"
+        的场景，续传在那里没有任何意义。
+
         返回值是 ``(新副本, 归档目录或 None)``。
         """
         import shutil
 
         target = Path(path)
         archived: Path | None = None
+        partial = target / "lumendb.data.part"
+        finished = target / "lumendb.data"
+        if resume and partial.exists() and not finished.exists():
+            # 只有半份下载：接着收，别把进度一起归档掉。
+            replica = cls.bootstrap_from_server(
+                host,
+                port,
+                target,
+                timeout=timeout,
+                token=token,
+                compress=compress,
+                binary_records=binary_records,
+                ssl_context=ssl_context,
+                server_hostname=server_hostname,
+                replica_id=replica_id,
+                resume=True,
+            )
+            return replica, None
         if target.exists() and any(target.iterdir()):
             stamp = time.strftime("%Y%m%d-%H%M%S")
             base = Path(archive_dir) if archive_dir is not None else target.parent
@@ -288,6 +320,7 @@ class Replica:
             ssl_context=ssl_context,
             server_hostname=server_hostname,
             replica_id=replica_id,
+            resume=resume,
         )
         return replica, archived
 

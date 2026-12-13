@@ -470,6 +470,7 @@ def cmd_rejoin(args: argparse.Namespace) -> int:
         binary_records=args.binary,
         replica_id=args.replica_id,
         timeout=args.timeout,
+        resume=args.resume,
     )
     try:
         if archived is not None:
@@ -714,6 +715,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--replica-id", default=None, help="槽位 id")
     p.add_argument("--compress", action="store_true", help="复制流走 zlib")
     p.add_argument("--binary", action="store_true", help="记录走二进制帧")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="接着上次没传完的基准备份继续（目录里只有半份下载时生效）",
+    )
     p.add_argument("--timeout", type=float, default=10.0)
     p.set_defaults(handler=cmd_rejoin)
     return parser
