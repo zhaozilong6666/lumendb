@@ -212,6 +212,22 @@ class TransactionAbortedError(TransactionError):
     sqlstate = "25P02"
 
 
+class QuorumUnavailableError(LumenError):
+    """本节点在当前时刻联系不上多数派，拒绝写入。
+
+    与 :class:`CommitOutcomeUnknown` 的分工：那个是"已经提交了，但不知道
+    多数派追上没有"（结果未知，要先读一次确认）；这个是"**还没写**，因为
+    我无法证明自己仍在多数派一侧"——数据一个字节都没落盘，事务整体回滚，
+    客户端可以安全地重试（等分区恢复后重试同一个事务即可）。
+
+    为什么必须存在：网络分区期间两侧各自继续写，fence/租约只能事后拦下
+    旧主库，拦不住"两个分区同时产生互相冲突的已提交数据"。多数派不可达
+    时停写是唯一能从根上避免双写的方式。
+    """
+
+    sqlstate = "57P03"  # cannot_connect_now
+
+
 # ---------------------------------------------------------------------------
 # 协议
 # ---------------------------------------------------------------------------
@@ -275,6 +291,8 @@ RETRY_POLICY: dict[str, str] = {
     # 事务状态错：必须先 ROLLBACK
     "25P02": NO_RETRY,            # in_failed_sql_transaction
     "40000": NO_RETRY,            # transaction_rollback
+    # 多数派不可达：这笔根本没写进去，等拓扑恢复后重试同一事务是安全的
+    "57P03": RETRY_STATEMENT,     # cannot_connect_now
     # 存储/数据损坏：需要人工介入
     "58000": NO_RETRY,
     "58030": NO_RETRY,
@@ -325,6 +343,7 @@ __all__ = [
     "CommitOutcomeUnknown",
     "SerializationError",
     "TransactionAbortedError",
+    "QuorumUnavailableError",
     "ProtocolError",
     "ClientDisconnected",
     "NO_RETRY",

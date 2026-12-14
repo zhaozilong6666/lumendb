@@ -1,4 +1,4 @@
-﻿"""只读副本的物理 WAL 应用。
+"""只读副本的物理 WAL 应用。
 
 主库 checkpoint 后复制数据文件作为基准备份，副本从 ``checkpoint_lsn + 1``
 开始读取主库 WAL，把页更新重放到自己的 Buffer Pool，并用主库事务状态控制
@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..engine.database import Database
-from ..errors import NotSupportedError, StorageError, TransactionError
+from ..errors import NotSupportedError, QuorumUnavailableError, StorageError, TransactionError
 from ..storage.txn import TxnState
 from ..storage.page import PageType
 from ..storage.pager import DiskManager
@@ -39,7 +39,7 @@ from ._atomic import atomic_replace
 from .fence import PromotionFence
 from .lease import Lease, LeaseFence, LeaseKeeper
 from ..services import ServiceRegistry
-from .quorum import HeartbeatLoop, QuorumCommitBarrier
+from .quorum import HeartbeatLoop, MajorityWriteGuard, QuorumCommitBarrier
 
 _log = logging.getLogger(__name__)
 
@@ -134,6 +134,9 @@ class Replica:
         self._quorum_node = None
         #: 同步复制的提交屏障（未开启时为 None）。
         self._commit_barrier: QuorumCommitBarrier | None = None
+        #: 多数派写闸门（未开启时为 None）。开启后主库每笔写之前都会检查
+        #: "最近一轮心跳是否仍有半数以上应答"，明确失去多数派就拒写。
+        self._majority_guard: MajorityWriteGuard | None = None
         #: 最近一次推送被 peer 拒绝的原因：``{peer_id: reason}``。
         #: ``rebuild_required`` 的"日志分歧"条目意味着该 peer 与本主库在
         #: 同一 LSN 上有两条不同历史，需要重新基准备份才能继续同步。
@@ -1531,6 +1534,8 @@ class Replica:
         sync_replication: bool = False,
         sync_timeout: float = 2.0,
         node_id: str | None = None,
+        require_majority: bool = False,
+        majority_strict: bool = False,
     ) -> Database:
         """先拿到多数派投票，再执行 :meth:`promote`。
 
@@ -1554,7 +1559,27 @@ class Replica:
           直接 ``step_down()``，否则只记录在 ``last_heartbeat_errors``。
         * **追赶推送**：每轮心跳后自动把本地 WAL 推给 peers，一轮最多
           ``push_max_batches_per_round`` 批（每批上限 1000 条），追平即停。
+
+        **多数派写确认**（``require_majority=True``）：把 :class:`MajorityWriteGuard`
+        装在写围栏链最外层。每笔写之前检查"最近一轮心跳的应答数是否仍过半"，
+        明确不够就抛 :class:`QuorumUnavailableError`（SQLSTATE ``57P03``，可重试：
+        这笔一个字节都没写）。这和同步复制屏障是两件事——屏障管"多数派**持有**
+        了这次提交没有"（事后，结果未知），闸门管"我还该不该写"（事前）。
+
+        为什么必须把它跟心跳绑在一起：闸门读的是 ``QuorumNode.last_acks``，
+        由 :meth:`QuorumNode.heartbeat_round` 每轮更新。没有心跳循环就没有
+        数据，闸门只能处于"未知"态（默认放行）。所以
+        ``require_majority=True`` 而 ``heartbeat_interval`` 为空时直接拒绝提升，
+        避免装一个永远不生效的闸门。``majority_strict=True`` 把"未知"也当
+        失败（还没跑完第一轮心跳就停写），适合宁可停写也不能分裂的场景。
         """
+        if require_majority and heartbeat_interval is None:
+            # 闸门的数据源是心跳轮次；没有心跳它永远停在"未知"，装了也没用。
+            raise NotSupportedError(
+                "多数派写确认需要心跳循环提供应答数据",
+                detail="require_majority=True 但 heartbeat_interval 为空",
+                hint="传 heartbeat_interval（例如 0.5），或关掉 require_majority",
+            )
         if sync_replication and heartbeat_interval is None:
             # 同步复制靠心跳轮次推进多数派水位；没有心跳就等于每笔写都要
             # 等到超时。宁可在提升前明确拒绝。
@@ -1593,10 +1618,19 @@ class Replica:
                 existing = lease.read()
                 acquire_term = int(existing["term"]) if existing else 0
             lease.acquire(int(acquire_term))
+        # 多数派写闸门：装在写围栏链的最外层（先租约，再多数派）。只有
+        # 明确观察到"最近一轮心跳应答不足半数"才拒写——分区隔离的那一侧
+        # 会立刻停写，另一侧照常，从根上避免两侧各自产生已提交数据。
+        write_fence = fence.assert_writable if fence is not None else None
+        if require_majority:
+            guard = MajorityWriteGuard(quorum, inner=write_fence)
+            guard.node.require_majority_strict = bool(majority_strict)
+            self._majority_guard = guard
+            write_fence = guard.assert_writable
         db = self.promote(
             fence_path=fence_path,
             lease_path=lease_path,
-            write_fence=fence.assert_writable if fence is not None else None,
+            write_fence=write_fence,
             node_id=candidate_node,
         )
 
@@ -1707,6 +1741,10 @@ class Replica:
     def commit_barrier(self) -> QuorumCommitBarrier | None:
         """当前的提交屏障（`sync_replication=True` 时非空）。"""
         return self._commit_barrier
+
+    def majority_guard(self) -> MajorityWriteGuard | None:
+        """当前的多数派写闸门（`require_majority=True` 时非空）。"""
+        return self._majority_guard
 
     @property
     def last_heartbeat_errors(self) -> list[str]:

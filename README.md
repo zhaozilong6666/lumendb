@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3076 个自动化测试**（`python -m pytest tests -q`，本机实测 344 秒；CI 上 Ubuntu 明显更快，
+- **3088 个自动化测试**（`python -m pytest tests -q`，本机实测 403 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
@@ -370,6 +370,7 @@ CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 - [x] 重启双写防护：`Database(fence_path=/lease_path=)` 打开即检共享 marker 并持续接进写路径，堵住"旧主库崩溃重启后双写"
 - [x] 完整 commit index 协商与分歧尾巴截断：分歧尾巴按共同祖先精确截断（`VoteState.common_ancestor` 算最后一致 LSN，`Replica._truncate_divergent_tail` 只回拉祖先之后写过的页并按 leader 总页数截短文件；拿不到祖先时退回整库重建）；commit index 由 leader 按多数派 `match_lsn` 算出 `verified_commit_lsn` 自证，同步屏障/提升闸门只信它，follower 侧口头 `commit_lsn` 属标准 Raft 行为、不做 match 表广播（见 [`docs/replication-commit-index.md`](docs/replication-commit-index.md)）
 - [x] 同步复制（可选）：`sync_replication=True` 时 COMMIT 要等多数派水位追平，超时给 `40003`（结果未知、不回滚），只读事务不受影响
+- [x] 多数派写确认：`require_majority=True` 把 `MajorityWriteGuard` 装在写围栏最外层，每笔写前要求最近一轮心跳应答仍过半，不够就 `57P03`（`retry_statement`，确定没写，恢复连通后重试安全）；应答数与测量时的集群规模绑定，扩容/缩容后自动退回未知态重测
 - [x] 复制流二进制记录帧：WAL 记录走 `B` + 23 B 定长头 + 原始 payload，8,124 条记录的流体积 1,634,288 B → 863,144 B（1.89x，省 47.2%）；非记录消息仍是 JSON 行，按首字节分派，老客户端不受影响，默认关闭
 - [x] 副本跟随读等待：`Replica.wait_until(lsn, host, port, timeout)` 阻塞到副本应用目标 LSN，用于"写入后重定向到副本"时避免读到旧前缀
 - [x] 副本一致快照读：`Replica.snapshot_read()` 把多条只读语句固定在同一个已应用前缀上；默认读路径也由"事务级应用单元"保护——apply 只在 COMMIT/ABORT 之后放出记录，**单个事务超过 `max_records` 时先在副本侧暂存**，等边界到达再整体应用，不再出现"表页已应用、索引页未应用"的中间态（`tests/unit/test_replica_partial_transaction.py`），详见 [`docs/replication-correctness.md`](docs/replication-correctness.md)

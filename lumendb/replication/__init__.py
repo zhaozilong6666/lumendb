@@ -5,6 +5,7 @@ from .fence import PromotionFence
 from .lease import Lease, LeaseFence, LeaseKeeper
 from .quorum import (
     HeartbeatLoop,
+    MajorityWriteGuard,
     QuorumClient,
     QuorumCommitBarrier,
     QuorumNode,
@@ -17,6 +18,7 @@ __all__ = [
     "HeartbeatLoop",
     "Lease",
     "LeaseFence",
+    "MajorityWriteGuard",
     "MonitorState",
     "PromotionFence",
     "QuorumClient",

@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3076 passed（默认串行模式，本机 344s）；`LUMEN_CONCURRENT_DML=1` 为
-  3071 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3088 passed（默认串行模式，本机 344s）；`LUMEN_CONCURRENT_DML=1` 为
+  3083 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -183,7 +183,7 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
   元数据写入失败、活跃事务 checkpoint 后崩溃、WAL 轮转后崩溃；恢复结果与
   未崩溃基线一致。第 3 层可进入第 4 层。
 
-### 第 4 层：复制与只读副本（进行中）
+### 第 4 层：复制与只读副本（核心已完成，外围仍是 MVP 级）
 
 前置条件：第 3 层完成，WAL 具备稳定的段边界与基础 LSN。
 
@@ -275,7 +275,10 @@ follower 分叉时经 `QuorumNode.rebuild_callback` 后台重新基准备份并
 （本地页损坏 / 主库已回收旧页）时自动 `rebuild_from_scratch` 全量重拉，
 旧数据文件改名到 `broken-<时间戳>/` 保留取证、不删除，重建后仍是只读副本。
 网络分区时多数派不可达会明确失败，双写防护靠共享 fence + TTL 租约
-两层兜底，不是完整的多数派写确认。
+两层兜底；**多数派写确认**（`require_majority=True`）为每笔写加了事前闸门：
+最近一轮心跳应答不足半数就抛 `QuorumUnavailableError`（SQLSTATE `57P03`，
+重试策略 `retry_statement`——这笔一个字节都没写，分区恢复后重试同一事务
+即可），从根上堵住"两侧分区各自提交"的窗口。细节见下面第 4 层。
 
 **重启双写防护（fence/lease 打开即检）**：fence 与租约此前只接在运行中
 的写路径上，旧主库被 fence 后若进程崩溃重启，重开的裸 `Database` 不知道
@@ -312,16 +315,32 @@ keeper 续租失败通知；`lease_loss_stepdown=True` 时 keeper 失败会直�
 任期并清空投票，为旧主库自动停写提供任期依据；独立 `HeartbeatLoop` 可在后台
 周期发送心跳并在观察到更高任期时回调上层停写；回调异常只记录到 `last_callback_error`，不会终止心跳线程。
 
-**尚未完成，不能把第 4 层宣布为整体完成**：
+**第 4 层的核心能力已经清空，但外围几项还停在 MVP 级，所以不宣布"整体完成"**：
 
 - 自动故障切换的 **MVP 已做**（`ReplicationMonitor` 连续网络失败后自动
   `promote` + 共享 fence），客户端重定向 MVP 已做（`WALServer(redirect_to=...)` + `RedirectError`，
   `ReplicationMonitor` 会跟随最多 3 次），多数派投票和 TTL 写租约 MVP 已做
   （`QuorumNode.campaign()` / `Replica.promote_with_quorum()` / `Lease`）。
   leader 选举已有预投票、任期推进、心跳看门狗与双候选收敛；日志复制协商已有
-  逐条任期 + 拼接点校验 + 共同祖先截断 + `verified_commit_lsn` 自证。**仍未完成
-  的只剩一条**：网络分区下没有多数派写确认，双写防护靠共享 fence + TTL 租约
-  两层兜底（能拦住双写，但不是"写必须被多数派确认"）。
+  逐条任期 + 拼接点校验 + 共同祖先截断 + `verified_commit_lsn` 自证；**多数派
+  写确认已做**（见下）。这条清单已经清空。
+- **多数派写确认已做**：`Replica.promote_with_quorum(require_majority=True)`
+  把 `MajorityWriteGuard` 装在写围栏链最外层（先租约、再多数派），每笔写前
+  检查"最近一轮心跳应答数是否仍过半"，不足即抛 `QuorumUnavailableError`
+  （SQLSTATE `57P03` / `retry_statement`：这笔没写，分区恢复后重试安全）。
+  三个刻意的设计选择：
+  - **事前而不是事后**：`QuorumCommitBarrier` 管"多数派持有这次提交没有"
+    （超时抛 `40003`，结果未知）；闸门管"我还该不该写"（抛 `57P03`，确定
+    没写）。分区两侧各自本地成功才会产生冲突，所以只有写前拒绝能消掉窗口。
+  - **默认失败开放、可切失败关闭**：`last_acks < 0`（一轮都没跑过）时放行，
+    否则单机部署和刚提升的主库会在第一笔写上被误杀；`majority_strict=True`
+    把未知态也当失败，适合宁可停写不能分裂的场景。
+  - **测量过期即作废**：`last_acks` 记的是**实际发生过的**握手结果，连同
+    当时的集群规模一起存；扩容/缩容后规模对不上就退回未知态重新测，绝不
+    拿旧的应答数当证据。没有心跳循环时 `require_majority=True` 直接拒绝
+    提升——闸门的数据源就是心跳，装了也永远停在未知。
+  测试：`tests/unit/test_majority_write.py`（12 例，含"3 节点丢 1 个仍可写"
+  与"分区后写被拒且行数不变"）。
 - 复制流认证/TLS、压缩、二进制帧、长连接、断点续传与真实网络故障注入：
   **六项 MVP 都已做**，但都停在"能跑通、有测试钉住"这一级，离可运维还有距离
   （证书轮换要靠部署层；故障注入只覆盖本进程 socket 调用；续传在服务端重启后

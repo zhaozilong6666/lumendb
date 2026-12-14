@@ -73,6 +73,8 @@ class ReplicationMonitor:
         heartbeat_interval: float | None = None,
         sync_replication: bool = False,
         sync_timeout: float = 2.0,
+        require_majority: bool = False,
+        majority_strict: bool = False,
         serve_on: tuple[str, int] | None = None,
         election_timeout: float | None = None,
     ) -> None:
@@ -107,6 +109,9 @@ class ReplicationMonitor:
         self.heartbeat_interval = heartbeat_interval
         self.sync_replication = sync_replication
         self.sync_timeout = sync_timeout
+        #: 多数派写确认：提升后每笔写都要求最近一轮心跳仍过半，否则拒写。
+        self.require_majority = require_majority
+        self.majority_strict = majority_strict
         #: 提升成功后自动起 WALServer 的地址（None = 不起）；其他 follower
         #: 可以从这里追新主库，分叉 follower 也用它自动重建。
         self.serve_on = serve_on
@@ -289,6 +294,8 @@ class ReplicationMonitor:
                     ),
                     sync_replication=self.sync_replication,
                     sync_timeout=self.sync_timeout,
+                    require_majority=self.require_majority,
+                    majority_strict=self.majority_strict,
                     node_id=self.quorum.node_id,
                 )
             else:

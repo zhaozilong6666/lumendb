@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..errors import NotSupportedError, StorageError
+from ..errors import NotSupportedError, QuorumUnavailableError, StorageError
 from ..faults import check as _fault_check
 from ..services import ServiceRegistry
 from ._atomic import atomic_replace
@@ -739,9 +739,88 @@ class QuorumNode:
         self.last_matches: dict[str, int] = {}
         self.last_match_terms: dict[str, int] = {}
         self.heartbeat_persist_interval = max(0.0, float(heartbeat_persist_interval))
+        #: 最近一轮心跳有多少个节点（含自己）应答。``-1`` 表示"没有可用数据"。
+        #: 写路径的多数派检查只认这个数：它是**实际发生过的**握手结果，不是
+        #: 配置上"应该有的节点数"。初始 -1 让台账在首轮之前明确处于未知态，
+        #: 而不是假装"一个都没有"（那样会让刚当选的主库在第一笔写上就被拒）。
+        self.last_acks = -1
+        #: 最近一轮心跳发起时本节点以为的集群规模。用来识别"配置在测量之后
+        #: 变了"——集群从 3 个扩到 5 个时，旧的 acks=3 已经不代表多数派，
+        #: 必须退回未知态重新测量，而不是拿旧数字继续放行。
+        self._acks_cluster_size = -1
+        #: 多数派检查的硬开关：``True`` 时哪怕没有心跳数据也拒绝写入（失败
+        #: 关闭）。默认 ``False`` = 只有确实**观察到**失去多数派才停写。
+        self.require_majority_strict = False
         # 从持久化状态恢复：重启后的 status 不应该谎称"从没收到过心跳"。
         self._last_heartbeat_at = self.state.last_heartbeat_at or None
         self._last_heartbeat_from = self.state.last_heartbeat_from
+
+    @property
+    def cluster_size(self) -> int:
+        """集群总节点数（含自己；peers 误含自己时不重复计）。"""
+        return len(self.peers) + (0 if self.node_id in self.peers else 1)
+
+    def majority(self) -> int:
+        """过半所需的应答数：``cluster_size // 2 + 1``。"""
+        return self.cluster_size // 2 + 1
+
+    def majority_observed(self) -> bool | None:
+        """最近一轮心跳是否拿到了多数派。
+
+        ``None`` 表示还没有可用的心跳数据。两种情况都算未知：
+
+        * ``last_acks < 0``——一轮都没跑过；
+        * 测量时的集群规模与现在不同——扩容/缩容后旧的应答数已经不能直接
+          翻译成"是否过半"，宁可退回未知态等下一轮重新测。
+        """
+        if self.last_acks < 0:
+            return None
+        if self._acks_cluster_size != self.cluster_size:
+            return None
+        return self.last_acks >= self.majority()
+
+    def check_majority(self) -> None:
+        """写路径的多数派闸门：明确观察到失去多数派时抛错停写。
+
+        为什么放在"写之前"而不是"提交之后"：提交之后的检查只能告诉你
+        "结果未知"（数据已经落盘），而分区两侧各自继续写恰恰是**两边都
+        本地成功**才产生冲突。写前拒绝才是零代价的。
+
+        与同步复制屏障（``QuorumCommitBarrier``）的分工：
+
+        * 屏障管"多数派**持有**这次提交没有"（丢不丢，事后）；
+        * 这里管"我还算不算多数派一侧的主库"（该不该写，事前）。
+
+        没有心跳数据时默认放行（``last_acks < 0``），因为单机/未配心跳的
+        部署不该被这个闸门挡住；要失败关闭就把 ``require_majority_strict``
+        置真。
+        """
+        observed = self.majority_observed()
+        if observed is None:
+            if self.require_majority_strict:
+                raise QuorumUnavailableError(
+                    "还没有心跳证据，严格模式下拒绝写入",
+                    detail=(
+                        f"acks=未知 majority={self.majority()} "
+                        f"cluster_size={self.cluster_size}"
+                    ),
+                    hint="等心跳循环跑完一轮，或关掉 require_majority_strict",
+                )
+            return
+        if observed:
+            return
+        raise QuorumUnavailableError(
+            "失去多数派，拒绝写入",
+            detail=(
+                f"acks={self.last_acks}/{self.cluster_size} "
+                f"majority={self.majority()}; term={self.state.term}"
+            ),
+            hint=(
+                "本节点可能已被分区隔离；恢复与多数派的连通后重试同一事务。"
+                "这笔没有写入任何数据，不需要回滚"
+            ),
+        )
+
 
     def observe_lsn(self, lsn: int) -> None:
         """记录本节点已经追平到的 LSN；投票时用它拒绝落后的候选。"""
@@ -1433,6 +1512,10 @@ class QuorumNode:
                 match_terms[peer_id] = int(response.get("match_term", 0))
         self.last_matches = dict(matches)
         self.last_match_terms = dict(match_terms)
+        # 记录本轮的真实握手结果，供写路径的多数派闸门（check_majority）
+        # 判断"我还算不算多数派一侧"。这里记的是**实际应答数**，包含自己。
+        self.last_acks = len(acks)
+        self._acks_cluster_size = self.cluster_size
         if highest_term > term:
             with self._lock:
                 self.state.term = highest_term
@@ -1455,8 +1538,8 @@ class QuorumNode:
         now: float | None = None,
     ) -> float:
         """多数派心跳确认后续租；拿不到多数派就拒绝续租。"""
-        total_nodes = len(self.peers) + (0 if self.node_id in self.peers else 1)
-        majority = total_nodes // 2 + 1
+        total_nodes = self.cluster_size
+        majority = self.majority()
         acks, errors = self.heartbeat_round(last_lsn)
         if acks < majority:
             detail = (
@@ -1869,6 +1952,34 @@ class QuorumCommitBarrier:
         )
 
 
+class MajorityWriteGuard:
+    """把"仍属于多数派一侧"接成 ``Database.write_fence``。
+
+    ``Database`` 的写围栏只接受零参数回调，而多数派检查也要顺带跑别的
+    围栏（租约/任期），所以这里做串联：先跑 ``inner``（租约），再查多数派。
+    顺序有讲究——租约检查失败说明"这个节点的主库身份已经失效"，比"暂时
+    联系不上多数派"更根本，应该先报。
+    """
+
+    def __init__(self, node, *, inner=None) -> None:
+        self.node = node
+        self.inner = inner
+        #: 真正拦下写入的次数，运维/测试用来确认闸门在工作而不是形同虚设。
+        self.rejections = 0
+
+    def assert_writable(self) -> None:
+        if self.inner is not None:
+            self.inner()
+        try:
+            self.node.check_majority()
+        except QuorumUnavailableError:
+            self.rejections += 1
+            raise
+
+    def __call__(self) -> None:
+        self.assert_writable()
+
+
 class HeartbeatLoop:
     """后台 leader 心跳循环：定期向 peers 发 ``heartbeat``。
 
@@ -1998,6 +2109,7 @@ class HeartbeatLoop:
 
 __all__ = [
     "HeartbeatLoop",
+    "MajorityWriteGuard",
     "QuorumClient",
     "QuorumCommitBarrier",
     "QuorumNode",
