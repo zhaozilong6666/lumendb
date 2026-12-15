@@ -64,6 +64,7 @@ from .cost import (
     choose_build_side,
     distinct_estimate,
     filter_estimate,
+    index_access_estimate,
     join_estimate,
     limit_estimate,
     project_estimate,
@@ -1447,6 +1448,25 @@ class Binder:
             raise TypeMismatchError(f"{clause} 需要整数")
         return value
 
+    def _note_index_rejected(
+        self,
+        scan: PlanNode,
+        kind: str,
+        index_estimate: CostEstimate,
+        seq_estimate: CostEstimate,
+    ) -> None:
+        """索引候选存在但代价更高：把决策依据留在基表扫描的 EXPLAIN 上。"""
+        if not isinstance(scan, Scan) or scan.estimated is None:
+            return
+        scan.estimated = dataclasses.replace(
+            scan.estimated,
+            reason=(
+                scan.estimated.reason
+                + f"；{kind}索引命中但代价 index≈{index_estimate.total:.0f} "
+                f"≥ seq≈{seq_estimate.total:.0f}，选顺序扫描"
+            ),
+        )
+
     def _try_index_lookup(
         self, where, schema: Schema, scan: PlanNode
     ) -> Optional[PlanNode]:
@@ -1484,7 +1504,13 @@ class Binder:
             _stats_equality_selectivity(self.catalog, left, schema)
             or EQ_SELECTIVITY
         )
-        estimate = filter_estimate(base, selectivity)
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(
+            base, selectivity, algorithm="index_lookup"
+        )
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "等值", estimate, seq_estimate)
+            return None
         return IndexLookup(
             columns=scan.columns,
             table=scan.table,
@@ -1502,6 +1528,7 @@ class Binder:
                 reason=(
                     f"等值谓词命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexScan≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -1569,10 +1596,14 @@ class Binder:
         stats_selectivity = _stats_range_selectivity(
             self.catalog, column_ref, schema, low, high
         )
-        estimate = filter_estimate(
-            base,
-            stats_selectivity if stats_selectivity is not None else RANGE_SELECTIVITY,
+        selectivity = (
+            stats_selectivity if stats_selectivity is not None else RANGE_SELECTIVITY
         )
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(base, selectivity, algorithm="index_range")
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "范围", estimate, seq_estimate)
+            return None
         return IndexRange(
             columns=scan.columns,
             table=scan.table,
@@ -1593,6 +1624,7 @@ class Binder:
                 reason=(
                     f"范围谓词命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )

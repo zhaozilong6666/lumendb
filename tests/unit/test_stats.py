@@ -67,6 +67,28 @@ def test_explain_reports_index_choice_reason(tmp_path):
         db.close()
 
 
+def test_index_choice_compares_costs_before_using_index(tmp_path):
+    """索引不是规则命中即用：命中面太大时要让位给顺序扫描。"""
+    db = Database(tmp_path / "index_cost")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        for i in range(1000):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, 1)")
+        db.execute_one("CREATE INDEX ix_v ON t (v)")
+        db.execute_one("ANALYZE t")
+
+        broad = _plan(db, "SELECT id FROM t WHERE v = 1")
+        assert "IndexScan" not in broad, broad
+        assert "选顺序扫描" in broad, broad
+        assert "代价 index≈" in broad, broad
+
+        narrow = _plan(db, "SELECT v FROM t WHERE id = 500")
+        assert "IndexScan t [t_pkey(id) = (500)]" in narrow, narrow
+        assert "代价 index≈" in narrow and "< seq≈" in narrow, narrow
+    finally:
+        db.close()
+
+
 def test_analyze_histogram_drives_range_estimate(tmp_path):
     db = Database(tmp_path / "range")
     try:

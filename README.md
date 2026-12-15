@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3088 个自动化测试**（`python -m pytest tests -q`，本机实测 403 秒；CI 上 Ubuntu 明显更快，
+- **3092 个自动化测试**（`python -m pytest tests -q`，本机实测 350 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
@@ -324,12 +324,12 @@ CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 - [x] SQL 词法、语法、AST
 - [x] 绑定、类型检查、表达式编译
 - [x] 火山模型执行器（Scan/Filter/Project/Join/Aggregate/Sort/Limit）
-- [x] 等值与范围的索引选择（`EXPLAIN` 可见）
+- [x] 等值与范围的索引选择：`EXPLAIN` 可见，且命中索引后再与顺序扫描比代价（B+ 树树高 + 回堆成本），命中面过大时让位给顺序扫描，`reason=` 写出 `index≈/seq≈` 与结论
 - [x] PostgreSQL wire protocol（simple + extended query，支持 `$1` 参数绑定）
 - [x] `VACUUM`：离线重排 RID/重建索引；有活跃事务时转保 RID 在线回收
 - [x] autovacuum：`TableDef` 上一本内存死行账，UPDATE/upsert 记 1、DELETE 记 affected，提交收尾时跨过 `max(autovacuum_threshold, autovacuum_scale_percent% × 行数)`（默认 50 / 10%）且没有别的活跃事务就自己跑一次 `VACUUM`；`--autovacuum-interval-ms n` 另起 daemon 线程 `lumendb-autovacuum` 按 naptime 扫目录，提交点记欠账时叫醒它，两边用一把非阻塞闸门互斥。`--no-autovacuum` / 只读副本不起线程（`tests/unit/test_autovacuum.py` 21 例）
 - [x] 文件级空间回收：元数据页空闲表 + 离线 VACUUM 链尾空页、旧索引树、普通 DML 旧目录中间根，提交后才复用；关闭前先 checkpoint 再截文件尾
-- [x] 代价模型基础设施：`plan/cost.py` 提供扫描/过滤/连接/投影/聚合/排序/集合/`LIMIT` 基数与 CPU 估算，`EXPLAIN` 输出 `rows≈/cpu≈` 标注，并作为左深连接顺序与哈希构建侧选择的输入
+- [x] 代价模型基础设施：`plan/cost.py` 提供扫描/过滤/连接/投影/聚合/排序/集合/`LIMIT` 基数与 CPU 估算，`EXPLAIN` 输出 `rows≈/cpu≈` 标注，并作为左深连接顺序、哈希构建侧和索引访问路径取舍的输入
 - [x] 哈希连接构建侧选择：INNER 连接按估算选择较小的一侧建表，`EXPLAIN` 显示 `[build=left/right]`
 - [x] 左深动态规划连接顺序：3–8 个源按子集枚举选择 `rows + cpu` 最小的顺序；逗号连接和纯 INNER 显式 `JOIN` 链都会重排，外连接/混合 `JOIN`/超过 8 源保持原序；输出列顺序由投影还原；`EXPLAIN` 标记 `[order=dp] [candidates=N]`，并在最外层连接下逐条展开候选顺序的代价（`candidate 1/N* ...: rows≈ cpu≈ total≈`，`*` 为胜出者）
 - [x] 唯一/主键约束 `DEFERRABLE`：事务内暂存重复键，`COMMIT` 或 `SET CONSTRAINTS ... IMMEDIATE` 时统一校验

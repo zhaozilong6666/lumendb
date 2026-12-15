@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from lumendb.plan.cost import (
@@ -12,6 +14,7 @@ from lumendb.plan.cost import (
     distinct_estimate,
     equality_selectivity,
     filter_estimate,
+    index_access_estimate,
     join_estimate,
     limit_estimate,
     project_estimate,
@@ -40,6 +43,30 @@ def test_filter_estimate_clamps_selectivity():
     assert filter_estimate(child, 0).rows == 1
     assert filter_estimate(child, 1).rows == 100
     assert filter_estimate(child, 0.5).rows == 50
+
+
+def test_index_access_estimate_pays_probe_and_random_fetch():
+    base = scan_estimate(1000)
+    est = index_access_estimate(base, 0.01, algorithm="index_lookup")
+    assert est.rows == pytest.approx(10)
+    assert est.cpu > math.log(1000, 100)  # 至少付一次树高
+    assert est.algorithm == "index_lookup"
+    assert est.confidence == "stats"
+    assert est.total < filter_estimate(base, 0.01).total
+
+
+def test_index_access_estimate_loses_when_selectivity_is_high():
+    base = scan_estimate(10000)
+    indexed = index_access_estimate(base, 0.5, algorithm="index_range")
+    sequential = filter_estimate(base, 0.5)
+    assert indexed.rows == pytest.approx(5000)
+    assert indexed.total > sequential.total
+
+
+def test_index_access_estimate_clamps_selectivity():
+    base = scan_estimate(100)
+    assert index_access_estimate(base, 0, algorithm="x").rows == 1
+    assert index_access_estimate(base, 2, algorithm="x").rows == 100
 
 
 def test_equality_selectivity_has_floor():

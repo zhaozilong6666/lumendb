@@ -27,6 +27,10 @@ MIN_SELECTIVITY = 0.01
 RANGE_SELECTIVITY = 0.33
 OTHER_SELECTIVITY = 0.5
 
+#: 索引回堆在大表上的随机 IO 惩罚上限（相对顺序读的倍数）；小表按表规模
+#: 缩放。命中行数占大比例时索引会输给全表扫描，这时优化器应当选顺序扫描。
+INDEX_FETCH_FACTOR = 4.0
+
 
 @dataclass(frozen=True)
 class CostEstimate:
@@ -89,6 +93,36 @@ def filter_estimate(
         cpu=child.cpu + rows,
         confidence=child.confidence,
         algorithm="filter",
+        reason=reason,
+    )
+
+
+def index_access_estimate(
+    base: CostEstimate,
+    selectivity: float,
+    *,
+    algorithm: str,
+    reason: str = "",
+) -> CostEstimate:
+    """索引访问路径的代价：一次 B+ 树下降 + 命中行逐行回堆。
+
+    树高按 B+ 树扇出 100 估（``log_100(rows)``），回堆按 ``INDEX_FETCH_FACTOR``
+    加权。调用方拿它与同选择率下的 ``filter_estimate(base, ...)``（顺序扫描 +
+    过滤）比 ``total``：低选择性时索引只付树高，高选择性时被回堆成本拖垮。
+    """
+    selectivity = min(max(float(selectivity), MIN_SELECTIVITY), 1.0)
+    rows = _positive(base.rows * selectivity)
+    # B+ 树典型扇出在 100 量级，树高因此是 log_N / log_100，而非 log2。
+    probe = math.log(max(base.rows, 10.0), 100.0)
+    # 回表成本随表规模增长：小表几乎都落在同一个缓冲页里，大表才会真正
+    # 跨页随机 IO。上限 INDEX_FETCH_FACTOR 封住超大表的惩罚。
+    fetch = min(INDEX_FETCH_FACTOR, max(0.5, math.log10(max(base.rows, 1.0))))
+    cpu = probe + rows * fetch
+    return CostEstimate(
+        rows=rows,
+        cpu=cpu,
+        confidence=base.confidence,
+        algorithm=algorithm,
         reason=reason,
     )
 
