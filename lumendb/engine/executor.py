@@ -952,6 +952,15 @@ class Executor:
                 # 复合边界是整段 tuple 比较：a=1 AND b>2 的下界 (1,2)
                 # 也放过 a=2 的行，必须按等值前缀复核。
                 continue
+            if node.like_prefix is not None:
+                # 字符串后继 upper bound 在多数 collation 下安全，但仍按原始
+                # 字面前缀复核一次：一是防 Unicode 进位/排序规则差异，二是
+                # 防 TEXT / VARCHAR 混排时的边界走偏。字符串列才走这条路径。
+                value = row_key[0]
+                if not isinstance(value, str) or not value.startswith(
+                    node.like_prefix
+                ):
+                    continue
             yield tuple(values)
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:

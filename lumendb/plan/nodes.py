@@ -133,6 +133,9 @@ class IndexRange(PlanNode):
     #: 复合索引前缀的等值列值。复合 tuple 边界会放进别的前缀行，执行时
     #: 必须按这几个值复核，否则 ``a=1 AND b>2`` 会把 ``a=2`` 的行也扫进来。
     prefix_equal: tuple = ()
+    #: 非 None 时表示这是 ``col LIKE 'prefix%'`` 的路径；上界是前缀的字符串
+    #: 后继。执行时按这个字面前缀复核，防御 collation 差异和边界进位误差。
+    like_prefix: Optional[str] = None
     #: 非 None 时按历史目标点回堆解析版本；索引项只提供候选根 RID。
     as_of_lsn: Optional[int] = None
     #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
@@ -148,6 +151,8 @@ class IndexRange(PlanNode):
             if self.prefix_equal
             else ""
         )
+        if self.like_prefix is not None:
+            prefix_text += f"LIKE {self.like_prefix!r}% "
         text = (
             f"IndexRangeScan {self.table} "
             f"[{self.index_name}({', '.join(self.index_columns)})] "

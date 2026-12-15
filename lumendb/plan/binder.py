@@ -1145,6 +1145,8 @@ class Binder:
                 range_node = self._try_index_range(select.where, schema, node)
                 if range_node is None:
                     range_node = self._try_composite_range(select.where, schema, node)
+                if range_node is None:
+                    range_node = self._try_index_like(select.where, schema, node)
                 predicate, _ = self.compile(select.where, schema, allow_agg=False)
                 child = range_node if range_node is not None else node
                 # IndexRange 已经按范围选择率估过一次；上层 Filter 只是复核
@@ -1844,6 +1846,107 @@ class Binder:
                 algorithm=estimate.algorithm,
                 reason=(
                     f"范围谓词命中索引；SeqScan≈{base.rows:.0f} → "
+                    f"IndexRange≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _like_prefix_bounds(pattern: str) -> Optional[tuple[str, str]]:
+        """把 ``'abc%'`` 转成半开范围 ``('abc', 'abd')``。
+
+        只接受"尾部恰好一个 ``%``、前面没有通配符"的模式；``%`` 在中间、
+        ``_`` 单字符通配、空前缀都不转，交给 Filter 精确求值。上界取最后一个
+        字符的码点 +1；末位是 ``\\uffff`` 时逐位进位，全部进位失败（模式前缀
+        全由 ``\\uffff`` 组成）时返回 None，宁可退回顺序扫描也不构造错边界。
+        """
+        if not pattern.endswith("%") or not pattern[:-1]:
+            return None
+        prefix = pattern[:-1]
+        if "%" in prefix or "_" in prefix:
+            return None
+        chars = list(prefix)
+        while chars:
+            code = ord(chars[-1])
+            if code < 0x10FFFF:
+                chars[-1] = chr(code + 1)
+                return prefix, "".join(chars)
+            chars.pop()
+        return None
+
+    def _try_index_like(
+        self, where, schema: Schema, scan: PlanNode
+    ) -> Optional[PlanNode]:
+        """识别 ``col LIKE 'prefix%'`` 并转成 B+ 树前缀范围扫描。
+
+        严格限定形状：单个字符串字面量、不带 ESCAPE、非 ``NOT LIKE``、尾部
+        一个 ``%`` 且前缀非空；列必须是字符串类型且有单列索引。任何其他
+        形状都退回上层 Filter——索引路径只做能保证与 LIKE 语义等价的匹配。
+        """
+        if not isinstance(scan, Scan) or not isinstance(where, Like):
+            return None
+        if where.negated or where.escape is not None:
+            return None
+        if not isinstance(where.operand, ColumnRef) or not isinstance(
+            where.pattern, Literal
+        ):
+            return None
+        pattern = where.pattern.value
+        if not isinstance(pattern, str):
+            return None
+        bounds = self._like_prefix_bounds(pattern)
+        if bounds is None:
+            return None
+        prefix, upper = bounds
+
+        table = self.catalog.get_table(scan.table)
+        if not table.indexes:
+            return None
+        index = table.index_for_columns((where.operand.name.lower(),))
+        if index is None or len(index.columns) != 1:
+            return None
+        column = table.column(where.operand.name.lower())
+        if not column.type.is_string:
+            return None
+        try:
+            low_key = (column.type.coerce(prefix),)
+            high_key = (column.type.coerce(upper),)
+        except (ValueError, TypeError, TypeMismatchError, NotSupportedError):
+            return None
+
+        base = scan.estimated or unknown_estimate()
+        stats_selectivity = _stats_range_selectivity(
+            self.catalog, where.operand, schema, prefix, upper
+        )
+        selectivity = (
+            stats_selectivity if stats_selectivity is not None else RANGE_SELECTIVITY
+        )
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(base, selectivity, algorithm="index_range")
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "LIKE 前缀", estimate, seq_estimate)
+            return None
+        return IndexRange(
+            columns=scan.columns,
+            table=scan.table,
+            alias=scan.alias,
+            index_name=index.name,
+            index_columns=index.columns,
+            low=low_key,
+            high=high_key,
+            low_inclusive=True,
+            high_inclusive=False,
+            like_prefix=prefix,
+            as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
+            estimated=CostEstimate(
+                rows=estimate.rows,
+                cpu=estimate.cpu,
+                confidence=estimate.confidence,
+                algorithm=estimate.algorithm,
+                reason=(
+                    f"LIKE 前缀谓词命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
                     f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
