@@ -130,6 +130,9 @@ class IndexRange(PlanNode):
     high: Optional[tuple] = None
     low_inclusive: bool = True
     high_inclusive: bool = True
+    #: 复合索引前缀的等值列值。复合 tuple 边界会放进别的前缀行，执行时
+    #: 必须按这几个值复核，否则 ``a=1 AND b>2`` 会把 ``a=2`` 的行也扫进来。
+    prefix_equal: tuple = ()
     #: 非 None 时按历史目标点回堆解析版本；索引项只提供候选根 RID。
     as_of_lsn: Optional[int] = None
     #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
@@ -140,10 +143,15 @@ class IndexRange(PlanNode):
         upper = ", ".join(repr(v) for v in self.high) if self.high else "+inf"
         left = "[" if self.low_inclusive else "("
         right = "]" if self.high_inclusive else ")"
+        prefix_text = (
+            f"prefix=({', '.join(repr(v) for v in self.prefix_equal)}) "
+            if self.prefix_equal
+            else ""
+        )
         text = (
             f"IndexRangeScan {self.table} "
             f"[{self.index_name}({', '.join(self.index_columns)})] "
-            f"{left}{lower}, {upper}{right}"
+            f"{prefix_text}{left}{lower}, {upper}{right}"
         )
         if self.as_of_lsn is not None:
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)

@@ -1140,6 +1140,8 @@ class Binder:
                 node = lookup
             else:
                 range_node = self._try_index_range(select.where, schema, node)
+                if range_node is None:
+                    range_node = self._try_composite_range(select.where, schema, node)
                 predicate, _ = self.compile(select.where, schema, allow_agg=False)
                 child = range_node if range_node is not None else node
                 # IndexRange 已经按范围选择率估过一次；上层 Filter 只是复核
@@ -1709,6 +1711,157 @@ class Binder:
                 algorithm=estimate.algorithm,
                 reason=(
                     f"范围谓词命中索引；SeqScan≈{base.rows:.0f} → "
+                    f"IndexRange≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _parse_range_terms(term):
+        """单个范围条件 → ``(列, 下界, 上界, 含下界, 含上界)``；不识别返回 None。"""
+        if isinstance(term, Between):
+            if (
+                term.negated
+                or not isinstance(term.operand, ColumnRef)
+                or not isinstance(term.low, Literal)
+                or not isinstance(term.high, Literal)
+                or term.low.value is None
+                or term.high.value is None
+            ):
+                return None
+            return term.operand, term.low.value, term.high.value, True, True
+        if isinstance(term, BinaryOp) and term.op in (">", ">=", "<", "<="):
+            left, right, op = term.left, term.right, term.op
+            if isinstance(left, Literal) and isinstance(right, ColumnRef):
+                left, right = right, left
+                op = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}[op]
+            if (
+                not isinstance(left, ColumnRef)
+                or not isinstance(right, Literal)
+                or right.value is None
+            ):
+                return None
+            low = high = None
+            low_inc = high_inc = True
+            if op == ">":
+                low, low_inc = right.value, False
+            elif op == ">=":
+                low = right.value
+            elif op == "<":
+                high, high_inc = right.value, False
+            else:
+                high = right.value
+            return left, low, high, low_inc, high_inc
+        return None
+
+    def _try_composite_range(
+        self, where, schema: Schema, scan: PlanNode
+    ) -> Optional[PlanNode]:
+        """识别 ``a = 1 AND b > 2`` 这类命中复合索引前缀 + 范围的条件。
+
+        索引列必须严格排成 ``[等值列...] + [范围列]``，别的形状留给全表扫描。
+        执行器按 ``prefix_equal`` 复核边界泄露的其他前缀行。
+        """
+        if not isinstance(scan, Scan):
+            return None
+        if not isinstance(where, BinaryOp) or where.op != "AND":
+            return None
+
+        terms: list = []
+        pending = [where]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, BinaryOp) and item.op == "AND":
+                pending.append(item.right)
+                pending.append(item.left)
+            else:
+                terms.append(item)
+
+        equalities: dict[str, Any] = {}
+        range_column: Optional[ColumnRef] = None
+        low = high = None
+        low_inclusive = high_inclusive = True
+        for term in terms:
+            if isinstance(term, BinaryOp) and term.op == "=":
+                ref, literal = _column_literal_pair(term)
+                if ref is None or literal is None or literal.value is None:
+                    return None
+                try:
+                    pos = schema.resolve(ref.table, ref.name)
+                    meta = schema.columns[pos]
+                    source = meta.source_table
+                    if source is None or meta.name.lower() in equalities:
+                        return None
+                    column = self.catalog.get_table(source).column(meta.name)
+                    equalities[meta.name.lower()] = column.type.coerce(literal.value)
+                except (BinderError, ValueError, KeyError):
+                    return None
+                continue
+            if range_column is not None:
+                return None
+            parsed = self._parse_range_terms(term)
+            if parsed is None:
+                return None
+            range_column, low, high, low_inclusive, high_inclusive = parsed
+
+        if not equalities or range_column is None:
+            return None
+        range_name = range_column.name.lower()
+        if range_name in equalities:
+            return None
+
+        table = self.catalog.get_table(scan.table)
+        candidates: list[tuple[Any, list[str]]] = []
+        for index in table.indexes.values():
+            cols = [c.lower() for c in index.columns]
+            if (
+                len(cols) == len(equalities) + 1
+                and cols[-1] == range_name
+                and set(cols[:-1]) == set(equalities)
+            ):
+                candidates.append((index, cols))
+        if not candidates:
+            return None
+        index, cols = max(candidates, key=lambda item: len(item[1]))
+
+        column = table.column(range_name)
+        try:
+            low_value = column.type.coerce(low) if low is not None else None
+            high_value = column.type.coerce(high) if high is not None else None
+        except ValueError:
+            return None
+        prefix = tuple(equalities[c] for c in cols[:-1])
+        low_key = prefix + ((low_value,) if low_value is not None else ())
+        high_key = prefix + ((high_value,) if high_value is not None else ())
+
+        base = scan.estimated or unknown_estimate()
+        selectivity = self._predicate_selectivity(where, schema)
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(base, selectivity, algorithm="index_range")
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "复合范围", estimate, seq_estimate)
+            return None
+        return IndexRange(
+            columns=scan.columns,
+            table=scan.table,
+            alias=scan.alias,
+            index_name=index.name,
+            index_columns=index.columns,
+            low=low_key,
+            high=high_key if high is not None else None,
+            low_inclusive=low_inclusive,
+            high_inclusive=high_inclusive,
+            prefix_equal=prefix,
+            as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
+            estimated=CostEstimate(
+                rows=estimate.rows,
+                cpu=estimate.cpu,
+                confidence=estimate.confidence,
+                algorithm=estimate.algorithm,
+                reason=(
+                    f"复合范围谓词命中索引 {index.name}；SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
                     f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),

@@ -884,6 +884,14 @@ class Executor:
             row_key = self._key_for(table, index, values)
             if row_key is None or tuple(row_key) != tuple(key[:prefix]):
                 continue  # 陈旧索引项：这一行的目标键已不在该范围内
+            if (
+                node.prefix_equal
+                and tuple(row_key[: len(node.prefix_equal)])
+                != tuple(node.prefix_equal)
+            ):
+                # 复合边界是整段 tuple 比较：a=1 AND b>2 的下界 (1,2)
+                # 也放过 a=2 的行，必须按等值前缀复核。
+                continue
             yield tuple(values)
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:
