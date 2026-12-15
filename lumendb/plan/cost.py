@@ -103,17 +103,19 @@ def index_access_estimate(
     *,
     algorithm: str,
     reason: str = "",
+    probes: int = 1,
 ) -> CostEstimate:
-    """索引访问路径的代价：一次 B+ 树下降 + 命中行逐行回堆。
+    """索引访问路径的代价：``probes`` 次 B+ 树下降 + 命中行逐行回堆。
 
     树高按 B+ 树扇出 100 估（``log_100(rows)``），回堆按 ``INDEX_FETCH_FACTOR``
-    加权。调用方拿它与同选择率下的 ``filter_estimate(base, ...)``（顺序扫描 +
-    过滤）比 ``total``：低选择性时索引只付树高，高选择性时被回堆成本拖垮。
+    加权。``probes`` 用于 ``IN (v1, v2, ...)`` 这类一次查询做多次点查的场景：
+    每个值付一次树下降，命中行合起来才按回堆代价算。调用方拿它与同选择率
+    下的 ``filter_estimate(base, ...)``（顺序扫描 + 过滤）比 ``total``。
     """
     selectivity = min(max(float(selectivity), MIN_SELECTIVITY), 1.0)
     rows = _positive(base.rows * selectivity)
     # B+ 树典型扇出在 100 量级，树高因此是 log_N / log_100，而非 log2。
-    probe = math.log(max(base.rows, 10.0), 100.0)
+    probe = math.log(max(base.rows, 10.0), 100.0) * max(1, int(probes))
     # 回表成本随表规模增长：小表几乎都落在同一个缓冲页里，大表才会真正
     # 跨页随机 IO。上限 INDEX_FETCH_FACTOR 封住超大表的惩罚。
     fetch = min(INDEX_FETCH_FACTOR, max(0.5, math.log10(max(base.rows, 1.0))))

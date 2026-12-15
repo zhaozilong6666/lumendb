@@ -128,6 +128,7 @@ from ..plan.nodes import (
     Distinct,
     EvalContext,
     Filter,
+    IndexInLookup,
     IndexLookup,
     IndexRange,
     Join,
@@ -751,6 +752,9 @@ class Executor:
         if isinstance(node, IndexLookup):
             yield from self._index_lookup(node, txn)
             return
+        if isinstance(node, IndexInLookup):
+            yield from self._index_in_lookup(node, txn)
+            return
         if isinstance(node, IndexRange):
             yield from self._index_range(node, txn)
             return
@@ -838,6 +842,62 @@ class Executor:
             if self._key_for(table, index, values) != list(node.key):
                 continue
             yield tuple(values)
+
+    def _index_in_lookup(
+        self, node: IndexInLookup, txn: Transaction
+    ) -> Iterator[tuple]:
+        """``IN (v1, v2, ...)``：逐键点查，去重后输出。
+
+        一个 RID 的索引列只能有一个值，正常情况下不会被两个键同时命中；
+        但陈旧索引项可能让旧键指向新行，复核仍以堆里的目标版本为准。用
+        ``seen`` 再兜一层，避免任何路径下同一行被输出两次。
+        """
+        table = self._catalog.get_table(node.table)
+        index = table.indexes.get(node.index_name)
+        if index is None:
+            # 计划生成后索引被删：退化成全表扫描 + 原位复核（AS OF 一并带过去）。
+            scan = Scan(
+                columns=node.columns,
+                table=node.table,
+                alias=node.alias,
+                as_of_lsn=node.as_of_lsn,
+                as_of_time=node.as_of_time,
+            )
+            positions = [table.column_index(c) for c in node.index_columns]
+            wanted = {tuple(key) for key in node.keys}
+            for values in self._scan(scan, txn):
+                if tuple(values[pos] for pos in positions) in wanted:
+                    yield tuple(values)
+            return
+        tree = self._tree_for(table, index)
+        heap = HeapFile(self._bp, table, self._txns)
+        entries = None
+        target = node.as_of_lsn
+        floor = 0
+        if target is not None:
+            entries, floor = self._as_of_context(int(target))
+        seen: set[int] = set()
+        for key in node.keys:
+            key_list = list(key)
+            for rid in tree.lookup(txn, key_list):
+                if rid in seen:
+                    continue
+                if entries is None:
+                    values = heap.get(txn, rid)
+                else:
+                    values = heap.get_at(
+                        rid,
+                        entries,
+                        int(target),
+                        assume_committed_before=floor,
+                        strict_unknown_xmax=True,
+                    )
+                if values is None:
+                    continue
+                if self._key_for(table, index, values) != key_list:
+                    continue
+                seen.add(rid)
+                yield tuple(values)
 
     def _index_range(self, node: IndexRange, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)

@@ -23,7 +23,7 @@ LumenDB 是一个**从零手写**的关系型数据库系统。它不依赖任�
 | 完整性 | `lumendb check`：B+ 树结构、索引↔堆一致、唯一键、外键、空闲表、提交账本六类不变量，可对崩溃后的目录直接跑；掉电模糊测试每次恢复后都会跑一遍 | `tests/unit/test_integrity.py`：逐项**先制造损坏**再看检查器是否指名报出来 |
 | 崩溃恢复 | WAL + ARIES 风格 redo/undo，pageLSN 幂等重放；**可选异步提交**（`async_commit_interval_ms`，等价 PG 的 `synchronous_commit=off`） | `tests/crash/test_recovery.py`：数据页不落盘直接"崩溃"，重开后校验；异步提交的掉电契约见 `tests/crash/test_async_commit_recovery.py` |
 | 并发控制 | MVCC 快照隔离（读并发）+ **行 / 唯一键 / DDL 三级写锁**（`row`、`ukey`、`ddl`、`catalog` 四类资源，冲突 `40001` 快速失败）+ first-updater-wins 版本冲突检测 | `tests/unit/test_concurrency.py`：不同行并行提交、同一行/同一唯一键冲突、外键并发、并发 DDL |
-| 查询执行 | 火山模型算子 + 哈希连接 + 等值/范围索引选择（含复合索引的等值查找与前缀范围） | `EXPLAIN` 输出与实际执行路径对照 |
+| 查询执行 | 火山模型算子 + 哈希连接 + 等值/范围/IN 列表索引选择（含复合索引的等值查找与前缀范围） | `EXPLAIN` 输出与实际执行路径对照 |
 | 协议 | PostgreSQL v3 wire protocol（simple + extended query，支持 `$1` 参数绑定） | `tests/unit/test_pgwire.py` 走真实 socket；可用 `psql` 直连 |
 | 复制 | TCP 物理 WAL 流、分块基准备份、token 认证、zlib 压缩响应、可选 TLS、多副本槽位、页级增量基准备份、重定向、只读副本、LSN 延迟、手动/自动提升、多数派投票、心跳 RPC/独立心跳循环/多数派续租、TTL 写租约、租约锁/后台续租、副本提升自动续租/租约写围栏/租约丢失自动降级/自动提升租约 | `tests/unit/test_replication.py`：本地与真实 TCP 两条路径；生命周期与围栏见 `tests/unit/test_replication_lifecycle.py`、`tests/unit/test_write_fence.py` |
 | 进程模型 | 数据目录独占锁（OS 级字节锁），拒绝双开 | `tests/unit/test_filelock.py`：第二个打开者必须失败 |
@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3103 个自动化测试**（`python -m pytest tests -q`，本机实测 445 秒；CI 上 Ubuntu 明显更快，
+- **3117 个自动化测试**（`python -m pytest tests -q`，本机实测 418 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
@@ -324,7 +324,7 @@ CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 - [x] SQL 词法、语法、AST
 - [x] 绑定、类型检查、表达式编译
 - [x] 火山模型执行器（Scan/Filter/Project/Join/Aggregate/Sort/Limit）
-- [x] 等值与范围的索引选择：`EXPLAIN` 可见，且命中索引后再与顺序扫描比代价（B+ 树树高 + 回堆成本），命中面过大时让位给顺序扫描，`reason=` 写出 `index≈/seq≈` 与结论；复合索引支持纯 AND 等值链覆盖全部索引列的多列查找（取最长键），混入任何未覆盖谓词则退回全表扫描
+- [x] 等值与范围的索引选择：`EXPLAIN` 可见，且命中索引后再与顺序扫描比代价（B+ 树树高 + 回堆成本），命中面过大时让位给顺序扫描，`reason=` 写出 `index≈/seq≈` 与结论；复合索引支持纯 AND 等值链覆盖全部索引列的多列查找（取最长键），混入任何未覆盖谓词则退回全表扫描；同列 `IN (v1, v2, ...)` 与等价的 OR 等值链按多次点查 + RID 去重合为一次索引扫描，字面量去重保序，命中 NULL / `NOT IN` / 异列 OR 退回 Filter
 - [x] PostgreSQL wire protocol（simple + extended query，支持 `$1` 参数绑定）
 - [x] `VACUUM`：离线重排 RID/重建索引；有活跃事务时转保 RID 在线回收
 - [x] autovacuum：`TableDef` 上一本内存死行账，UPDATE/upsert 记 1、DELETE 记 affected，提交收尾时跨过 `max(autovacuum_threshold, autovacuum_scale_percent% × 行数)`（默认 50 / 10%）且没有别的活跃事务就自己跑一次 `VACUUM`；`--autovacuum-interval-ms n` 另起 daemon 线程 `lumendb-autovacuum` 按 naptime 扫目录，提交点记欠账时叫醒它，两边用一把非阻塞闸门互斥。`--no-autovacuum` / 只读副本不起线程（`tests/unit/test_autovacuum.py` 21 例）

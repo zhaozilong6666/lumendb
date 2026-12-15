@@ -159,6 +159,32 @@ class IndexRange(PlanNode):
 
 
 @dataclass
+class IndexInLookup(PlanNode):
+    """``col IN (v1, v2, ...)`` 命中索引：多次点查后去重输出。"""
+
+    table: str = ""
+    alias: str = ""
+    index_name: str = ""
+    index_columns: tuple = ()
+    #: 去重后的点查键，每个都是与 index_columns 等长的 tuple
+    keys: tuple[tuple, ...] = ()
+    as_of_lsn: Optional[int] = None
+    as_of_time: Optional[str] = None
+
+    def describe(self) -> str:
+        values = " | ".join(
+            ", ".join(repr(v) for v in key) for key in self.keys
+        )
+        text = (
+            f"IndexScan {self.table} "
+            f"[{self.index_name}({', '.join(self.index_columns)}) IN {values}]"
+        )
+        if self.as_of_lsn is not None:
+            text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
+        return text
+
+
+@dataclass
 class CteScan(PlanNode):
     """``WITH ...`` 定义的命名子查询；child 是已经绑定好的计划。"""
 

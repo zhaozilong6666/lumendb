@@ -79,6 +79,7 @@ from .nodes import (
     Distinct,
     EvalContext,
     Filter,
+    IndexInLookup,
     IndexLookup,
     IndexRange,
     Join,
@@ -1135,6 +1136,8 @@ class Binder:
         ):
             lookup = self._try_index_lookup(select.where, schema, node)
             if lookup is None:
+                lookup = self._try_index_in(select.where, schema, node)
+            if lookup is None:
                 lookup = self._try_composite_lookup(select.where, schema, node)
             if lookup is not None:
                 node = lookup
@@ -1550,6 +1553,136 @@ class Binder:
                 reason=(
                     f"复合等值谓词命中索引 {index.name}；SeqScan≈{base.rows:.0f} → "
                     f"IndexScan≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                ),
+            ),
+        )
+
+    def _collect_or_equalities(self, expr, schema: Schema):
+        """把 ``col = v1 OR col = v2 ...`` 收成 ``(ColumnRef, [值...])``。
+
+        要求 OR 链上每一片都是同一列的 ``= 常量``，且常量非 NULL。混入
+        其他形状就返回 ``(None, [])``——索引路径不挂 Filter，漏掉任何
+        谓词都会改变结果集。NULL 常量同样拒绝：``col = NULL`` 永远不是
+        TRUE，交给上层 Filter 求值更安全。
+        """
+        pending = [expr]
+        ref: Optional[ColumnRef] = None
+        values: list = []
+        while pending:
+            item = pending.pop(0)
+            if isinstance(item, BinaryOp) and item.op == "OR":
+                pending.insert(0, item.right)
+                pending.insert(0, item.left)
+                continue
+            left, right = item.left, item.right
+            if isinstance(right, ColumnRef) and isinstance(left, Literal):
+                left, right = right, left
+            if not isinstance(left, ColumnRef) or not isinstance(right, Literal):
+                return None, []
+            if right.value is None:
+                return None, []
+            name = left.name.lower()
+            if ref is not None and ref.name.lower() != name:
+                return None, []
+            try:
+                _ = schema.resolve(left.table, left.name)
+            except (BinderError, KeyError):
+                return None, []
+            if ref is None:
+                ref = left
+            values.append(right.value)
+        if ref is None or not values:
+            return None, []
+        return ref, values
+
+    def _try_index_in(
+        self, where, schema: Schema, scan: PlanNode
+    ) -> Optional[PlanNode]:
+        """识别 ``col IN (v1, v2, ...)`` 与同列 ``col=v1 OR col=v2``。
+
+        这两者语义相同，都是几次点查后去重。只处理整条 WHERE 就是这一个
+        条件、且列表项全是字面量的情况；``IN (SELECT ...)``、含 NULL 的
+        列表、负向 ``NOT IN`` 都退回上层 Filter，避免三值逻辑漏判。
+        """
+        if not isinstance(scan, Scan):
+            return None
+
+        ref: Optional[ColumnRef] = None
+        raw_values: list = []
+        if isinstance(where, InList):
+            if where.negated or not isinstance(where.operand, ColumnRef):
+                return None
+            if not all(isinstance(item, Literal) for item in where.items):
+                return None
+            if any(item.value is None for item in where.items):
+                return None
+            try:
+                _ = schema.resolve(where.operand.table, where.operand.name)
+            except (BinderError, KeyError):
+                return None
+            ref = where.operand
+            raw_values = [item.value for item in where.items]
+        elif isinstance(where, BinaryOp) and where.op == "OR":
+            ref, raw_values = self._collect_or_equalities(where, schema)
+            if ref is None:
+                return None
+        else:
+            return None
+
+        table = self.catalog.get_table(scan.table)
+        index = table.index_for_columns((ref.name.lower(),))
+        if index is None or len(index.columns) != 1:
+            return None
+        column = table.column(ref.name.lower())
+        try:
+            keys_raw = [column.type.coerce(v) for v in raw_values]
+        except ValueError:
+            return None
+        # 去重同时保持书写顺序，避免重复值多付一次树下降。
+        keys: list[tuple] = []
+        seen: set = set()
+        for value in keys_raw:
+            marker = (type(value).__name__, value)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            keys.append((value,))
+        if not keys:
+            return None
+
+        base = scan.estimated or unknown_estimate()
+        per_value = (
+            _stats_equality_selectivity(self.catalog, ref, schema) or EQ_SELECTIVITY
+        )
+        selectivity = min(1.0, per_value * len(keys))
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(
+            base, selectivity, algorithm="index_in", probes=len(keys)
+        )
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "IN 列表", estimate, seq_estimate)
+            return None
+        values_text = " | ".join(
+            ", ".join(repr(v) for v in key) for key in keys
+        )
+        return IndexInLookup(
+            columns=scan.columns,
+            table=scan.table,
+            alias=scan.alias,
+            index_name=index.name,
+            index_columns=index.columns,
+            keys=tuple(keys),
+            as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
+            estimated=CostEstimate(
+                rows=estimate.rows,
+                cpu=estimate.cpu,
+                confidence=estimate.confidence,
+                algorithm=estimate.algorithm,
+                reason=(
+                    f"IN 列表命中索引；SeqScan≈{base.rows:.0f} → "
+                    f"IndexScan≈{estimate.rows:.0f}（{len(keys)} 次点查）"
                     f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
