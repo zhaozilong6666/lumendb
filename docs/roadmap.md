@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3092 passed（默认串行模式，本机 350s）；`LUMEN_CONCURRENT_DML=1` 为
-  3087 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
+- 全量测试：3097 passed（默认串行模式，本机 348s）；`LUMEN_CONCURRENT_DML=1` 为
+  3092 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
   loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -32,6 +32,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
   标注；已接入 3–8 个逗号连接源的左深动态规划。索引访问也有代价估算
   （B+ 树树高 + 按表规模缩放的回堆成本），命中后与顺序扫描 + 过滤比
   `rows + cpu`，代价更高就把候选让位给顺序扫描并把依据写进 `reason=`。
+  等值侧支持纯 AND 链覆盖复合索引全部列的多列查找，取列数最多的索引；
+  未覆盖的谓词一律退回全表扫描。
 - 组提交已落地：WAL 追加/刷盘线程安全，提交 leader 合并刷盘，单提交语义
   不变。
 - 自动 checkpoint 已落地：WAL 增长超过 `checkpoint_wal_bytes` 或累计提交数

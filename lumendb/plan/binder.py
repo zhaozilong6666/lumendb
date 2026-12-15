@@ -1134,6 +1134,8 @@ class Binder:
             and not select.from_[0].joins
         ):
             lookup = self._try_index_lookup(select.where, schema, node)
+            if lookup is None:
+                lookup = self._try_composite_lookup(select.where, schema, node)
             if lookup is not None:
                 node = lookup
             else:
@@ -1464,6 +1466,90 @@ class Binder:
                 scan.estimated.reason
                 + f"；{kind}索引命中但代价 index≈{index_estimate.total:.0f} "
                 f"≥ seq≈{seq_estimate.total:.0f}，选顺序扫描"
+            ),
+        )
+
+    def _collect_equality_literals(self, expr, schema: Schema) -> dict[str, tuple]:
+        """把 AND 链上的 ``列 = 常量`` 收成 ``{列名: (ColumnRef, 值)}``。
+
+        只接受纯 AND 等值链：混入范围、OR、NULL 比较或同一列重复出现就返回
+        空字典，宁可退回全表扫描 —— 索引路径不挂 Filter，漏掉任何谓词都会
+        改变结果集。
+        """
+        found: dict[str, tuple] = {}
+        pending = [expr]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, BinaryOp) and item.op == "AND":
+                pending.extend((item.left, item.right))
+                continue
+            if not isinstance(item, BinaryOp) or item.op != "=":
+                return {}
+            ref, literal = _column_literal_pair(item)
+            if ref is None or literal is None or literal.value is None:
+                return {}
+            try:
+                pos = schema.resolve(ref.table, ref.name)
+                meta = schema.columns[pos]
+                source = meta.source_table
+                if source is None or meta.name.lower() in found:
+                    return {}
+                column = self.catalog.get_table(source).column(meta.name)
+                value = column.type.coerce(literal.value)
+            except (BinderError, ValueError, KeyError):
+                return {}
+            found[meta.name.lower()] = (ref, value)
+        return found
+
+    def _try_composite_lookup(
+        self, where, schema: Schema, scan: PlanNode
+    ) -> Optional[PlanNode]:
+        """识别 ``a = 1 AND b = 2`` 这类命中复合索引全部列的等值条件。"""
+        if not isinstance(scan, Scan):
+            return None
+        if not isinstance(where, BinaryOp) or where.op != "AND":
+            return None
+        equalities = self._collect_equality_literals(where, schema)
+        if len(equalities) < 2:
+            return None
+        table = self.catalog.get_table(scan.table)
+        candidates = [
+            index
+            for index in table.indexes.values()
+            if len(index.columns) > 1
+            and all(col.lower() in equalities for col in index.columns)
+        ]
+        if not candidates:
+            return None
+        index = max(candidates, key=lambda item: len(item.columns))
+        key = tuple(equalities[col.lower()][1] for col in index.columns)
+
+        base = scan.estimated or unknown_estimate()
+        selectivity = self._predicate_selectivity(where, schema)
+        seq_estimate = filter_estimate(base, selectivity)
+        estimate = index_access_estimate(base, selectivity, algorithm="index_lookup")
+        if estimate.total >= seq_estimate.total:
+            self._note_index_rejected(scan, "复合等值", estimate, seq_estimate)
+            return None
+        return IndexLookup(
+            columns=scan.columns,
+            table=scan.table,
+            alias=scan.alias,
+            index_name=index.name,
+            index_columns=index.columns,
+            key=key,
+            as_of_lsn=scan.as_of_lsn,
+            as_of_time=scan.as_of_time,
+            estimated=CostEstimate(
+                rows=estimate.rows,
+                cpu=estimate.cpu,
+                confidence=estimate.confidence,
+                algorithm=estimate.algorithm,
+                reason=(
+                    f"复合等值谓词命中索引 {index.name}；SeqScan≈{base.rows:.0f} → "
+                    f"IndexScan≈{estimate.rows:.0f}"
+                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                ),
             ),
         )
 
