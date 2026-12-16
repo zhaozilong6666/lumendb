@@ -183,11 +183,17 @@ class IndexInLookup(PlanNode):
     keys: tuple[tuple, ...] = ()
     as_of_lsn: Optional[int] = None
     as_of_time: Optional[str] = None
-    #: >0 表示这些键按升序产出、已满足 ORDER BY 前 N 列，执行期不再排序
+    #: >0 表示这些键已按索引序产出、满足 ORDER BY 前 N 列，执行期不再排序
     order_by_prefix: int = 0
+    #: order_by_prefix > 0 时：False=升序，True=降序（内存点查反向即可）
+    order_by_reverse: bool = False
 
     def describe(self) -> str:
-        shown = sorted(self.keys) if self.order_by_prefix else self.keys
+        shown = (
+            sorted(self.keys, reverse=self.order_by_reverse)
+            if self.order_by_prefix
+            else self.keys
+        )
         values = " | ".join(", ".join(repr(v) for v in key) for key in shown)
         text = (
             f"IndexScan {self.table} "
@@ -196,7 +202,8 @@ class IndexInLookup(PlanNode):
         if self.as_of_lsn is not None:
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         if self.order_by_prefix:
-            text += f" [order={self.order_by_prefix}]"
+            direction = " DESC" if self.order_by_reverse else ""
+            text += f" [order={self.order_by_prefix}{direction}]"
         return text
 
 

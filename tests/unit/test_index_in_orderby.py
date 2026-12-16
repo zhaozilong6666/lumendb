@@ -57,6 +57,55 @@ def test_or_equalities_orderby_drops_sort(db):
     assert [row[0] for row in db.execute_one(sql).rows] == [1, 1, 1, 1, 2, 2, 2]
 
 
+def test_desc_orderby_drops_sort(db):
+    # IN 是内存点查，降序只是一次 sorted(reverse=True)，不必碰 B+ 树反向链。
+    sql = "SELECT a FROM t WHERE a IN (1, 2) ORDER BY a DESC"
+    plan = _plan(db, sql)
+    assert "IN 2 | 1] [order=1 DESC]" in plan, plan
+    assert "Sort" not in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [2, 2, 2, 1, 1, 1, 1]
+
+
+def test_desc_written_order_normalized(db):
+    # 书写顺序与排序方向无关：命中消除后统一按降序展示与产出。
+    sql = "SELECT a FROM t WHERE a IN (2, 1) ORDER BY a DESC"
+    plan = _plan(db, sql)
+    assert "IN 2 | 1] [order=1 DESC]" in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [2, 2, 2, 1, 1, 1, 1]
+
+
+def test_desc_projection_other_than_sort_column(db):
+    # 排序列不在投影里时编译隐藏列；降序消除后仍按索引键反向产出。
+    sql = "SELECT id FROM t WHERE a IN (1, 2) ORDER BY a DESC"
+    plan = _plan(db, sql)
+    assert "[order=1 DESC]" in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [2, 5, 8, 1, 4, 7, 10]
+
+
+def test_or_equalities_desc_drops_sort(db):
+    sql = "SELECT a FROM t WHERE a = 1 OR a = 2 ORDER BY a DESC"
+    plan = _plan(db, sql)
+    assert "IN 2 | 1] [order=1 DESC]" in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [2, 2, 2, 1, 1, 1, 1]
+
+
+def test_mixed_direction_keeps_sort(db):
+    # 全同向才可消除：a 升、id 降混合时保留 Sort。
+    sql = "SELECT a FROM t WHERE a IN (1, 2) ORDER BY a, id DESC"
+    plan = _plan(db, sql)
+    assert "[order=" not in plan, plan
+    assert "Sort" in plan, plan
+
+
+def test_single_value_lookup_desc_keeps_sort(db):
+    # 单值点查依赖 B+ 树前向链，降序反向遍历需动 crabbing 协议，暂保留 Sort。
+    sql = "SELECT a FROM t WHERE a = 1 ORDER BY a DESC"
+    plan = _plan(db, sql)
+    assert "[order=" not in plan, plan
+    assert "Sort" in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [1, 1, 1, 1]
+
+
 def test_duplicate_keys_still_deduped(db):
     plan = _plan(db, "SELECT a FROM t WHERE a IN (2, 1, 2) ORDER BY a")
     assert "IN 1 | 2]" in plan, plan
@@ -66,7 +115,6 @@ def test_duplicate_keys_still_deduped(db):
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT a FROM t WHERE a IN (1, 2) ORDER BY a DESC",
         "SELECT a FROM t WHERE a IN (1, 2) ORDER BY a, id",
         "SELECT DISTINCT a FROM t WHERE a IN (1, 2) ORDER BY a",
         "SELECT a FROM t WHERE a IN (1, 2) ORDER BY b",

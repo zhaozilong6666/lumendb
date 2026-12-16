@@ -1262,6 +1262,7 @@ class Binder:
         #: 与 sort_keys 平行的源列名（None 表示表达式，不能靠索引满足）
         order_src_cols: list[Optional[str]] = []
         order_all_asc = True
+        order_all_desc = True
         out_names = [c.name.lower() for c in proj_cols]
         for item in select.order_by:
             index: Optional[int] = None
@@ -1296,6 +1297,8 @@ class Binder:
             order_src_cols.append(src_col)
             if item.descending:
                 order_all_asc = False
+            else:
+                order_all_desc = False
 
         project = Project(
             child=node,
@@ -1316,13 +1319,16 @@ class Binder:
                 estimated=distinct_estimate(self._node_estimate(project)),
             )
 
-        # ORDER BY 消除排序：单表、无聚合/ DISTINCT、全升序，且排序列恰好
-        # 是底层索引的前导列时，索引键序已经给出正确顺序，不必再排一遍。
-        # 索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
+        # ORDER BY 消除排序：单表、无聚合/ DISTINCT、全同向（全升或全降），
+        # 且排序列恰好是底层索引的前导列时，索引键序已经给出正确顺序，不必
+        # 再排一遍。索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
+        # 降序只对 IN 点查安全（内存里 sorted(reverse=True) 即可）；单值点查
+        # 与范围扫描依赖 B+ 树的前向链，反向遍历要动 crabbing 并发协议，
+        # 因此这两类仍保留 Sort。
         ordered_prefix = 0
         if (
             sort_keys
-            and order_all_asc
+            and (order_all_asc or order_all_desc)
             and not has_agg
             and not select.distinct
             and len(select.from_) == 1
@@ -1334,12 +1340,16 @@ class Binder:
             probe = node.child if isinstance(node, Project) else node
             while isinstance(probe, Filter):
                 probe = probe.child
-            if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)):
+            if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)) and not (
+                order_all_desc and not isinstance(probe, IndexInLookup)
+            ):
                 idx_cols = tuple(c.lower() for c in probe.index_columns)
                 width = len(order_src_cols)
                 if width <= len(idx_cols) and tuple(order_src_cols[:width]) == idx_cols[:width]:
                     ordered_prefix = width
                     probe.order_by_prefix = width
+                    if isinstance(probe, IndexInLookup):
+                        probe.order_by_reverse = order_all_desc
 
         if sort_keys and not ordered_prefix:
             node = Sort(

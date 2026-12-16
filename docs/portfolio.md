@@ -416,9 +416,11 @@ max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状�
 `EXPLAIN` 的索引节点会带 `[order=N]`（N 为已满足的前导列数）。
 `ORDER BY a DESC`、`ORDER BY b`（b 不是索引第一列）、表达式排序、无 `WHERE` 的
 全表扫描都保留 `Sort`；混进 `DISTINCT` 或聚合也不消除，避免去重改变行序。
-`IN` 列表命中索引时点查键本身按升序走（`WHERE a IN (3,1,2) ORDER BY a` 可省
-`Sort`），计划节点同样带 `[order=1]`；无 `ORDER BY` 时仍按书写顺序产出，不改
-既有契约。
+`IN` 列表命中索引时点查键本身按索引键序走：`WHERE a IN (3,1,2) ORDER BY a` 省
+`Sort`、计划节点带 `[order=1]`；`ORDER BY a DESC` 也能省（内存点查反向
+`sorted(keys, reverse=True)` 即可，不碰 B+ 树前向链），标记 `[order=1 DESC]`。
+单值点查与范围扫描的降序仍需 B+ 树反向遍历（要动 crabbing 并发协议），保留
+`Sort`；混合排序方向同样保留。无 `ORDER BY` 时仍按书写顺序产出，不改既有契约。
 `EXPLAIN` 输出的是真实计划，不是理想计划；`EXPLAIN ANALYZE` 再把每个算子的
 实际耗时、行数、循环次数打出来。`EXPLAIN` 会显示 DP 搜索过的状态数，
 并在最外层连接下面逐条列出候选顺序的代价（`candidate 1/N* 表名序列: rows≈ cpu≈ total≈`，
