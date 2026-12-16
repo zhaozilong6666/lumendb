@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3167 个自动化测试**（`python -m pytest tests -q`，本机实测 365 秒；CI 上 Ubuntu 明显更快，
+- **3184 个自动化测试**（`python -m pytest tests -q`，本机实测 399 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
@@ -324,6 +324,7 @@ CI 见 `.github/workflows/ci.yml`：Ubuntu/Windows × Python 3.12/3.13 矩阵，
 - [x] SQL 词法、语法、AST
 - [x] 绑定、类型检查、表达式编译
 - [x] 火山模型执行器（Scan/Filter/Project/Join/Aggregate/Sort/Limit）
+- [x] `ORDER BY ... LIMIT n` 的 top-N 下推：Limit 直接跟在 Sort 后时把 `offset+limit` 下推，Sort 用大小为 top-N 的堆只保留前 N 行（多列/升降序/NULLS FIRST/LAST 语义与全排序一致），`EXPLAIN` 显示 `Sort ... top=N`；`WITH TIES`、无 LIMIT、有序索引满足排序时不下推
 - [x] 等值与范围的索引选择：`EXPLAIN` 可见，且命中索引后再与顺序扫描比代价（B+ 树树高 + 回堆成本），命中面过大时让位给顺序扫描，`reason=` 写出 `index≈/seq≈` 与结论；复合索引支持纯 AND 等值链覆盖全部索引列的多列查找（取最长键），混入任何未覆盖谓词则退回全表扫描；同列 `IN (v1, v2, ...)` 与等价的 OR 等值链按多次点查 + RID 去重合为一次索引扫描，字面量去重保序，命中 NULL / `NOT IN` / 异列 OR 退回 Filter；字符串列 `name LIKE 'abc%'` 转成前缀半开范围 `[abc, abd)` 走索引，执行时按字面前缀复核，含中间通配符 / `_` / `ESCAPE` / `NOT LIKE` / 非字符串列的模式退回 Filter
 - [x] PostgreSQL wire protocol（simple + extended query，支持 `$1` 参数绑定）
 - [x] `VACUUM`：离线重排 RID/重建索引；有活跃事务时转保 RID 在线回收

@@ -1364,6 +1364,15 @@ class Binder:
         limit_value = self._limit_value(select.limit, "LIMIT")
         offset_value = self._limit_value(select.offset, "OFFSET")
         if limit_value is not None or offset_value:
+            # LIMIT 直接跟在 ORDER BY 上时把 top_n 下推给 Sort：只需保留前
+            # offset+limit 行，Sort 可用堆代替全量排序。WITH TIES 需要看到
+            # 边界后的并列行，不能下推；无 limit 也不下推。
+            if (
+                isinstance(node, Sort)
+                and not select.with_ties
+                and limit_value is not None
+            ):
+                node.top_n = (offset_value or 0) + limit_value
             node = Limit(
                 child=node,
                 limit=limit_value,
@@ -1467,6 +1476,12 @@ class Binder:
         limit_value = self._limit_value(select.limit, "LIMIT")
         offset_value = self._limit_value(select.offset, "OFFSET")
         if limit_value is not None or offset_value:
+            if (
+                isinstance(node, Sort)
+                and not select.with_ties
+                and limit_value is not None
+            ):
+                node.top_n = (offset_value or 0) + limit_value
             node = Limit(
                 child=node,
                 limit=limit_value,

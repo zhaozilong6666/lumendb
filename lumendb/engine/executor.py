@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from functools import cmp_to_key
+import heapq
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import random
@@ -1300,6 +1302,25 @@ class Executor:
     def _sort(self, node: Sort, txn: Transaction) -> Iterator[tuple]:
         assert node.child is not None
         rows = list(self._execute(node.child, txn))
+
+        # LIMIT 下推：只需前 top_n 行时用大小为 top_n 的堆，避免全量排序。
+        # 比较器逐列模拟原来的稳定排序语义（含 descending / nulls_first），
+        # _probe_topn.py 用 3000 组 fuzz 验证过 nsmallest==full_sort[:n]。
+        if node.top_n > 0 and node.top_n < len(rows):
+            keys = node.keys
+
+            def row_cmp(a: tuple, b: tuple) -> int:
+                for fn, descending, nulls_first in keys:
+                    ka = _sort_key(fn(EvalContext(a)), descending, nulls_first)
+                    kb = _sort_key(fn(EvalContext(b)), descending, nulls_first)
+                    if ka < kb:
+                        return 1 if descending else -1
+                    if ka > kb:
+                        return -1 if descending else 1
+                return 0
+
+            yield from heapq.nsmallest(node.top_n, rows, key=cmp_to_key(row_cmp))
+            return
 
         # 稳定排序：从最后一列往前排，天然支持多键
         for fn, descending, nulls_first in reversed(node.keys):

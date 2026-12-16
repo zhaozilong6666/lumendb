@@ -367,12 +367,16 @@ class Project(PlanNode):
 class Sort(PlanNode):
     child: Optional[PlanNode] = None
     keys: list[tuple[EvalFn, bool]] = field(default_factory=list)  # (fn, descending)
+    #: >0 表示 LIMIT+OFFSET 下推：只需保留排序后的前 N 行，用堆代替全排序。
+    #: 0 = 无下推，走全量稳定排序。WITH TIES / 无 LIMIT 时保持 0。
+    top_n: int = 0
 
     def children(self):
         return [self.child] if self.child else []
 
     def describe(self) -> str:
-        return f"Sort ({len(self.keys)} keys)"
+        suffix = f" top={self.top_n}" if self.top_n else ""
+        return f"Sort ({len(self.keys)} keys){suffix}"
 
 
 @dataclass
