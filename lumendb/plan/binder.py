@@ -1213,6 +1213,9 @@ class Binder:
 
         proj_fns: list[Callable[[EvalContext], Any]] = []
         proj_cols: list[OutputColumn] = []
+        #: 每个投影槽位对应的底层源列名；表达式/聚合为 None。
+        #: 用来判断 ORDER BY 指向的列是否正是索引前导列。
+        proj_src_cols: list[Optional[str]] = []
         for item in select.items:
             if isinstance(item.expr, Star):
                 if item.expr.table:
@@ -1227,6 +1230,7 @@ class Binder:
                     self._record_column_dependency(col)
                     proj_fns.append(lambda ctx, i=index: ctx.row[i])
                     proj_cols.append(OutputColumn(col.name, col.type))
+                    proj_src_cols.append(col.name.lower())
                 continue
 
             fn, type_spec = self.compile(
@@ -1246,20 +1250,32 @@ class Binder:
 
                     name = render_expr(item.expr)
             proj_cols.append(OutputColumn(name.lower() if item.alias else name, type_spec))
+            proj_src_cols.append(
+                item.expr.name.lower() if isinstance(item.expr, ColumnRef) else None
+            )
 
         # ORDER BY：先尝试按输出别名解析，否则编译成隐藏列
         extra_fns: list[Callable[[EvalContext], Any]] = []
         sort_keys: list[
             tuple[Callable[[EvalContext], Any], bool, Optional[bool]]
         ] = []
+        #: 与 sort_keys 平行的源列名（None 表示表达式，不能靠索引满足）
+        order_src_cols: list[Optional[str]] = []
+        order_all_asc = True
         out_names = [c.name.lower() for c in proj_cols]
         for item in select.order_by:
             index: Optional[int] = None
+            src_col: Optional[str] = None
             if isinstance(item.expr, ColumnRef) and item.expr.table is None:
                 lowered = item.expr.name.lower()
                 if lowered in out_names:
                     index = out_names.index(lowered)
+                    src_col = (
+                        proj_src_cols[index] if index < len(proj_src_cols) else None
+                    )
             if index is None:
+                if isinstance(item.expr, ColumnRef):
+                    src_col = item.expr.name.lower()
                 sort_expr = (
                     self._rewrite_group_refs(
                         item.expr, schema, column_group, expr_group
@@ -1277,6 +1293,9 @@ class Binder:
                     item.nulls_first,
                 )
             )
+            order_src_cols.append(src_col)
+            if item.descending:
+                order_all_asc = False
 
         project = Project(
             child=node,
@@ -1297,7 +1316,32 @@ class Binder:
                 estimated=distinct_estimate(self._node_estimate(project)),
             )
 
-        if sort_keys:
+        # ORDER BY 消除排序：单表、无聚合/ DISTINCT、全升序，且排序列恰好
+        # 是底层索引的前导列时，索引键序已经给出正确顺序，不必再排一遍。
+        # 索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
+        ordered_prefix = 0
+        if (
+            sort_keys
+            and order_all_asc
+            and not has_agg
+            and not select.distinct
+            and len(select.from_) == 1
+            and not select.from_[0].joins
+            and all(c is not None for c in order_src_cols)
+        ):
+            # node 此刻是刚包好的 Project；它逐行映射、不改行序，
+            # 真正决定顺序的是它的 child（Filter -> 索引节点）。
+            probe = node.child if isinstance(node, Project) else node
+            while isinstance(probe, Filter):
+                probe = probe.child
+            if isinstance(probe, (IndexLookup, IndexRange)):
+                idx_cols = tuple(c.lower() for c in probe.index_columns)
+                width = len(order_src_cols)
+                if width <= len(idx_cols) and tuple(order_src_cols[:width]) == idx_cols[:width]:
+                    ordered_prefix = width
+                    probe.order_by_prefix = width
+
+        if sort_keys and not ordered_prefix:
             node = Sort(
                 child=node,
                 keys=sort_keys,

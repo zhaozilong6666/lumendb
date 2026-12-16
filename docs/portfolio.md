@@ -410,6 +410,12 @@ max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状�
 命中后按 B+ 树树高和回堆代价估出索引路径的总代价，与同选择率下顺序扫描 +
 过滤的代价比较，命中面太大就让位给顺序扫描。`EXPLAIN` 的 `reason=` 会写出
 两边的 `index≈/seq≈` 代价和结论。
+
+索引路径的 B+ 树叶链本身是升序的，所以单表、无聚合/ `DISTINCT`、排序列恰好是
+索引前导列且全升序时，`ORDER BY` 不必再排一遍——`Sort` 节点被省掉，
+`EXPLAIN` 的索引节点会带 `[order=N]`（N 为已满足的前导列数）。
+`ORDER BY a DESC`、`ORDER BY b`（b 不是索引第一列）、表达式排序、无 `WHERE` 的
+全表扫描都保留 `Sort`；混进 `DISTINCT` 或聚合也不消除，避免去重改变行序。
 `EXPLAIN` 输出的是真实计划，不是理想计划；`EXPLAIN ANALYZE` 再把每个算子的
 实际耗时、行数、循环次数打出来。`EXPLAIN` 会显示 DP 搜索过的状态数，
 并在最外层连接下面逐条列出候选顺序的代价（`candidate 1/N* 表名序列: rows≈ cpu≈ total≈`，

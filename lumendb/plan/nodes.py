@@ -109,10 +109,14 @@ class IndexLookup(PlanNode):
     as_of_lsn: Optional[int] = None
     #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
     as_of_time: Optional[str] = None
+    #: ORDER BY 的前 N 列已由索引键序保证，Sort 节点被省掉（EXPLAIN 用）。
+    order_by_prefix: int = 0
 
     def describe(self) -> str:
         values = ", ".join(repr(v) for v in self.key)
         text = f"IndexScan {self.table} [{self.index_name}({', '.join(self.index_columns)}) = ({values})]"
+        if self.order_by_prefix:
+            text += f" [order={self.order_by_prefix}]"
         if self.as_of_lsn is not None:
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
@@ -140,6 +144,8 @@ class IndexRange(PlanNode):
     as_of_lsn: Optional[int] = None
     #: 用户写的目标时刻（仅在按时间回溯时非空，EXPLAIN 用）
     as_of_time: Optional[str] = None
+    #: ORDER BY 的前 N 列已由索引键序保证，Sort 节点被省掉（EXPLAIN 用）。
+    order_by_prefix: int = 0
 
     def describe(self) -> str:
         lower = ", ".join(repr(v) for v in self.low) if self.low else "-inf"
@@ -158,6 +164,8 @@ class IndexRange(PlanNode):
             f"[{self.index_name}({', '.join(self.index_columns)})] "
             f"{prefix_text}{left}{lower}, {upper}{right}"
         )
+        if self.order_by_prefix:
+            text += f" [order={self.order_by_prefix}]"
         if self.as_of_lsn is not None:
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
