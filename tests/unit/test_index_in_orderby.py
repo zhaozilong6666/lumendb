@@ -112,11 +112,19 @@ def test_duplicate_keys_still_deduped(db):
     assert "（2 次点查）" in plan, plan
 
 
+def test_distinct_drops_sort(db):
+    # DISTINCT 的流式去重保序，索引序在去重后仍成立，不必再排序。
+    sql = "SELECT DISTINCT a FROM t WHERE a IN (1, 2) ORDER BY a"
+    plan = _plan(db, sql)
+    assert "IN 1 | 2] [order=1]" in plan, plan
+    assert "Sort" not in plan, plan
+    assert [row[0] for row in db.execute_one(sql).rows] == [1, 2]
+
+
 @pytest.mark.parametrize(
     "sql",
     [
         "SELECT a FROM t WHERE a IN (1, 2) ORDER BY a, id",
-        "SELECT DISTINCT a FROM t WHERE a IN (1, 2) ORDER BY a",
         "SELECT a FROM t WHERE a IN (1, 2) ORDER BY b",
     ],
 )

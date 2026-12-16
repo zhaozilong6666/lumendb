@@ -411,11 +411,13 @@ max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状�
 过滤的代价比较，命中面太大就让位给顺序扫描。`EXPLAIN` 的 `reason=` 会写出
 两边的 `index≈/seq≈` 代价和结论。
 
-索引路径的 B+ 树叶链本身是升序的，所以单表、无聚合/ `DISTINCT`、排序列恰好是
+索引路径的 B+ 树叶链本身是升序的，所以单表、无聚合、排序列恰好是
 索引前导列且全升序时，`ORDER BY` 不必再排一遍——`Sort` 节点被省掉，
 `EXPLAIN` 的索引节点会带 `[order=N]`（N 为已满足的前导列数）。
-`ORDER BY a DESC`、`ORDER BY b`（b 不是索引第一列）、表达式排序、无 `WHERE` 的
-全表扫描都保留 `Sort`；混进 `DISTINCT` 或聚合也不消除，避免去重改变行序。
+`DISTINCT` 也照样消除：`Distinct` 算子按输入顺序 yield 每个去重键的首行，
+删重复行不改变剩余行的相对顺序，索引序在去重后依然成立；
+但聚合仍保留 `Sort`（分组会打乱行序）。`ORDER BY a DESC`、`ORDER BY b`
+（b 不是索引第一列）、表达式排序、无 `WHERE` 的全表扫描都保留 `Sort`。
 `IN` 列表命中索引时点查键本身按索引键序走：`WHERE a IN (3,1,2) ORDER BY a` 省
 `Sort`、计划节点带 `[order=1]`；`ORDER BY a DESC` 也能省（内存点查反向
 `sorted(keys, reverse=True)` 即可，不碰 B+ 树前向链），标记 `[order=1 DESC]`。

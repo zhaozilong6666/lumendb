@@ -1319,9 +1319,11 @@ class Binder:
                 estimated=distinct_estimate(self._node_estimate(project)),
             )
 
-        # ORDER BY 消除排序：单表、无聚合/ DISTINCT、全同向（全升或全降），
+        # ORDER BY 消除排序：单表、无聚合、全同向（全升或全降），
         # 且排序列恰好是底层索引的前导列时，索引键序已经给出正确顺序，不必
-        # 再排一遍。索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
+        # 再排一遍。DISTINCT 也安全：Distinct 算子按输入顺序 yield 每个去重
+        # 键的首行，删重复行不改变剩余行的相对顺序，故索引序在去重后仍成立。
+        # 索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
         # 降序只对 IN 点查安全（内存里 sorted(reverse=True) 即可）；单值点查
         # 与范围扫描依赖 B+ 树的前向链，反向遍历要动 crabbing 并发协议，
         # 因此这两类仍保留 Sort。
@@ -1330,15 +1332,15 @@ class Binder:
             sort_keys
             and (order_all_asc or order_all_desc)
             and not has_agg
-            and not select.distinct
             and len(select.from_) == 1
             and not select.from_[0].joins
             and all(c is not None for c in order_src_cols)
         ):
-            # node 此刻是刚包好的 Project；它逐行映射、不改行序，
-            # 真正决定顺序的是它的 child（Filter -> 索引节点）。
-            probe = node.child if isinstance(node, Project) else node
-            while isinstance(probe, Filter):
+            # node 此刻是 Project（或 DISTINCT 时包在它外面的 Distinct）；
+            # 两者都逐行映射/去重、不改剩余行的相对顺序，真正决定顺序的是
+            # 底下的 Filter -> 索引节点，一路穿过去。
+            probe = node
+            while isinstance(probe, (Project, Distinct, Filter)):
                 probe = probe.child
             if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)) and not (
                 order_all_desc and not isinstance(probe, IndexInLookup)
