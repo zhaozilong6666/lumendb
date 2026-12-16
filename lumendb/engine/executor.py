@@ -243,6 +243,10 @@ class Executor:
         self._active_ctes: dict[str, Any] = {}
         #: 递归 CTE 当前轮的工作表，只在执行递归节点期间有值
         self._recursive_rows: dict[str, list[tuple]] = {}
+        #: 非递归 CTE 的物化结果：``id(CteScan.child)`` -> 行列表。
+        #: 同一条语句内多次引用同一个 CTE 时子计划只算一遍；run() 每条语句清空。
+        #: 用 child 对象身份做键：同一 CTE 的多次引用共享同一个绑定好的 child。
+        self._cte_materialized: dict[int, list[tuple]] = {}
         #: CHECK 约束 token -> 编译后谓词；DDL 改约束时键会变化，无需主动失效
         self._check_cache: dict[tuple, Any] = {}
         #: 已绑定计划缓存：``(id(stmt), schema_version)`` -> (弱引用, 计划, 列, CTE)。
@@ -292,6 +296,7 @@ class Executor:
             self._catalog.bump_schema(shape=type(stmt) not in {Truncate, Reindex})
         self._params = list(params) if params else []
         self._recursive_rows = {}
+        self._cte_materialized = {}
         # Binder 保存 CTE 作用域和参数；每条语句必须从干净的作用域开始，
         # 否则上一条 WITH 的 CTE 会泄漏到下一句（曾经确实泄漏过）。
         self.binder = self._new_binder()
@@ -741,7 +746,21 @@ class Executor:
                 yield from self._recursive_rows.get(node.name, [])
             else:
                 assert node.child is not None
-                yield from self._execute(node.child, txn)
+                # 同一个 CTE 的多次引用共享同一个 child 对象；用它的 id 做键，
+                # 第一次引用把子计划物化，后续引用直接回放。CTE 都是纯读、
+                # 没有 random()/now()，物化只省重复计算、不改结果。
+                key = id(node.child)
+                cached = self._cte_materialized.get(key)
+                if cached is None:
+                    child = node.child
+                    # 递归 CTE 的占位节点每轮读不同的 _recursive_rows，缓存
+                    # 会把它钉在第一轮，递归永不终止——它必须逐轮重算。
+                    if isinstance(child, CteScan) and child.recursive:
+                        yield from self._execute(child, txn)
+                        return
+                    cached = list(self._execute(child, txn))
+                    self._cte_materialized[key] = cached
+                yield from cached
             return
         if isinstance(node, RecursiveCte):
             yield from self._recursive_cte(node, txn)
