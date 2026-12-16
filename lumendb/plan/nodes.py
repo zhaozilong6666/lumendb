@@ -183,17 +183,20 @@ class IndexInLookup(PlanNode):
     keys: tuple[tuple, ...] = ()
     as_of_lsn: Optional[int] = None
     as_of_time: Optional[str] = None
+    #: >0 表示这些键按升序产出、已满足 ORDER BY 前 N 列，执行期不再排序
+    order_by_prefix: int = 0
 
     def describe(self) -> str:
-        values = " | ".join(
-            ", ".join(repr(v) for v in key) for key in self.keys
-        )
+        shown = sorted(self.keys) if self.order_by_prefix else self.keys
+        values = " | ".join(", ".join(repr(v) for v in key) for key in shown)
         text = (
             f"IndexScan {self.table} "
             f"[{self.index_name}({', '.join(self.index_columns)}) IN {values}]"
         )
         if self.as_of_lsn is not None:
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
+        if self.order_by_prefix:
+            text += f" [order={self.order_by_prefix}]"
         return text
 
 

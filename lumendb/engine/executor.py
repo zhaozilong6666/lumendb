@@ -877,7 +877,10 @@ class Executor:
         if target is not None:
             entries, floor = self._as_of_context(int(target))
         seen: set[int] = set()
-        for key in node.keys:
+        # 命中 ORDER BY 消除排序时按键升序走，输出自然有序；否则维持书写顺序
+        # （去重后的 keys 已固化在计划里，不改既有输出契约）。
+        probe_keys = sorted(node.keys) if node.order_by_prefix else node.keys
+        for key in probe_keys:
             key_list = list(key)
             for rid in tree.lookup(txn, key_list):
                 if rid in seen:

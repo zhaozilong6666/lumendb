@@ -1334,7 +1334,7 @@ class Binder:
             probe = node.child if isinstance(node, Project) else node
             while isinstance(probe, Filter):
                 probe = probe.child
-            if isinstance(probe, (IndexLookup, IndexRange)):
+            if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)):
                 idx_cols = tuple(c.lower() for c in probe.index_columns)
                 width = len(order_src_cols)
                 if width <= len(idx_cols) and tuple(order_src_cols[:width]) == idx_cols[:width]:
