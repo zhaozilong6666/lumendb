@@ -167,9 +167,77 @@ def test_analyze_sample_bounds_memory_and_stays_approximate(tmp_path):
     assert table.stats_rows == 100
     assert table.row_count_hint == 100
     id_stats = table.column_stats["id"]
-    assert id_stats.n_distinct <= 10
+    # 样本里 10 行全不重复，判为唯一列后外推成 100——这正是抽样 ANALYZE
+    # 该给的结果。此前直接把样本 distinct 个数（10）当全表值，等值选择率
+    # 会被放大 10 倍。
+    assert id_stats.n_distinct == 100
     assert sum(bucket[2] for bucket in id_stats.histogram) == 10
     assert db.execute_one("SHOW STATISTICS FROM t").rows[0][-1] == 10
     with pytest.raises(BinderError):
         db.execute_one("ANALYZE t SAMPLE 0")
     db.close()
+
+
+def _sample_stats(db: Database, rows: list[tuple], sample: int) -> dict:
+    """建表、灌数据、抽样 ANALYZE，返回该表的 column_stats。"""
+    db.execute_one("CREATE TABLE t (a INT, b INT)")
+    values = ",".join(f"({a},{b})" for a, b in rows)
+    db.execute_one(f"INSERT INTO t VALUES {values}")
+    db.execute_one(f"ANALYZE t SAMPLE {sample}")
+    return db.catalog.get_table("t").column_stats
+
+
+def test_sample_distinct_is_extrapolated_for_unique_column(tmp_path):
+    """唯一列抽样后必须外推回全表行数，不能停在样本大小。
+
+    直接数样本 distinct 会让等值选择率放大 N/n 倍：2000 行表抽 200 行，
+    唯一列的等值谓词会被估成 10 行而不是 1 行，索引代价随之失真。
+    """
+    db = Database(tmp_path / "unique")
+    try:
+        stats = _sample_stats(db, [(i, i) for i in range(2000)], 200)
+        assert stats["a"].n_distinct == 2000
+        # 等值选择率 1/2000，与全量 ANALYZE 一致。
+        assert stats["a"].equality_selectivity == pytest.approx(1 / 2000)
+    finally:
+        db.close()
+
+
+def test_sample_distinct_stays_close_for_repeated_values(tmp_path):
+    """低基数列抽样后不能被外推成"几乎唯一"。
+
+    500 个值各出现 4 次时，200 行的样本里几乎每个值都只出现一次；若照
+    "单例都还有一份"外推，会把 500 估成 1500 以上。Haas–Stokes 的形式在
+    这里收敛到真值附近，容差给到 ±25%。
+    """
+    db = Database(tmp_path / "repeated")
+    try:
+        stats = _sample_stats(db, [(i, i % 500) for i in range(2000)], 200)
+        estimated = stats["b"].n_distinct
+        assert 375 <= estimated <= 625, f"估成 {estimated}，真实值 500"
+    finally:
+        db.close()
+
+
+def test_sample_distinct_never_exceeds_row_count(tmp_path):
+    """外推值不能超过总行数，也不能小于样本里已经看到的个数。"""
+    db = Database(tmp_path / "bounded")
+    try:
+        # 60 行里只有 3 个取值，样本 10 行必然全是重复值。
+        stats = _sample_stats(db, [(i % 3, i) for i in range(60)], 10)
+        assert stats["a"].n_distinct == 3
+        assert stats["b"].n_distinct <= 60
+        assert stats["b"].n_distinct >= 10
+    finally:
+        db.close()
+
+
+def test_full_analyze_does_not_extrapolate(tmp_path):
+    """不抽样时 distinct 就是精确值，外推逻辑必须原样放行。"""
+    db = Database(tmp_path / "full")
+    try:
+        stats = _sample_stats(db, [(i, i % 7) for i in range(140)], 140)
+        assert stats["a"].n_distinct == 140
+        assert stats["b"].n_distinct == 7
+    finally:
+        db.close()

@@ -474,7 +474,11 @@ CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置�
                          -- 只能在自动提交下用；没有可回收页时 notice 说明原因
 ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
-                         -- 行数仍精确；不写 SAMPLE 时全量统计
+                         -- 行数仍精确；不写 SAMPLE 时全量统计。抽样时
+                         -- n_distinct 用 Haas–Stokes 估计量外推回全表
+                         -- （样本全不重复 → 判为唯一列；否则按
+                         -- n*d/(n-f1+f1*n/N) 折算），不是直接数样本里的
+                         -- 不同值
 REINDEX [TABLE] table;   -- 按堆表当前内容重建该表所有索引
 VACUUM [FULL] [table] [RETAIN LSN n | RETAIN TIME '<时间>' |
        RETAIN INTERVAL '<时长>'] [PAGES n] [SHRINK];
@@ -533,7 +537,7 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 | `HAVING` 里引用 SELECT 别名 | 别名不进入聚合输出 schema；请重复写聚合表达式 |
 | 服务端 SQL 级 `PREPARE` / `EXECUTE` | 只支持 wire 协议的 Parse/Bind，不支持 SQL 文本里的 PREPARE |
 | autovacuum / 后台触发 | 死行账（DELETE 记 affected，UPDATE/UPSERT 每条改写记 1）存在内存里，提交路径收尾时若跨过 `max(autovacuum_threshold, autovacuum_scale_percent% × 行数)`（默认 50 / 10%）就顺手回收一次，`--no-autovacuum` 关闭；脏账不落盘，重启归零。整表回收要独占（等其它事务退出）；`--autovacuum-pages n` 改走按页增量，只做 tombstone + compact，可与并发快照共存。`--autovacuum-interval-ms n`（默认 0 = 不起线程）另起一个 daemon 回收线程，按 naptime 自己扫目录，提交点记欠账时叫醒它。`ANALYZE` 仍须显式执行 |
-| 统计直方图 / 范围分位 | 数值列 16 桶等宽；字符串列 16 桶等频（按排序实际值分桶）；日期等其它类型暂未做 |
+| 统计直方图 / 范围分位 | 数值列 16 桶等宽；字符串列 16 桶等频（按排序实际值分桶）；日期等其它类型暂未做。`SAMPLE n` 时 `n_distinct` 用 Haas–Stokes 估计量外推，样本全不重复判为唯一列 |
 | 目录历史自动回收 | 版本窗口只在写下一个版本（DDL）时按预算裁剪；不写 DDL 想立刻省空间用 `VACUUM CATALOG`，没有后台任务 |
 | 缩小数据文件 / 回收根记录 | `VACUUM` 本身不缩文件（`VACUUM ... SHRINK` 会截尾）；普通 VACUUM 保页号、不搬中间空洞，要搬用 `VACUUM FULL`；在线模式与增量模式都保 RID，不回收根记录与空洞槽位 |
 

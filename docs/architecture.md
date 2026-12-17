@@ -830,6 +830,13 @@ leader 复辟后仍可能写进一些“多数派没收到”的记录（共享 
 `SAMPLE n` 用固定种子的蓄水池抽样只保留 n 行参与列统计，行数仍精确计数；
 此时 `n_distinct`、`min/max` 和直方图都是近似值，`SHOW STATISTICS` 的
 `rows` 仍是总行数，`sample_rows` 记录实际参与统计的样本行数（0 表示全量）。
+抽样时的 `n_distinct` 不是直接数样本里的不同值——那样会系统性低估，
+唯一列上会把等值选择率放大 N/n 倍。`_estimate_distinct_count` 照
+PostgreSQL `compute_scalar_stats` 分三种情形外推：样本里没有任何重复值
+（`f1 == d`）判为唯一列、直接返回总行数；每个观察到的值都重复出现
+（`f1 == 0`）时认为样本已覆盖全部取值；其余用 Haas–Stokes 估计量
+`D = n*d / (n - f1 + f1*n/N)`。实测 2000 行 / `SAMPLE 200`：唯一列估成
+2000（精确），500 个值各重复 4 次的列估成 474（真值 500，误差 5%）。
 等值谓词
 （`col = 常量`）不再固定使用 0.1，而是优先用
 `(1 - null_frac) / n_distinct`；没有 ANALYZE 统计时仍回退默认选择率。
@@ -847,7 +854,9 @@ null_frac、min/max、桶数、sample_rows），不复制 PostgreSQL 的
 可读取历史版本的列统计（列集合与统计值都来自该版本目录快照）；数据页本身
 不会回到过去，notice 会明确这一点。
 
-这些估算目前只用于观测，不改变执行顺序。索引选择仍是两条规则：
+这些估算已经进入决策：索引候选命中后要与同选择率下的顺序扫描比
+`rows + cpu`，命中面太大就让位给 `SeqScan`（`EXPLAIN` 的 `reason=` 写出
+`index≈/seq≈` 两边代价与结论）。索引候选的识别仍是两条规则：
 
 - 单表查询、`WHERE` 形如 `col = 常量`、且该列上有索引 → `IndexLookup`；
 - `WHERE` 是单列范围条件（`>` / `>=` / `<` / `<=` / `BETWEEN`）→ `IndexRangeScan`，

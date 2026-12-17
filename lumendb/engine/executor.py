@@ -3492,17 +3492,31 @@ class Executor:
             for index, column in enumerate(table.columns):
                 nulls = 0
                 distinct = set()
+                # 样本里只出现一次的值。抽样外推要用它算 f1，见
+                # _estimate_distinct_count 的公式。
+                singletons = set()
                 for values in rows:
                     value = values[index]
                     if value is None:
                         nulls += 1
                         continue
                     try:
-                        distinct.add(value)
+                        seen = value in distinct
                     except TypeError:
-                        distinct.add(repr(value))
-                n_distinct = len(distinct)
+                        value = repr(value)
+                        seen = value in distinct
+                    if seen:
+                        singletons.discard(value)
+                    else:
+                        distinct.add(value)
+                        singletons.add(value)
                 null_frac = (nulls / len(rows)) if rows else 0.0
+                n_distinct = _estimate_distinct_count(
+                    observed=len(distinct),
+                    singletons=len(singletons),
+                    sampled=len(rows) - nulls,
+                    total=max(0, int(round(exact_rows * (1.0 - null_frac)))),
+                )
                 stats = ColumnStats(
                     n_distinct=n_distinct,
                     null_frac=null_frac,
@@ -6186,6 +6200,50 @@ class Executor:
 
 def _ctx_for_aggregate(row: tuple) -> EvalContext:
     return EvalContext(row)
+
+
+def _estimate_distinct_count(
+    *,
+    observed: int,
+    singletons: int,
+    sampled: int,
+    total: int,
+) -> int:
+    """把样本里的 distinct 个数外推成全表的 distinct 个数。
+
+    抽样时直接数样本里的不同值会系统性低估：样本里 200 个互不相同的值，
+    全表可能是 2000 个；反之 500 个值各出现 4 次时，10% 的样本里几乎每个
+    值都只出现一次，直接数会得到 169 这种既非 500 也非 2000 的数。
+
+    这里照 PostgreSQL ``analyze.c`` 的 ``compute_scalar_stats`` 分三种情形：
+
+    * ``f1 == d``（样本里没有任何重复值）→ 当作唯一列，返回总行数。
+      "没见到重复"是唯一的证据，外推成"还有更多不同的值"更可能对。
+    * ``f1 == 0``（每个观察到的值都出现两次以上）→ 假定样本已经覆盖了
+      全部取值，直接返回 ``observed``。
+    * 其余情形用 Haas–Stokes 估计量 ``D = n*d / (n - f1 + f1*n/N)``。
+
+    别把它换成更直觉的 ``d + f1*(N-n)/n``：那个式子假定每个未见过的值
+    恰好一份，在"值少、每个重复几次"的列上会把 500 估成 1500 以上，
+    而 Haas–Stokes 的形式同时考虑了"单例可能是抽样假象"。
+
+    全量 ANALYZE（``sampled == total``）时不外推，直接返回 ``observed``。
+    """
+    if sampled <= 0 or total <= 0:
+        return 0
+    if sampled >= total:
+        return int(observed)
+    if observed <= 0:
+        return 0
+    if singletons >= observed:
+        # 样本里全是单例：判为唯一列。
+        return int(total)
+    denominator = sampled - singletons + singletons * sampled / total
+    if denominator <= 0:
+        return int(min(total, observed))
+    estimate = sampled * observed / denominator
+    # 外推值不可能超过总行数，也不该小于已观察到的个数。
+    return int(min(total, max(observed, round(estimate))))
 
 
 def _truthy(value: Any) -> bool:
