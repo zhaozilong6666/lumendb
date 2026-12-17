@@ -122,7 +122,14 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NON_WRITING_STATEMENTS = PURE_READ_STATEMENTS | frozenset(
     {"SetConstraints", "Checkpoint"}
 )
-from ..plan.binder import AggregateAccumulatorGroup, Binder, Schema, SchemaColumn
+from ..plan.binder import (
+    AggregateAccumulatorGroup,
+    AggSpec,
+    Binder,
+    Schema,
+    SchemaColumn,
+    _Accumulator,
+)
 from ..plan.nodes import (
     _CURRENT_OUTER,
     Aggregate,
@@ -142,6 +149,7 @@ from ..plan.nodes import (
     SetOp,
     Sort,
     Values,
+    Window,
 )
 
 
@@ -815,6 +823,9 @@ class Executor:
         if isinstance(node, Sort):
             yield from self._sort(node, txn)
             return
+        if isinstance(node, Window):
+            yield from self._window(node, txn)
+            return
         if isinstance(node, Limit):
             yield from self._limit(node, txn)
             return
@@ -1331,6 +1342,25 @@ class Executor:
                 reverse=descending,
             )
         yield from rows
+
+    def _window(self, node: Window, txn: Transaction) -> Iterator[tuple]:
+        """计算窗口函数，把结果作为额外列接在每行后面。
+
+        每趟窗口各自：按 PARTITION BY 切段 → 段内按 ORDER BY 排序 → 逐行
+        算函数 → 把结果写回该行在**原始输入顺序**中的位置。所以窗口节点
+        不改变行序，只加列。
+        """
+        assert node.child is not None
+        rows = list(self._execute(node.child, txn))
+        # 结果列：先按"每行一个 list"铺开，最后拼回 tuple。
+        extras: list[list[Any]] = [[] for _ in rows]
+        for window_pass in node.specs:
+            order = _window_order(rows, window_pass)
+            for start, end in _partition_spans(rows, order, window_pass):
+                _run_window_pass(rows, order, start, end, window_pass, extras)
+
+        for i, row in enumerate(rows):
+            yield row + tuple(extras[i])
 
     def _limit(self, node: Limit, txn: Transaction) -> Iterator[tuple]:
         """LIMIT/OFFSET；``WITH TIES`` 时继续输出与最后一条排序键相同的行。"""
@@ -6258,6 +6288,192 @@ def _sort_key(value: Any, descending: bool, nulls_first: Optional[bool]):
     if value is None:
         return (null_rank, None)
     return (1 - null_rank, value)
+
+
+def _window_order(rows: list[tuple], window_pass) -> list[int]:
+    """算出窗口内的行遍历顺序：先按分区键分段，段内按 ORDER BY 排序。
+
+    返回的是"行下标序列"。分区键先比、排序键后比，这样同分区的行一定
+    连续——一次排序就能同时满足分段与段内有序，不用先切段再逐段排。
+    """
+    order = list(range(len(rows)))
+    if not window_pass.partition_fns and not window_pass.order_specs:
+        return order
+
+    partition_fns = window_pass.partition_fns
+    order_specs = window_pass.order_specs
+
+    # 稳定排序：从最后一个键往前排，分区键放在最前面比（等价于"先分段再
+    # 段内排序"）。分区键一律按升序、NULL 排最后。
+    for fn, descending, nulls_first in reversed(order_specs):
+        order.sort(
+            key=lambda i, f=fn, d=descending, n=nulls_first: _sort_key(
+                f(EvalContext(rows[i])), d, n
+            ),
+            reverse=descending,
+        )
+    if partition_fns:
+        order.sort(
+            key=lambda i: tuple(
+                _sort_key(fn(EvalContext(rows[i])), False, False)
+                for fn in partition_fns
+            )
+        )
+    return order
+
+
+def _partition_spans(rows: list[tuple], order: list[int], window_pass):
+    """把排好序的下标序列切成"分区键相同"的连续区间，产出 (start, end)。"""
+    if not order:
+        return
+    if not window_pass.partition_fns:
+        yield 0, len(order)
+        return
+    partition_fns = window_pass.partition_fns
+    start = 0
+    previous = tuple(fn(EvalContext(rows[order[0]])) for fn in partition_fns)
+    for position in range(1, len(order)):
+        current = tuple(fn(EvalContext(rows[order[position]])) for fn in partition_fns)
+        if current != previous:
+            yield start, position
+            start = position
+            previous = current
+    yield start, len(order)
+
+
+def _run_window_pass(
+    rows: list[tuple],
+    order: list[int],
+    start: int,
+    end: int,
+    window_pass,
+    extras: list[list[Any]],
+) -> None:
+    """算一个分区内所有窗口调用的值，写进 ``extras[行下标]``。
+
+    ``start``/``end`` 是 ``order`` 上的半开区间；分区内的行在 ``order`` 里
+    已经按 ORDER BY 有序（没有 ORDER BY 时保持输入顺序）。
+    """
+    members = order[start:end]
+    count = len(members)
+    for call in window_pass.calls:
+        values = _window_values(rows, members, call, window_pass)
+        for position, row_index in enumerate(members):
+            extras[row_index].append(values[position])
+
+
+def _window_values(
+    rows: list[tuple], members: list[int], call, window_pass
+) -> list[Any]:
+    """一个窗口调用在一段分区上的全部结果，顺序与 ``members`` 一致。"""
+    kind = call.kind
+    count = len(members)
+    if kind == "ROW_NUMBER":
+        return list(range(1, count + 1))
+    if kind in ("RANK", "DENSE_RANK"):
+        return _ranking_values(rows, members, call, window_pass, dense=kind == "DENSE_RANK")
+    if kind == "NTILE":
+        buckets = int(call.arg_fn(EvalContext(rows[members[0]]))) if members else 1
+        if buckets <= 0:
+            raise BinderError("NTILE 的参数必须是正整数")
+        return [min(buckets, i * buckets // count + 1) for i in range(count)]
+    if kind in ("LAG", "LEAD"):
+        return _lag_lead_values(rows, members, call, kind == "LEAD")
+    if kind == "FIRST_VALUE":
+        if not members:
+            return []
+        first = call.arg_fn(EvalContext(rows[members[0]]))
+        return [first] * count
+    if kind == "LAST_VALUE":
+        if not members:
+            return []
+        last = call.arg_fn(EvalContext(rows[members[-1]]))
+        return [last] * count
+    return _window_aggregate_values(rows, members, call, window_pass)
+
+
+def _ranking_values(rows, members, call, window_pass, *, dense: bool) -> list[Any]:
+    """RANK 有并列跳号（1,1,3），DENSE_RANK 不跳（1,1,2）。"""
+    if not window_pass.order_specs:
+        # 没有 ORDER BY 时整段互为并列。
+        return [1] * len(members)
+    keys = [
+        tuple(
+            _sort_key(fn(EvalContext(rows[i])), d, n)
+            for fn, d, n in window_pass.order_specs
+        )
+        for i in members
+    ]
+    values: list[Any] = []
+    rank = 0
+    dense_rank = 0
+    previous = object()
+    for position, key in enumerate(keys):
+        if key != previous:
+            rank = position + 1
+            dense_rank += 1
+            previous = key
+        values.append(dense_rank if dense else rank)
+    return values
+
+
+def _lag_lead_values(rows, members, call, is_lead: bool) -> list[Any]:
+    """LAG/LEAD：取相对偏移那一行的值，越界时用默认值（缺省 NULL）。"""
+    values: list[Any] = []
+    count = len(members)
+    for position in range(count):
+        target = position + call.offset if is_lead else position - call.offset
+        if 0 <= target < count:
+            values.append(call.arg_fn(EvalContext(rows[members[target]])))
+        elif call.default_fn is not None:
+            values.append(call.default_fn(EvalContext(rows[members[position]])))
+        else:
+            values.append(None)
+    return values
+
+
+def _window_aggregate_values(rows, members, call, window_pass) -> list[Any]:
+    """窗口聚合，按 SQL 默认帧 RANGE UNBOUNDED PRECEDING TO CURRENT ROW。
+
+    两条容易写错的语义，都在这里落实：
+
+    * 没有 ORDER BY 时，整个分区里的行互为并列（peer），当前行看到的是
+      **整个分区**——所以 ``COUNT(*) OVER ()`` 每行都是总行数，不是 1,2,3。
+    * 有 ORDER BY 时帧到"当前行的最后一个并列行"为止——所以
+      ``SUM(v) OVER (ORDER BY g)`` 里 g 相同的几行看到同一个累计值。
+
+    实现上按并列组推进：先把整组并行的行喂进累加器，再把此刻的累计值
+    写给组内每一行。一次遍历，O(n)。
+    """
+    acc = _Accumulator(
+        AggSpec(call.kind, call.arg_fn, call.distinct, call.result_type)
+    )
+    values: list[Any] = []
+
+    if not window_pass.order_specs:
+        # 无 ORDER BY：整个分区是一个并列组。
+        for row_index in members:
+            acc.update(EvalContext(rows[row_index]))
+        return [acc.result()] * len(members)
+
+    order_specs = window_pass.order_specs
+
+    def peer_key(row_index: int) -> tuple:
+        ctx = EvalContext(rows[row_index])
+        return tuple(_sort_key(fn(ctx), d, n) for fn, d, n in order_specs)
+
+    position = 0
+    while position < len(members):
+        key = peer_key(members[position])
+        end = position + 1
+        while end < len(members) and peer_key(members[end]) == key:
+            end += 1
+        for row_index in members[position:end]:
+            acc.update(EvalContext(rows[row_index]))
+        value = acc.result()
+        values.extend([value] * (end - position))
+        position = end
+    return values
 
 
 def _describe_plan(

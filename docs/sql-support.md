@@ -380,6 +380,29 @@ FROM 也支持派生表：`SELECT * FROM (SELECT ...) AS x`，以及 JOIN 左右
 `AS x(a, b)`，别名数量必须覆盖全部输出列且不能重复；普通表别名同样支持
 `AS t(a, b)`。派生表内部也支持 `WITH ... SELECT`，CTE 作用域只在该派生表内。
 
+窗口函数：`ROW_NUMBER` / `RANK` / `DENSE_RANK` / `NTILE` / `LAG` / `LEAD` /
+`FIRST_VALUE` / `LAST_VALUE`，以及 `COUNT` / `SUM` / `AVG` / `MIN` / `MAX`
+带 `OVER` 子句时按窗口聚合求值：
+
+```sql
+SELECT id, g, v,
+       ROW_NUMBER() OVER (ORDER BY v) AS rn,
+       SUM(v) OVER (PARTITION BY g ORDER BY v) AS running,
+       LAG(v, 1, -1) OVER (ORDER BY v) AS prev
+FROM t
+```
+
+`OVER (PARTITION BY ... ORDER BY ...)`：分区键先比、排序键后比，相同 `OVER`
+子句的多个调用共享一趟计算。窗口调用只能出现在 SELECT 列表与最外层
+`ORDER BY`；`WHERE` / `GROUP BY` / `HAVING`、窗口自身的参数与 `PARTITION BY`
+/`ORDER BY` 内部、以及聚合的参数里都不允许（报"窗口函数不能出现在这里"）。
+帧子句（`ROWS` / `RANGE BETWEEN ...`）尚未实现，按 SQL 默认帧
+`RANGE UNBOUNDED PRECEDING TO CURRENT ROW` 求值：没有 `ORDER BY` 时整段
+互为并列（`COUNT(*) OVER ()` 每行都是总行数），有 `ORDER BY` 时并列行看到
+同一个累计值。`RANK` 并列跳号、`DENSE_RANK` 不跳；`NTILE(n)` 把每段按尽可能
+均匀切成 n 组；`LAG` / `LEAD` 越界时返回第三个参数（缺省 NULL），偏移量
+必须是整数字面量且非负。`EXPLAIN` 里窗口节点显示 `Window (...)` 与趟数。
+
 ### 参数占位符
 
 ```sql
@@ -530,7 +553,6 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 | 唯一/主键延迟 | `UNIQUE` / `PRIMARY KEY` 支持 `DEFERRABLE` / `INITIALLY DEFERRED`；事务内允许暂存重复键，提交或 `SET CONSTRAINTS ... IMMEDIATE` 时统一校验，`NULL` 不参与唯一性比较 |
 | 外键级联 / 延迟检查 | `ON DELETE` 与 `ON UPDATE` 均支持 `RESTRICT` / `CASCADE` / `SET NULL` / `SET DEFAULT` / `NO ACTION`；`MATCH` 支持 `SIMPLE` / `FULL`，不支持 `PARTIAL`；`DEFERRABLE INITIALLY DEFERRED` 与事务内 `SET CONSTRAINTS ... DEFERRED/IMMEDIATE` 支持提交前/立即检查；`SET NULL` / `SET DEFAULT` 支持列级 `(col...)`；`ADD CONSTRAINT ... NOT VALID`（外键与 CHECK）+ `VALIDATE CONSTRAINT` 支持分批校验存量行 |
 | 触发器 / 存储过程 | 未实现 |
-| 窗口函数 | 未实现 |
 | 事务隔离级别切换 | 内部固定快照隔离 |
 | 二进制大对象 / 溢出页 | 行大小硬上限，超限报错而非截断 |
 | `ON CONFLICT` 约束目标 | 支持 `DO NOTHING` / `DO UPDATE SET` / `DO UPDATE ... WHERE` / `excluded.col`；列组合或 `ON CONSTRAINT name` 必须映射到一个唯一索引 |

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -91,10 +92,26 @@ from .nodes import (
     Scan,
     SetOp,
     Sort,
+    Window,
+    WindowCall,
+    WindowPass,
 )
 from .nodes import Values
 
 AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
+
+#: 不看参数的窗口函数：行号与排名。
+WINDOW_RANKING = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK"})
+
+#: 取"帧内某一行"的窗口函数。
+WINDOW_POSITIONAL = frozenset({"LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE"})
+
+#: 全部支持的窗口函数。
+WINDOW_FUNCTIONS = (
+    WINDOW_RANKING
+    | WINDOW_POSITIONAL
+    | frozenset({"NTILE", "COUNT", "SUM", "AVG", "MIN", "MAX"})
+)
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +439,19 @@ class Binder:
         self._agg_slots: dict[int, int] = {}
         self._agg_specs: list[AggSpec] = []
         self._agg_base: int = 0
+        #: 窗口调用（按渲染文本去重）-> 单元素列表，建 Window 节点时填行下标。
+        #: 用列表而不是整数，是因为"第几趟 + 趟内偏移"要等所有趟登记完才能
+        #: 换算成行下标（每趟宽度 = 该趟的调用数）。
+        self._window_cells: dict[str, list[int]] = {}
+        #: OVER 子句渲染文本 -> 趟下标，用于把相同窗口的调用合并成一趟
+        self._window_pass_keys: dict[str, int] = {}
+        #: 按 OVER 子句分组的一趟窗口计算；顺序即结果追加顺序
+        self._window_passes: list[WindowPass] = []
+        #: 子节点输出的列数；窗口结果从这一列之后开始追加
+        self._window_base: int = 0
+        #: 当前是否允许出现窗口调用。WHERE / GROUP BY / HAVING 以及窗口自己
+        #: 的参数、PARTITION BY、ORDER BY 里都不允许（SQL 标准如此）。
+        self._window_allowed: bool = True
         #: 视图绑定时收集的基表列依赖：(表名, 列名)
         self.column_dependencies: set[tuple[str, str]] = set()
         #: 需要执行子查询时由执行器注入的钩子：
@@ -727,6 +757,20 @@ class Binder:
 
     def _function(self, expr: FunctionCall, schema, allow_agg):
         name = expr.name.upper()
+        if expr.over is not None:
+            if not self._window_allowed:
+                raise NotSupportedError(
+                    "窗口函数不能出现在这里",
+                    detail="WHERE / GROUP BY / HAVING / 窗口定义内部不允许窗口调用",
+                    hint="把窗口函数放到 SELECT 列表或最外层 ORDER BY",
+                )
+            if name not in WINDOW_FUNCTIONS:
+                raise NotSupportedError(
+                    f"函数 {name} 不支持 OVER 子句",
+                    hint="窗口函数支持 ROW_NUMBER/RANK/DENSE_RANK/NTILE/LAG/LEAD/"
+                    "FIRST_VALUE/LAST_VALUE/COUNT/SUM/AVG/MIN/MAX",
+                )
+            return self._window_ref(expr, schema)
         if name in AGGREGATE_FUNCTIONS:
             if not allow_agg:
                 raise NotSupportedError(
@@ -761,13 +805,187 @@ class Binder:
 
         return _ref, self._agg_specs[slot].result_type
 
+    # -- 窗口函数 -------------------------------------------------------
+
+    def _window_ref(self, expr: FunctionCall, schema):
+        """登记一个窗口调用，返回"读结果列"的取值函数。
+
+        相同 ``OVER`` 子句的调用合并到同一趟（同一份 PARTITION BY + ORDER BY
+        排序），结果按出现顺序追加在子节点输出之后。这里返回的函数只是按
+        行下标读——真正算值在 ``Window`` 节点里做，所以窗口调用不能被下推
+        到 WHERE / GROUP BY（语法层已经拦住了）。
+        """
+        spec = expr.over
+        assert spec is not None
+        key = render_expr(expr).lower()
+        cell = self._window_cells.get(key)
+        result_type = self._window_result_type(expr, schema)
+        if cell is None:
+            # 参数和 PARTITION BY / ORDER BY 里都不允许再出现窗口调用，
+            # 所以整段编译都在"禁止窗口"的上下文里做。
+            with self._windows_disallowed():
+                call = self._make_window_call(expr, schema)
+                pass_index = self._find_or_add_window_pass(spec, schema)
+            call.key = key
+            call.result_type = result_type
+            window_pass = self._window_passes[pass_index]
+            window_pass.calls.append(call)
+            # 行下标要等所有趟都登记完才知道（每趟宽度 = 该趟调用数），
+            # 所以先留一个待填的格子，建 Window 节点时统一填。
+            cell = [self._window_base]
+            self._window_cells[key] = cell
+
+        def _ref(ctx, cell=cell):
+            return ctx.row[cell[0]]
+
+        return _ref, result_type
+
+    def _find_or_add_window_pass(self, spec, schema) -> int:
+        """按 ``OVER`` 子句的渲染文本找已有的趟，找不到就新建一趟。"""
+        key = spec.render().lower()
+        existing = self._window_pass_keys.get(key)
+        if existing is not None:
+            return existing
+        # 窗口定义内部不能再出现窗口调用（SQL 标准禁止嵌套窗口）。
+        with self._windows_disallowed():
+            partition_fns = [
+                self.compile(e, schema, allow_agg=False)[0] for e in spec.partition_by
+            ]
+            order_specs = []
+            for item in spec.order_by:
+                fn, _ = self.compile(item.expr, schema, allow_agg=False)
+                order_specs.append((fn, item.descending, item.nulls_first))
+        self._window_passes.append(
+            WindowPass(partition_fns=partition_fns, order_specs=order_specs)
+        )
+        index = len(self._window_passes) - 1
+        self._window_pass_keys[key] = index
+        return index
+
+    @contextmanager
+    def _windows_disallowed(self):
+        """在 with 块内禁止窗口调用（用于 WHERE / GROUP BY / 窗口自身定义）。"""
+        previous = self._window_allowed
+        self._window_allowed = False
+        try:
+            yield
+        finally:
+            self._window_allowed = previous
+
+    def _build_window_node(self, child: PlanNode) -> Optional[Window]:
+        """把所有窗口调用的结果列接在 ``child`` 之后。
+
+        没有窗口调用时返回 None（不改变计划）。行下标在此时才定下来：每趟
+        的宽度等于该趟的调用数，前一趟的宽度决定后一趟的起点。
+        """
+        if not self._window_passes:
+            return None
+
+        columns = list(child.columns)
+        describe_parts: list[str] = []
+        # 每趟的调用依次占一列，起点 = 子节点宽度 + 前面各趟的宽度之和。
+        offset = self._window_base
+        for window_pass in self._window_passes:
+            for call in window_pass.calls:
+                assert call.result_type is not None
+                columns.append(
+                    OutputColumn(
+                        f"$w{len(columns) - self._window_base}", call.result_type
+                    )
+                )
+                describe_parts.append(_describe_window_call(call))
+                cell = self._window_cells.get(call.key)
+                if cell is not None:
+                    cell[0] = offset
+                offset += 1
+
+        return Window(
+            child=child,
+            specs=self._window_passes,
+            describe_parts=describe_parts,
+            columns=columns,
+            estimated=CostEstimate(
+                rows=self._node_estimate(child).rows,
+                cpu=float(self._node_estimate(child).rows)
+                * max(1, len(self._window_passes)),
+                confidence=self._node_estimate(child).confidence,
+                algorithm="window",
+                reason=f"{len(self._window_passes)} 趟窗口",
+            ),
+        )
+
+    def _make_window_call(self, expr: FunctionCall, schema) -> WindowCall:
+        kind = expr.name.upper()
+        if kind in WINDOW_RANKING or kind == "NTILE":
+            if kind == "NTILE":
+                if len(expr.args) != 1:
+                    raise TypeMismatchError("NTILE 需要且只需要 1 个参数")
+                fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+                return WindowCall(kind, fn)
+            if expr.args:
+                raise TypeMismatchError(f"{kind} 不接受参数")
+            return WindowCall(kind)
+
+        if kind in ("LAG", "LEAD"):
+            if not 1 <= len(expr.args) <= 3:
+                raise TypeMismatchError(
+                    f"{kind} 需要 1 到 3 个参数",
+                    detail="用法：LAG(expr [, offset [, default]])",
+                )
+            fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+            offset = 1
+            if len(expr.args) >= 2:
+                literal = expr.args[1]
+                if not isinstance(literal, Literal) or not isinstance(
+                    literal.value, int
+                ):
+                    raise NotSupportedError(
+                        f"{kind} 的偏移量必须是整数字面量",
+                        hint="写成 LAG(x, 2) 而不是 LAG(x, 1+1)",
+                    )
+                offset = int(literal.value)
+                if offset < 0:
+                    raise TypeMismatchError(f"{kind} 的偏移量不能是负数")
+            default_fn = None
+            if len(expr.args) == 3:
+                default_fn, _ = self.compile(expr.args[2], schema, allow_agg=False)
+            return WindowCall(kind, fn, offset=offset, default_fn=default_fn)
+
+        if kind in ("FIRST_VALUE", "LAST_VALUE"):
+            if len(expr.args) != 1:
+                raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
+            fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+            return WindowCall(kind, fn)
+
+        # COUNT/SUM/AVG/MIN/MAX 当窗口聚合用。
+        if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
+            return WindowCall(kind, None, distinct=expr.distinct)
+        if len(expr.args) != 1:
+            raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
+        fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+        return WindowCall(kind, fn, distinct=expr.distinct)
+
+    def _window_result_type(self, expr: FunctionCall, schema) -> TypeSpec:
+        """窗口调用的输出类型：排名类是 BIGINT，其余跟参数走。"""
+        kind = expr.name.upper()
+        if kind in ("ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT"):
+            return TypeSpec(DataType.BIGINT)
+        if kind == "AVG":
+            return TypeSpec(DataType.FLOAT)
+        if expr.args and not isinstance(expr.args[0], Star):
+            return self.compile(expr.args[0], schema, allow_agg=False)[1]
+        return TypeSpec(DataType.TEXT, unknown=True)
+
     def _make_agg_spec(self, expr: FunctionCall, schema) -> AggSpec:
         kind = expr.name.upper()
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
             return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT))
         if len(expr.args) != 1:
             raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
-        arg_fn, arg_type = self.compile(expr.args[0], schema, allow_agg=False)
+        # 聚合的参数里不能出现窗口调用（``SUM(SUM(v) OVER ())`` 非法）：
+        # 分组聚合先于窗口求值，窗口结果此时还不存在。
+        with self._windows_disallowed():
+            arg_fn, arg_type = self.compile(expr.args[0], schema, allow_agg=False)
         if kind in ("SUM", "AVG") and arg_type.unknown:
             # SUM(NULL) / AVG(NULL) 的结果是 NULL；类型由各自聚合语义决定。
             result = (
@@ -965,6 +1183,11 @@ class Binder:
         self._agg_slots.clear()
         self._agg_specs.clear()
         self._agg_base = 0
+        self._window_cells.clear()
+        self._window_pass_keys.clear()
+        self._window_passes.clear()
+        self._window_base = 0
+        self._window_allowed = True
 
     @property
     def agg_specs(self) -> list[AggSpec]:
@@ -1168,7 +1391,8 @@ class Binder:
                     range_node = self._try_composite_range(select.where, schema, node)
                 if range_node is None:
                     range_node = self._try_index_like(select.where, schema, node)
-                predicate, _ = self.compile(select.where, schema, allow_agg=False)
+                with self._windows_disallowed():
+                    predicate, _ = self.compile(select.where, schema, allow_agg=False)
                 child = range_node if range_node is not None else node
                 # IndexRange 已经按范围选择率估过一次；上层 Filter 只是复核
                 # 边界（BETWEEN/开闭区间），不能再把同一谓词的选择率乘一遍。
@@ -1192,7 +1416,8 @@ class Binder:
                     ),
                 )
         elif select.where is not None:
-            predicate, _ = self.compile(select.where, schema, allow_agg=False)
+            with self._windows_disallowed():
+                predicate, _ = self.compile(select.where, schema, allow_agg=False)
             node = Filter(
                 child=node,
                 predicate=predicate,
@@ -1220,7 +1445,10 @@ class Binder:
                 having_expr = self._rewrite_group_refs(
                     select.having, schema, column_group, expr_group
                 )
-                having_fn, _ = self.compile(having_expr, out_schema, allow_agg=True)
+                with self._windows_disallowed():
+                    having_fn, _ = self.compile(
+                        having_expr, out_schema, allow_agg=True
+                    )
                 node = Filter(
                     child=node,
                     predicate=having_fn,
@@ -1237,6 +1465,8 @@ class Binder:
         #: 每个投影槽位对应的底层源列名；表达式/聚合为 None。
         #: 用来判断 ORDER BY 指向的列是否正是索引前导列。
         proj_src_cols: list[Optional[str]] = []
+        #: 窗口结果追加在子节点输出之后，起点就是子节点的列数。
+        self._window_base = len(node.columns)
         for item in select.items:
             if isinstance(item.expr, Star):
                 if item.expr.table:
@@ -1320,6 +1550,13 @@ class Binder:
                 order_all_asc = False
             else:
                 order_all_desc = False
+
+        # 窗口节点插在 Project 之下：窗口函数要先看到"分组/过滤之后"的行，
+        # 而 Project 只做最后一步取值。窗口结果作为额外列追加在行尾，
+        # SELECT 列表里的窗口调用按行下标读。
+        window_node = self._build_window_node(node)
+        if window_node is not None:
+            node = window_node
 
         project = Project(
             child=node,
@@ -3084,7 +3321,8 @@ class Binder:
                 expr_group.setdefault(col.name.lower(), synthetic)
                 expr_group.setdefault(render_expr(gexpr).lower(), synthetic)
                 continue
-            fn, spec = self.compile(gexpr, schema, allow_agg=False)
+            with self._windows_disallowed():
+                fn, spec = self.compile(gexpr, schema, allow_agg=False)
             group_cols.append(SchemaColumn(None, synthetic, spec))
             group_fns.append(fn)
             group_labels.append(render_expr(gexpr))
@@ -3255,9 +3493,21 @@ def _conjuncts(expr: Expr) -> Iterator[Expr]:
 
 
 def _contains_aggregate(expr: Expr) -> bool:
-    if isinstance(expr, FunctionCall) and expr.name.upper() in AGGREGATE_FUNCTIONS:
-        return True
+    if isinstance(expr, FunctionCall):
+        # 带 OVER 的调用是窗口函数，不是分组聚合：SUM(x) OVER (...) 必须
+        # 走窗口路径，不能让 has_agg 把它当成分组查询。
+        if expr.over is not None:
+            return False
+        if expr.name.upper() in AGGREGATE_FUNCTIONS:
+            return True
     return any(_contains_aggregate(c) for c in _children(expr))
+
+
+def _contains_window(expr: Expr) -> bool:
+    """判断表达式里是否出现窗口调用。"""
+    if isinstance(expr, FunctionCall) and expr.over is not None:
+        return True
+    return any(_contains_window(c) for c in _children(expr))
 
 
 def _children(expr: Expr) -> list[Expr]:
@@ -3461,4 +3711,19 @@ __all__ = [
     "AggSpec",
     "AggregateAccumulatorGroup",
     "AGGREGATE_FUNCTIONS",
+    "WINDOW_FUNCTIONS",
 ]
+
+
+def _describe_window_call(call: WindowCall) -> str:
+    """EXPLAIN 里一行窗口调用的摘要，例如 ``row_number()``。"""
+    kind = call.kind.lower()
+    if call.kind in WINDOW_RANKING:
+        return f"{kind}()"
+    if call.kind == "NTILE":
+        return "ntile(?)"
+    if call.kind in ("LAG", "LEAD"):
+        return f"{kind}(?, {call.offset})"
+    if call.kind in ("FIRST_VALUE", "LAST_VALUE"):
+        return f"{kind}(?)"
+    return f"{kind}({'distinct ' if call.distinct else ''}?)"

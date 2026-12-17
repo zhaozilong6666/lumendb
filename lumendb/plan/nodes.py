@@ -380,6 +380,68 @@ class Sort(PlanNode):
 
 
 @dataclass
+class Window(PlanNode):
+    """窗口函数求值节点。
+
+    输入行的相对顺序不变——窗口结果是"附加列"，不是重排后的行集。每求完
+    一个窗口定义就把结果追加到行尾，SELECT 列表里的窗口调用通过行下标读取。
+    多个窗口定义并存时按 ``specs`` 顺序依次追加。
+    """
+
+    child: Optional[PlanNode] = None
+    #: 每个元素是一个窗口定义（相同 OVER 子句共用一个）。
+    specs: list["WindowPass"] = field(default_factory=list)
+    #: EXPLAIN 里展示的调用摘要，形如 ``row_number() OVER (ORDER BY a)``。
+    describe_parts: list[str] = field(default_factory=list)
+
+    def children(self):
+        return [self.child] if self.child else []
+
+    def describe(self) -> str:
+        calls = ", ".join(self.describe_parts) or "no call"
+        return f"Window ({calls})"
+
+
+@dataclass
+class WindowCall:
+    """窗口里的一个函数调用。
+
+    ``kind`` 是函数名（大写）；``arg_fn`` 为 None 表示无参（``ROW_NUMBER``）
+    或 ``COUNT(*)``。``result_index`` 是结果在该窗口段内的偏移，实际行下标
+    由执行器加上子节点的宽度得到。
+    """
+
+    kind: str
+    arg_fn: Optional[EvalFn] = None
+    result_index: int = 0
+    #: LAG/LEAD 的偏移量；默认 1。
+    offset: int = 1
+    #: LAG/LEAD 的默认值表达式；None 表示缺省返回 NULL。
+    default_fn: Optional[EvalFn] = None
+    #: 是否 COUNT(DISTINCT ...) / SUM(DISTINCT ...)。
+    distinct: bool = False
+    #: 该调用的输出类型（由绑定器在编译参数时确定）。
+    result_type: Optional[TypeSpec] = None
+    #: 去重键（渲染后的调用文本），用来把行下标回填给绑定器留的格子。
+    key: str = ""
+
+
+@dataclass
+class WindowPass:
+    """一趟窗口计算：一次 PARTITION BY + ORDER BY + 该窗口下的所有调用。
+
+    相同 OVER 子句的多个调用合并到同一趟，避免重复排序。
+    """
+
+    partition_fns: list[EvalFn] = field(default_factory=list)
+    #: (fn, descending, nulls_first)，语义与 Sort.keys 一致。
+    order_specs: list[tuple[EvalFn, bool, Optional[bool]]] = field(
+        default_factory=list
+    )
+    calls: list[WindowCall] = field(default_factory=list)
+
+
+@dataclass
 class Limit(PlanNode):
     child: Optional[PlanNode] = None
     limit: Optional[int] = None

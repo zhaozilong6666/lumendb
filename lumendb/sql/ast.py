@@ -172,11 +172,48 @@ class FunctionCall(Expr):
     name: str
     args: tuple[Expr, ...]
     distinct: bool = False
+    #: ``OVER (...)`` 窗口定义；None 表示普通标量/聚合调用。
+    over: Optional["WindowSpec"] = None
 
     def render(self) -> str:
         inner = ", ".join(a.render() for a in self.args)
         d = "DISTINCT " if self.distinct else ""
-        return f"{self.name.upper()}({d}{inner})"
+        call = f"{self.name.upper()}({d}{inner})"
+        if self.over is None:
+            return call
+        return f"{call} OVER ({self.over.render()})"
+
+
+@dataclass(frozen=True)
+class WindowSpec:
+    """``OVER (PARTITION BY ... ORDER BY ...)`` 的内容。
+
+    ``frame`` 是显式窗口帧子句的原文（``ROWS BETWEEN ...``）；None 表示
+    用默认帧。目前只接受默认帧——见 ``Binder._window_spec`` 的说明。
+    """
+
+    partition_by: tuple[Expr, ...] = ()
+    order_by: tuple["OrderItem", ...] = ()
+    frame: Optional[str] = None
+
+    def render(self) -> str:
+        parts: list[str] = []
+        if self.partition_by:
+            inner = ", ".join(e.render() for e in self.partition_by)
+            parts.append(f"PARTITION BY {inner}")
+        if self.order_by:
+            keys = []
+            for item in self.order_by:
+                text = item.expr.render()
+                if item.descending:
+                    text += " DESC"
+                if item.nulls_first is not None:
+                    text += " NULLS FIRST" if item.nulls_first else " NULLS LAST"
+                keys.append(text)
+            parts.append("ORDER BY " + ", ".join(keys))
+        if self.frame is not None:
+            parts.append(self.frame)
+        return " ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -849,6 +886,7 @@ __all__ = [
     "Between",
     "Like",
     "FunctionCall",
+    "WindowSpec",
     "Cast",
     "ScalarSubquery",
     "Exists",

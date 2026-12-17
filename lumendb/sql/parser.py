@@ -79,6 +79,7 @@ from .ast import (
     Vacuum,
     VacuumCatalog,
     Truncate,
+    WindowSpec,
     AlterTableAddColumn,
     AlterTableAddConstraint,
     AlterTableAlterConstraint,
@@ -2004,7 +2005,48 @@ class Parser:
                 while self._match_punct("comma"):
                     args.append(self._parse_expr())
         self._expect_punct("rparen", ")")
-        return FunctionCall(name=name.upper(), args=tuple(args), distinct=distinct)
+        over = self._parse_window_spec() if self._cur.is_keyword("OVER") else None
+        return FunctionCall(
+            name=name.upper(), args=tuple(args), distinct=distinct, over=over
+        )
+
+    def _parse_window_spec(self) -> "WindowSpec":
+        """解析 ``OVER (PARTITION BY ... ORDER BY ...)``。
+
+        ``OVER w``（引用 ``WINDOW`` 子句里的命名窗口）不认：本引擎没有
+        ``WINDOW`` 子句，遇到时明确报错，而不是悄悄当成空窗口。
+        """
+        if not self._match_kw("OVER"):
+            raise self._error("期望 OVER")
+        if not self._cur.is_punct("lparen"):
+            raise NotSupportedError(
+                "不支持 OVER 后跟窗口名",
+                hint="把窗口定义直接写在 OVER (...) 里；WINDOW 子句尚未实现",
+            )
+        self._advance()  # (
+        partition_by: list = []
+        if self._match_kw("PARTITION"):
+            if not self._match_kw("BY"):
+                raise self._error("PARTITION 之后期望 BY")
+            partition_by.append(self._parse_expr())
+            while self._match_punct("comma"):
+                partition_by.append(self._parse_expr())
+        order_by: list = []
+        if self._match_kw("ORDER"):
+            if not self._match_kw("BY"):
+                raise self._error("ORDER 之后期望 BY")
+            order_by.append(self._parse_order_item())
+            while self._match_punct("comma"):
+                order_by.append(self._parse_order_item())
+        if self._cur.is_keyword("ROWS") or self._cur.is_keyword("RANGE"):
+            raise NotSupportedError(
+                "窗口帧子句（ROWS/RANGE BETWEEN ...）尚未实现",
+                hint="默认帧是 RANGE UNBOUNDED PRECEDING TO CURRENT ROW",
+            )
+        self._expect_punct("rparen", ")")
+        return WindowSpec(
+            partition_by=tuple(partition_by), order_by=tuple(order_by)
+        )
 
     def _parse_ident(self, what: str) -> str:
         tok = self._cur
