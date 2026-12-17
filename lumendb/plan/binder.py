@@ -1662,6 +1662,10 @@ class Binder:
                 pending.insert(0, item.right)
                 pending.insert(0, item.left)
                 continue
+            # OR 链每一片必须是同列的 ``= 常量``。此前不校验 op，把
+            # ``a > 20 OR a < 10`` 当成两次等值点查，结果少返回整段范围。
+            if not isinstance(item, BinaryOp) or item.op != "=":
+                return None, []
             left, right = item.left, item.right
             if isinstance(right, ColumnRef) and isinstance(left, Literal):
                 left, right = right, left
@@ -1841,51 +1845,126 @@ class Binder:
             ),
         )
 
+    @staticmethod
+    def _range_bounds_of(item, schema: Schema):
+        """解析单个范围谓词，返回 ``(ref, low, high, low_inc, high_inc)``。
+
+        只认 ``>`` / ``>=`` / ``<`` / ``<=`` / 正向 ``BETWEEN``，且必须是
+        ``列 比较 字面量``（字面量在左时翻转比较符）。非范围形状返回 None。
+        ``low`` / ``high`` 为 None 表示该侧无界；字面量 None 直接拒绝。
+        """
+        if isinstance(item, Between):
+            if item.negated or not isinstance(item.operand, ColumnRef):
+                return None
+            if not isinstance(item.low, Literal) or not isinstance(item.high, Literal):
+                return None
+            if item.low.value is None or item.high.value is None:
+                return None
+            return item.operand, item.low.value, item.high.value, True, True
+        if not isinstance(item, BinaryOp) or item.op not in (">", ">=", "<", "<="):
+            return None
+        left, right = item.left, item.right
+        op = item.op
+        if isinstance(left, Literal) and isinstance(right, ColumnRef):
+            left, right = right, left
+            op = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}[op]
+        if not isinstance(left, ColumnRef) or not isinstance(right, Literal):
+            return None
+        if right.value is None:
+            return None
+        low = high = None
+        low_inc = high_inc = True
+        if op == ">":
+            low, low_inc = right.value, False
+        elif op == ">=":
+            low = right.value
+        elif op == "<":
+            high, high_inc = right.value, False
+        else:
+            high = right.value
+        return left, low, high, low_inc, high_inc
+
+    def _collect_range_bounds(self, where, schema: Schema):
+        """把 AND 链上同一列的范围谓词取交集，合成一个 B+ 树区间。
+
+        每条叶子都必须是同一列的范围条件（``> >= < <= BETWEEN``）；混入
+        等值、OR、NULL、其他列或任何别的形状就整体返回 None，退回原有路径。
+        下界取最大值、上界取最小值，开闭性取更严格的一侧（有任一开端点则
+        开）。上层 Filter 会用完整谓词复核，所以这里只做候选收窄，不会漏行。
+
+        返回 ``(ref, low, high, low_inc, high_inc)``；至少需要两条同列范围
+        谓词才合并（单条交给原来的单条件路径，避免改变既有 EXPLAIN 文案）。
+        """
+        pending = [where]
+        leaves: list = []
+        while pending:
+            item = pending.pop()
+            if isinstance(item, BinaryOp) and item.op == "AND":
+                pending.extend((item.left, item.right))
+                continue
+            leaves.append(item)
+        if len(leaves) < 2:
+            return None
+
+        ref: Optional[ColumnRef] = None
+        key: Optional[str] = None
+        low = high = None
+        low_inc = high_inc = True
+        for leaf in leaves:
+            parsed = self._range_bounds_of(leaf, schema)
+            if parsed is None:
+                return None
+            leaf_ref, l, h, l_inc, h_inc = parsed
+            try:
+                pos = schema.resolve(leaf_ref.table, leaf_ref.name)
+                meta = schema.columns[pos]
+                col_key = (meta.source_table, meta.name.lower())
+            except (BinderError, KeyError, IndexError):
+                return None
+            if col_key[0] is None:
+                return None
+            if key is None:
+                key, ref = col_key, leaf_ref
+            elif key != col_key:
+                return None
+
+            if l is not None:
+                if low is None or l > low:
+                    low, low_inc = l, l_inc
+                elif l == low:
+                    low_inc = low_inc and l_inc
+            if h is not None:
+                if high is None or h < high:
+                    high, high_inc = h, h_inc
+                elif h == high:
+                    high_inc = high_inc and h_inc
+
+        if ref is None or (low is None and high is None):
+            return None
+        return ref, low, high, low_inc, high_inc
+
     def _try_index_range(
         self, where, schema: Schema, scan: PlanNode
     ) -> Optional[PlanNode]:
         """识别单列范围条件：``>`` / ``>=`` / ``<`` / ``<=`` / ``BETWEEN``。
 
-        只在整条 WHERE 就是这一个范围条件时生效；``a > 1 AND b = 2`` 这种
-        留给全表扫描 + Filter。原因和等值查找一样：只做能保证正确的匹配。
+        支持两类形状：①整条 WHERE 就是单个范围条件；②AND 链上同列的多条
+        范围条件取交集。混入其他列 / OR / NULL 的交给全表扫描 + Filter。
         """
         if not isinstance(scan, Scan):
             return None
 
-        low = high = None
-        low_inclusive = high_inclusive = True
         column_ref: Optional[ColumnRef] = None
-
-        if isinstance(where, Between):
-            if where.negated or not isinstance(where.operand, ColumnRef):
-                return None
-            if not isinstance(where.low, Literal) or not isinstance(where.high, Literal):
-                return None
-            if where.low.value is None or where.high.value is None:
-                return None
-            column_ref = where.operand
-            low, high = where.low.value, where.high.value
-        elif isinstance(where, BinaryOp) and where.op in (">", ">=", "<", "<="):
-            left, right = where.left, where.right
-            op = where.op
-            if isinstance(left, Literal) and isinstance(right, ColumnRef):
-                left, right = right, left
-                op = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}[op]
-            if not isinstance(left, ColumnRef) or not isinstance(right, Literal):
-                return None
-            if right.value is None:
-                return None
-            column_ref = left
-            if op == ">":
-                low, low_inclusive = right.value, False
-            elif op == ">=":
-                low = right.value
-            elif op == "<":
-                high, high_inclusive = right.value, False
-            else:
-                high = right.value
+        merged = False
+        single = self._range_bounds_of(where, schema)
+        if single is not None:
+            column_ref, low, high, low_inclusive, high_inclusive = single
         else:
-            return None
+            bounds = self._collect_range_bounds(where, schema)
+            if bounds is None:
+                return None
+            column_ref, low, high, low_inclusive, high_inclusive = bounds
+            merged = True
 
         table = self.catalog.get_table(scan.table)
         if not table.indexes:
@@ -1930,7 +2009,8 @@ class Binder:
                 confidence=estimate.confidence,
                 algorithm=estimate.algorithm,
                 reason=(
-                    f"范围谓词命中索引；SeqScan≈{base.rows:.0f} → "
+                    f"{'同列多范围取交集' if merged else '范围谓词'}命中索引；"
+                    f"SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
                     f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
                 ),

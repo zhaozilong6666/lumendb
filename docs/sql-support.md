@@ -553,7 +553,9 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
   支持在旧行上求值的 `DO UPDATE ... WHERE`、`excluded.col`，以及
   `ON CONFLICT ON CONSTRAINT 索引名`。
 - 单列等值条件与单列范围条件（`>` / `>=` / `<` / `<=` / `BETWEEN`）在列上有索引时
-  会走索引；范围谓词仍由上层 `Filter` 复核。`AND` 组合的多个条件暂不合并成索引区间。
+  会走索引；范围谓词仍由上层 `Filter` 复核。`AND` 链上同一列的多个范围条件会取交集
+  合并成一个索引区间（下界取最大、上界取最小，开闭取更严格的一侧）；混入其他列、
+  等值、`OR` 或 `NULL` 的仍退回全表扫描 + `Filter`。
 - `DISTINCT` 在 `ORDER BY` 之前生效（按输出列去重，隐藏排序键不参与）。
 - `LEFT JOIN` 的右侧无匹配时补 `NULL`；`RIGHT JOIN` 的左侧、`FULL JOIN` 的两侧同理。
 - 哈希连接默认构建右侧；`INNER` 连接若左侧估算更小则构建左侧，`EXPLAIN`
