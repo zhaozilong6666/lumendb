@@ -144,6 +144,27 @@ def _column_literal_pair(expr: BinaryOp):
     return None, None
 
 
+def _literal_type_matches_column(column_type: TypeSpec, value) -> bool:
+    """字面量与列类型是否可比较（复刻 ``_literal`` 的类型推断）。
+
+    lookup 分支不调用 ``self.compile``，绕过了 ``_binary`` 里的
+    ``_comparable_types`` 检查。若不在索引入口补这一道，``WHERE bool_col = 1``
+    会走索引成功返回行，而同一谓词走全表扫描却抛 ``TypeMismatchError``——
+    索引路径不该改变谓词语义。检测到不兼容就退回 Filter，让 compile 正常报错。
+    """
+    if value is None:
+        return True  # SQL NULL = unknown，与任何类型兼容
+    if isinstance(value, bool):
+        lit_type = TypeSpec(DataType.BOOLEAN)
+    elif isinstance(value, int):
+        lit_type = TypeSpec(DataType.INT)
+    elif isinstance(value, float):
+        lit_type = TypeSpec(DataType.FLOAT)
+    else:
+        lit_type = TypeSpec(DataType.TEXT)
+    return _comparable_types(column_type, lit_type)
+
+
 def _coerce_range_bound(schema, ref, value):
     """把范围边界按列类型归一化。
 
@@ -1587,6 +1608,8 @@ class Binder:
                 if source is None or meta.name.lower() in found:
                     return {}
                 column = self.catalog.get_table(source).column(meta.name)
+                if not _literal_type_matches_column(column.type, literal.value):
+                    return {}
                 value = column.type.coerce(literal.value)
             except (BinderError, ValueError, KeyError):
                 return {}
@@ -1605,11 +1628,15 @@ class Binder:
         if len(equalities) < 2:
             return None
         table = self.catalog.get_table(scan.table)
+        # lookup 分支不挂 Filter，必须精确匹配整条 WHERE。索引列必须恰好覆盖
+        # 收集到的全部等值列；若还有索引外的等值列（如 a=1 AND b=2 AND c=3
+        # 走 (a,b)），漏掉的条件会改变结果集，退回 range/Filter 路径。
+        equality_columns = set(equalities)
         candidates = [
             index
             for index in table.indexes.values()
             if len(index.columns) > 1
-            and all(col.lower() in equalities for col in index.columns)
+            and {col.lower() for col in index.columns} == equality_columns
         ]
         if not candidates:
             return None
@@ -1726,6 +1753,8 @@ class Binder:
         if index is None or len(index.columns) != 1:
             return None
         column = table.column(ref.name.lower())
+        if not all(_literal_type_matches_column(column.type, v) for v in raw_values):
+            return None
         try:
             keys_raw = [column.type.coerce(v) for v in raw_values]
         except ValueError:
@@ -1806,6 +1835,8 @@ class Binder:
             return None
 
         column = table.column(left.name.lower())
+        if not _literal_type_matches_column(column.type, right.value):
+            return None
         try:
             value = column.type.coerce(right.value)
         except ValueError:

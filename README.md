@@ -277,7 +277,7 @@ python -m bench.replication --rows 2000 --repeat 3
 
 ## 怎么验证它真的能跑
 
-- **3218 个自动化测试**（`python -m pytest tests -q`，本机实测 771 秒；CI 上 Ubuntu 明显更快，
+- **3259 个自动化测试**（`python -m pytest tests -q`，本机实测 459 秒；CI 上 Ubuntu 明显更快，
   视机器与平台而定），覆盖页格式、WAL 与恢复、
   B+ 树不变量、词法/语法、绑定与执行、协议收发、锁与死锁；
 - **崩溃恢复用例是"真拔电"**：绕过 buffer pool 的刷盘路径直接写数据页，模拟进程被杀，
