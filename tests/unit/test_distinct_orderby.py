@@ -100,11 +100,14 @@ def test_no_where_keeps_sort(db):
     assert [r[0] for r in db.execute_one(sql).rows] == [0, 1, 2]
 
 
-def test_aggregate_distinct_keeps_sort(db):
+def test_aggregate_distinct_drops_sort(db):
+    # DISTINCT 包在聚合外：GROUP BY a 每组已唯一，DISTINCT 冗余且保序，
+    # 聚合消除排序后可一路省掉 Sort。
     sql = "SELECT DISTINCT a, COUNT(*) FROM t WHERE a > 0 GROUP BY a ORDER BY a"
     plan = _plan(db, sql)
-    assert "[order=" not in plan, plan
-    assert "Sort" in plan, plan
+    assert "[order=1]" in plan, plan
+    assert "Sort" not in plan, plan
+    assert [tuple(r) for r in db.execute_one(sql).rows] == [(1, 4), (2, 3)]
 
 
 def test_limit_after_distinct(db):

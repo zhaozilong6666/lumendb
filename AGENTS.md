@@ -8,4 +8,4 @@
 
 bash/MSYS 里路径写 `.venv/Scripts/python.exe`；或者用 `uv run --no-sync <cmd>`（uv 会自动选中本目录的 `.venv`）。
 依赖：`uv pip install -e ".[dev]"`。包源已在 `C:\Users\34877\AppData\Roaming\uv\uv.toml` 配了清华镜像。
-注意：`.gitignore` 的 `*.lock` 会忽略 `uv.lock`，改依赖前想好要不要 `!uv.lock` 例外。
+注意：`.gitignore` 的 `*.lock` 默认忽略锁文件，已加 `!uv.lock` 例外；改依赖后记得把 `uv.lock` 一起提交。

@@ -1319,19 +1319,33 @@ class Binder:
                 estimated=distinct_estimate(self._node_estimate(project)),
             )
 
-        # ORDER BY 消除排序：单表、无聚合、全同向（全升或全降），
-        # 且排序列恰好是底层索引的前导列时，索引键序已经给出正确顺序，不必
-        # 再排一遍。DISTINCT 也安全：Distinct 算子按输入顺序 yield 每个去重
-        # 键的首行，删重复行不改变剩余行的相对顺序，故索引序在去重后仍成立。
+        # ORDER BY 消除排序：单表、全同向（全升或全降），且排序列恰好是
+        # 底层索引的前导列时，索引键序已经给出正确顺序，不必再排一遍。
+        # DISTINCT 安全：Distinct 算子按输入顺序 yield 每个去重键的首行，
+        # 删重复行不改变剩余行的相对顺序，索引序在去重后仍成立。
+        # 聚合也安全，但要求 GROUP BY 键全是简单列引用且恰好等于 ORDER BY
+        # 键序列——Aggregate 按组键首次出现顺序 yield，两者对齐索引前导列
+        # 时组序才等于索引序；表达式分组 / 排聚合函数一律保留 Sort。
         # 索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
         # 降序只对 IN 点查安全（内存里 sorted(reverse=True) 即可）；单值点查
         # 与范围扫描依赖 B+ 树的前向链，反向遍历要动 crabbing 并发协议，
         # 因此这两类仍保留 Sort。
+        group_order_ok = not has_agg
+        if has_agg:
+            group_src_cols = [
+                gexpr.name.lower()
+                for gexpr in select.group_by
+                if isinstance(gexpr, ColumnRef)
+            ]
+            group_order_ok = (
+                len(group_src_cols) == len(select.group_by) == len(order_src_cols)
+                and tuple(group_src_cols) == tuple(order_src_cols)
+            )
         ordered_prefix = 0
         if (
             sort_keys
             and (order_all_asc or order_all_desc)
-            and not has_agg
+            and group_order_ok
             and len(select.from_) == 1
             and not select.from_[0].joins
             and all(c is not None for c in order_src_cols)
@@ -1340,7 +1354,7 @@ class Binder:
             # 两者都逐行映射/去重、不改剩余行的相对顺序，真正决定顺序的是
             # 底下的 Filter -> 索引节点，一路穿过去。
             probe = node
-            while isinstance(probe, (Project, Distinct, Filter)):
+            while isinstance(probe, (Project, Distinct, Filter, Aggregate)):
                 probe = probe.child
             if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)) and not (
                 order_all_desc and not isinstance(probe, IndexInLookup)
