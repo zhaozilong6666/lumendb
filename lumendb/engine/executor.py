@@ -181,6 +181,22 @@ _SCHEMA_CHANGING_STATEMENTS = {
 }
 
 
+#: 会重写已有行字节布局的语句子集。行 undo 闭包按事务进行时的 schema
+#: 解码行；这些语句一旦执行，回滚时同一条记录按旧列序解码就错位
+#: （实测 ``DROP COLUMN + INSERT + ROLLBACK`` 直接 ``ValueError``）。
+#: 纯目录语句（CREATE/DROP INDEX、REINDEX、加约束、改默认值、改可空性、
+#: 改名等）不动行字节，行 undo 在场时照样能执行——目录 undo 与行 undo
+#: 各自独立，顺序已固定为行在前。``ALTER ... ALTER CONSTRAINT`` 只翻转
+#: 内存里约束对象的 deferrable 标记，同属这一类。
+_ROW_LAYOUT_CHANGING_STATEMENTS = {
+    Truncate,
+    AlterTableAddColumn,
+    AlterTableDropColumn,
+    AlterTableAlterType,
+    AlterTableRenameColumn,
+}
+
+
 @dataclass
 class ColumnMeta:
     name: str
@@ -287,7 +303,10 @@ class Executor:
             # 当前 schema 只能安全解码"DDL 之后"的数据页；把历史下界抬到
             # DDL 开始前的 WAL 位置，AS OF 不会拿新 schema 解旧页。
             self._history.advance(self._wal.next_lsn)
-        if txn.capture_row_undo and self._schema_statement:
+        if (
+            txn.capture_row_undo
+            and type(stmt) in _ROW_LAYOUT_CHANGING_STATEMENTS
+        ):
             raise NotSupportedError(
                 "逻辑保存点事务未升级，不能执行 DDL/TRUNCATE",
                 detail="结构变更依赖页原像回滚，绕过 Database 直接执行会破坏行 undo 的 RID/槽位假设",
@@ -3754,7 +3773,7 @@ class Executor:
                 detail="FULL 会把每行重排成只剩一条根元组，RETAIN 要求保留目标点仍可见的旧版本",
                 hint="要保住历史目标点就省略 FULL；要重排表就别带 RETAIN",
             )
-        if txn.capture_row_undo:
+        if txn.capture_row_undo and txn.savepoints:
             raise NotSupportedError(
                 "逻辑保存点事务内不能执行 VACUUM",
                 detail="VACUUM 会物理回收行 undo 仍依赖的旧版本，逻辑回滚无法还原",

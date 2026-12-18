@@ -179,9 +179,18 @@ class HeapFile:
             return slot
 
     def _record_row_undo(self, txn: Transaction, undo) -> None:
-        """保存点逻辑回滚：只在 ``capture_row_undo`` 打开时记录堆写逆操作。"""
-        if txn.capture_row_undo:
-            txn.row_undo_log.append(undo)
+        """保存点逻辑回滚：只在 ``capture_row_undo`` 打开时记录堆写逆操作。
+
+        并发 DML 的整事务回滚也要进程内 undo：页写不记物理原像
+        （``logical_abort``），只靠可见性会让中止版本一直挂在链上占空间，
+        要等重启恢复才真正回滚。所以第一笔记堆写时就把捕获打开，这一笔
+        也进日志——SAVEPOINT 路径此前由 Database 打开，这里补上裸事务。
+        """
+        if not txn.capture_row_undo:
+            if not self._bp.logical_abort:
+                return
+            txn.capture_row_undo = True
+        txn.row_undo_log.append(undo)
 
     def _set_flags(
         self, txn: Transaction, page: HeapPage, slot: int, flags: int

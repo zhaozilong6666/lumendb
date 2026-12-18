@@ -679,12 +679,41 @@ def test_logical_savepoint_rejects_ddl_after_dml(tmp_path):
         _run(server, session, "SAVEPOINT s")
         _run(server, session, "INSERT INTO t VALUES (1, 10)")
         with pytest.raises(NotSupportedError, match="逻辑保存点内有 DML 后不能再执行 DDL/TRUNCATE"):
-            _run(server, session, "CREATE TABLE x (id INT PRIMARY KEY)")
+            # ADD COLUMN 会改行布局：行 undo 闭包按旧 schema 解码行，
+            # 回滚目录后按新列序解旧字节直接错位，必须拒绝。
+            _run(server, session, "ALTER TABLE t ADD COLUMN w INT")
         # 被拒绝的结构变更不能污染事务；行 undo 仍可正常回滚。
         _run(server, session, "ROLLBACK TO SAVEPOINT s")
         _run(server, session, "COMMIT")
-        assert "x" not in [table.name for table in db.catalog.list_tables()]
+        columns = {column.name for column in db.catalog.get_table("t").columns}
+        assert columns == {"id", "v"}
         assert _rows(server, Session(database=db), "SELECT COUNT(*) FROM t") == [(0,)]
+    finally:
+        db.close()
+
+
+def test_logical_savepoint_allows_catalog_ddl_after_dml(tmp_path):
+    """纯目录语句（CREATE INDEX）不改行字节：行 undo 在场时照常执行。
+
+    目录 undo 与行 undo 各自独立、顺序固定为行在前，所以保存点后
+    "INSERT + CREATE INDEX + ROLLBACK TO SAVEPOINT" 两条 undo 都能干净撤回。
+    """
+    db = Database(tmp_path / "logical_sp_catalog_ddl", concurrent_dml=True, logical_savepoints=True)
+    server = PGWireServer(db)
+    db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+    try:
+        session = Session(database=db)
+        _run(server, session, "BEGIN")
+        _run(server, session, "SAVEPOINT s")
+        _run(server, session, "INSERT INTO t VALUES (1, 10)")
+        _run(server, session, "CREATE INDEX idx_t_v ON t (v)")
+        assert _run(server, session, "SELECT id FROM t")[0].rows == [(1,)]
+        _run(server, session, "ROLLBACK TO SAVEPOINT s")
+        assert _rows(server, Session(database=db), "SELECT COUNT(*) FROM t") == [(0,)]
+        assert "idx_t_v" not in [
+            index.name for index in db.catalog.get_table("t").indexes.values()
+        ]
+        _run(server, session, "COMMIT")
     finally:
         db.close()
 
@@ -753,7 +782,7 @@ def test_ddl_guard_blocks_other_uncommitted_writer(tmp_path):
         b = Session(database=db)
         _run(server, a, "BEGIN")
         _run(server, a, "INSERT INTO t VALUES (2, 2, 'b')")
-        with pytest.raises(TransactionError, match="未提交写入"):
+        with pytest.raises(TransactionError, match="行 undo"):
             _run(server, b, "ALTER TABLE t DROP COLUMN pad")
         _run(server, a, "COMMIT")
         _run(server, b, "ALTER TABLE t DROP COLUMN pad")

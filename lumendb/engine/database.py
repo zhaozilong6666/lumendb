@@ -61,7 +61,12 @@ from ..storage.recovery import RecoveryManager
 from ..storage.txn import Transaction, TransactionManager, TxnState
 from ..storage.wal import WAL
 from ..storage.wal_segments import SegmentedWAL
-from .executor import Executor, Result, _SCHEMA_CHANGING_STATEMENTS
+from .executor import (
+    Executor,
+    Result,
+    _ROW_LAYOUT_CHANGING_STATEMENTS,
+    _SCHEMA_CHANGING_STATEMENTS,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -958,9 +963,12 @@ class Database:
         if not (
             self._concurrent_dml
             and txn is not None
+            and txn.savepoints
             and getattr(txn, "capture_row_undo", False)
-            and type(statement) in _SCHEMA_CHANGING_STATEMENTS
+            and type(statement) in _ROW_LAYOUT_CHANGING_STATEMENTS
         ):
+            # 没有保存点时（普通显式事务的第一笔 DML 前的堆写也会打开
+            # capture_row_undo），DDL 走普通 ddl_guard 路径，不走升级。
             return False
         if txn.row_undo_log:
             raise NotSupportedError(
@@ -989,15 +997,16 @@ class Database:
     def _assert_no_row_undo(self, txn: Transaction | None) -> None:
         """DDL 前拒绝仍有行 undo 的活跃事务。
 
-        ALTER DROP COLUMN / ALTER TYPE 会改行布局，逻辑保存点的行 undo 之后
-        再按新 schema 解码旧版本会直接报列数不符。这里宁可让 DDL 返回可重试
-        的 40001，也不允许它在别的保存点事务未撤回时改结构。
+        ALTER DROP COLUMN / ALTER TYPE 会改行布局，行 undo 之后（逻辑保存点
+        或整事务逻辑回滚）再按新 schema 解码旧版本会直接报列数不符。这里宁可
+        让 DDL 返回可重试的 40001，也不允许它在别的持有行 undo 的事务未撤回
+        时改结构。
         """
         blocker = self._row_undo_holder(txn)
         if blocker is not None:
             raise SerializationError(
-                "逻辑保存点事务持有行 undo，DDL/TRUNCATE 暂不可执行",
-                detail=f"事务 {getattr(blocker, 'xid', '?')} 的保存点行 undo 尚未撤回",
+                "持有行 undo 的事务存在，DDL/TRUNCATE 暂不可执行",
+                detail=f"事务 {getattr(blocker, 'xid', '?')} 的行 undo 尚未撤回",
                 hint="等该事务 COMMIT/ROLLBACK 后重试",
             )
 

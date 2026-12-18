@@ -99,11 +99,12 @@ class Transaction:
     physical_savepoint: bool = False
     #: DDL 的内存逆操作；abort 时逆序执行，页级 undo 由 WAL 负责。
     undo_log: list = field(default_factory=list)
-    #: 行级逻辑 undo：并发 DML 保存点模式下，保存点之后的堆写逐条记录闭包。
-    #: ROLLBACK TO 逆序执行；它不是整事务 abort，不能只靠可见性状态。
+    #: 行级逻辑 undo：并发 DML 下保存点之后（以及整事务，``capture_row_undo``
+    #: 自第一笔记堆写打开）的堆写逐条记录闭包。整事务 ROLLBACK 与
+    #: ROLLBACK TO SAVEPOINT 都逆序执行；它不是整页原像，不能只靠可见性。
     row_undo_log: list[Callable[[], None]] = field(default_factory=list)
     #: 是否正在记录行级逻辑 undo。由 Database 在第一次 SAVEPOINT 时打开；
-    #: 默认保持关闭，物理保存点模式不受影响。
+    #: 并发 DML 下 heap 自第一笔记堆写打开（整事务回滚也要撤行）；提交即清。
     capture_row_undo: bool = False
     #: SAVEPOINT 栈；ROLLBACK TO 只撤销保存点之后的页/对象变更。
     savepoints: list[TxnSavepoint] = field(default_factory=list)
@@ -289,6 +290,10 @@ class TransactionManager:
             # 追加，调用方 abort，没有“已持久化的已提交事务”产生。
             if self._write_fence is not None and txn.wrote:
                 self._write_fence()
+            # 整事务回滚的行 undo 只在 abort 里跑；提交即冻结，闭包不再
+            # 需要（留着只占内存，也可能被误当成未提交的变更）。
+            txn.row_undo_log.clear()
+            txn.capture_row_undo = False
             # 时刻在写 COMMIT 之前定下来：副本要拿到主库的提交时刻，才能
             # 在本地按时间回溯到同一个历史点。
             commit_stamp = self._next_commit_stamp_locked()
@@ -726,6 +731,23 @@ class TransactionManager:
                             "事务 %s 的页级 undo 失败，页可能停在半回滚状态",
                             txn.xid,
                         )
+                # 行级逻辑 undo（并发 DML 的整事务回滚）：堆写不记物理
+                # 原像，撤行只能靠这些闭包。它必须排在目录 undo **之前**：
+                # 闭包按事务进行时的 schema 解码行（_read_rid → decode），
+                # 目录 undo 一恢复旧 schema，同一条记录按旧列序解码就错位
+                # （实测 DROP COLUMN 后再 ROLLBACK 报"字符串截断"）。
+                while txn.row_undo_log:
+                    undo = txn.row_undo_log.pop()
+                    try:
+                        undo()
+                    except Exception as exc:  # pragma: no cover
+                        if first_undo_error is None:
+                            first_undo_error = exc
+                        undo_failures += 1
+                        _log.exception(
+                            "事务 %s 的行 undo 回调抛错，行可能停在半回滚状态",
+                            txn.xid,
+                        )
                 # DDL 修改的是内存里的 Catalog 对象；WAL 只能恢复页，不能替
                 # 调用方恢复已变异的 Python 对象，所以这里再逆序执行内存 undo。
                 # 即使前一个回调失败也继续跑完：尽量把能撤的撤掉，最后统一
@@ -861,14 +883,8 @@ class TransactionManager:
             if self._bp is not None:
                 pages = self._bp.undo_to(txn.xid, target.page_depth)
             first_error: Exception | None = None
-            while len(txn.undo_log) > target.undo_depth:
-                undo = txn.undo_log.pop()
-                try:
-                    undo()
-                except Exception as exc:  # pragma: no cover
-                    if first_error is None:
-                        first_error = exc
-                    _log.exception("事务 %s 的保存点目录 undo 失败", txn.xid)
+            # 行 undo 必须排在目录 undo 之前（理由同 abort()：闭包按当前
+            # schema 解码行，目录一恢复旧 schema 就错位）。
             while len(txn.row_undo_log) > target.row_undo_depth:
                 undo = txn.row_undo_log.pop()
                 try:
@@ -877,6 +893,14 @@ class TransactionManager:
                     if first_error is None:
                         first_error = exc
                     _log.exception("事务 %s 的行级保存点 undo 失败", txn.xid)
+            while len(txn.undo_log) > target.undo_depth:
+                undo = txn.undo_log.pop()
+                try:
+                    undo()
+                except Exception as exc:  # pragma: no cover
+                    if first_error is None:
+                        first_error = exc
+                    _log.exception("事务 %s 的保存点目录 undo 失败", txn.xid)
             if first_error is not None:
                 raise TransactionError(
                     "ROLLBACK TO SAVEPOINT 的撤销回调失败",
