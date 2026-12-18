@@ -3804,7 +3804,7 @@ class Executor:
             if stmt.full or stmt.shrink or retain is not None:
                 raise NotSupportedError(
                     "VACUUM ... PAGES 不能与 FULL / SHRINK / RETAIN 同时使用",
-                    detail="增量路径只做 tombstone + compact，不重排页、不重建索引",
+                    detail="增量路径只做 tombstone + compact，不重排页、不重建索引；死根索引项同步摘除、空槽可复用",
                     hint="要整表整理就单独跑一次 VACUUM FULL；要截尾就单独跑 SHRINK",
                 )
         tables = (

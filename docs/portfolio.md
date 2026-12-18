@@ -380,10 +380,11 @@ max(50, 10% × 行数)"的阈值顺手回收，与 PG 的 autovacuum 同形状�
 互斥，同时判定"该收了"也只有一边真的跑。oldest-xmin 水位也有了：
 `TransactionManager.oldest_active_xid` 给出"结局已完全确定"的那条线，
 `HeapFile.vacuum_pages` 用它按窗收版本（判据是"对所有活跃事务都不可见"），
-一次只做 tombstone + `compact`，不重排页、不重建索引、不改 RID——所以这条
+一次只做 tombstone + `compact`，不重排页、不重建索引、不改活行 RID——所以这条
 增量路径不必等别的活跃事务退出，大表可以一批批地收（`VACUUM <表> PAGES n`
 或 `--autovacuum-pages n`），靠每表一个内存游标 `vacuum_cursor_page` 续扫。
-它不收空洞槽位与根记录，那两件仍属整表重排。
+死根记录连索引项按 `(key, RID)` 点名摘除，空槽由后续 INSERT 复用；整页复位
+与页链摘除仍属整表重排。
 进程内 ROLLBACK 也补齐了：并发 DML 模式下页写不记物理原像，事务的第一笔记堆
 写就把行级 undo 闭包打开（`capture_row_undo` 自第一笔起常开，不再只属于
 SAVEPOINT 路径），`ROLLBACK` 按 LIFO 先撤行 undo、再撤目录 undo，真正撤回

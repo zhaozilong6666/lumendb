@@ -165,7 +165,9 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
      `tests/unit/test_autovacuum.py` 覆盖：一窗只收一间页、扫到链尾复位、
      别的快照看得见时一条不删、与 FULL/SHRINK/RETAIN 互斥、
      `autovacuum_pages` 下并发事务不挡触发。
-   - **仍未做**：增量路径不回收空洞槽位与根记录（那两件仍属整表重排）。
+   - **已完成**：增量路径也回收"整行已死"的根记录——先按 `(key, RID)` 点名
+     摘掉指向死根的索引项，再让后续 INSERT 复用 tombstone 槽位；活行 RID
+     不变，索引不重建。整页复位与页链摘除仍属整表重排路径。
 
 6. **autovacuum 后台 worker**：不再只在提交路径上顺手收。
    - **已完成**：`Database(autovacuum_interval_ms=n)`（CLI

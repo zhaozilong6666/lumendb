@@ -150,7 +150,13 @@ class HeapFile:
             self._bp.mark_dirty(page)
 
     def _insert_raw(self, txn: Transaction, page: HeapPage, payload: bytes) -> Optional[int]:
-        """把一条已编码的记录放进页里，返回槽位号。"""
+        """把一条已编码的记录放进页里，返回槽位号。
+
+        优先复用增量 VACUUM 留下的 tombstone 槽位：槽位目录项还在，只重写
+        槽项与记录体，不动 ``nslots`` / ``free_start``，所以其它 RID 不变。
+        调用方（VACUUM）已经先把指向这些死根的索引项摘掉，槽位复用不会让
+        旧键命中新行。
+        """
         size = len(payload)
         # 选页时看到的空间在并发写者插进来之后可能已经不够了，所以这里
         # 在页 latch 里**重新核算**一次；核算失败返回 None，由调用方重选页。
@@ -158,16 +164,23 @@ class HeapFile:
             if not page.can_fit(size):
                 return None
 
-            slot = page.nslots
+            slot = next(
+                (s for s in range(page.nslots) if page.record_length(s) == 0),
+                None,
+            )
+            reused = slot is not None
+            if slot is None:
+                slot = page.nslots
             entry_off = 32 + 4 * slot
             new_end = page.free_end - size
 
-            # ① 页头：nslots / free_start / free_end
-            old_hdr = bytes(page.buf[2:8])
-            new_hdr = struct.pack("<HHH", slot + 1, entry_off + 4, new_end)
-            self._apply_and_log(txn, page, 2, new_hdr, old_hdr)
+            if not reused:
+                # ① 页头：nslots / free_start / free_end
+                old_hdr = bytes(page.buf[2:8])
+                new_hdr = struct.pack("<HHH", slot + 1, entry_off + 4, new_end)
+                self._apply_and_log(txn, page, 2, new_hdr, old_hdr)
 
-            # ② 槽目录项
+            # ② 槽目录项（复用时原来就是 tombstone，长度为 0）
             old_slot = bytes(page.buf[entry_off : entry_off + 4])
             new_slot = struct.pack("<HH", new_end, size)
             self._apply_and_log(txn, page, entry_off, new_slot, old_slot)
@@ -1000,7 +1013,7 @@ class HeapFile:
         max_pages: int = 64,
         start_page: int = INVALID_PAGE_ID,
     ) -> tuple[int, int, int]:
-        """按页增量回收死版本：一次只看一窗页，不重置页、不动索引。
+        """按页增量回收死版本：一次只看一窗页，不重置页、不重建索引。
 
         返回 ``(本次访问页数, 回收版本数, 下次起点页)``；第三项是
         ``INVALID_PAGE_ID`` 表示已经走到链尾、这一轮扫完了。
@@ -1021,9 +1034,11 @@ class HeapFile:
         - 根记录只有在整行都不可见时才删；否则索引里的根 RID 就再也回不到
           存活版本上了。
 
-        页复位（``_reclaim_empty_pages``）不在这里做：槽位一旦被复用，指向
-        旧 RID 的陈旧索引项就可能命中新行，那必须先全量清索引。增量路径只
-        回收记录体空间，交给后续 INSERT 的 ``_find_page_with_space`` 复用。
+        死根记录连根回收后，指向它的索引项也在这里按 ``(key, rid)`` **点名**
+        摘除（不是重建索引、也不是全索引扫描），因此后续 INSERT 可以安全
+        复用 tombstone 槽位：旧键已经不会再命中被复用的槽。整页复位
+        （``_reclaim_empty_pages``）仍不在这里做——那会改变页链和页号，留给
+        整表重排的路径。
 
         水位由调用方通过 ``active_txns`` 传入（``exclusive_guard`` 下空闲即可）；
         真正的界是"这些快照都看不见"，所以不需要单独维护一个 xid 门槛。
@@ -1072,6 +1087,7 @@ class HeapFile:
 
         removed = 0
         dead_roots = 0
+        dead_root_values: dict[RID, list[Any]] = {}
         for pid in page_ids:
             page = self._fetch(pid)
             dirty = False
@@ -1092,6 +1108,14 @@ class HeapFile:
                             rid, viewers
                         ):
                             continue
+                        if header.is_root:
+                            # 取回根 RID 对应的原始键：索引里存的正是这个值。
+                            # 必须在 delete_record 之前解，tombstone 后记录体
+                            # 会被 compact 覆盖。
+                            rec = self._decode(page, slot)
+                            if rec is None:  # pragma: no cover - 判定与读取同 latch
+                                continue
+                            dead_root_values[rid] = rec.values
                         page.delete_record(slot)
                         gone += 1
                         if header.is_root:
@@ -1103,6 +1127,23 @@ class HeapFile:
                         dirty = True
             finally:
                 self._release(page, dirty=dirty)
+
+        # 槽位马上会被后续 INSERT 复用；先把死根的索引项按 (key, rid) 点名
+        # 摘掉，避免旧键命中新行。不重建索引，也不碰活行的索引项。
+        if dead_root_values:
+            positions = {col.name: i for i, col in enumerate(self.table.columns)}
+            for idx in self.table.indexes.values():
+                specs = [self.table.column(c).type for c in idx.columns]
+                tree = BPlusTree(
+                    self._bp,
+                    KeyCodec(specs),
+                    idx.root_page,
+                    name=idx.name,
+                    root_cell=idx,
+                )
+                for rid, values in dead_root_values.items():
+                    key = [values[positions[name]] for name in idx.columns]
+                    tree.delete(txn, key, rid)
 
         if dead_roots:
             self.table.row_count_hint = max(

@@ -682,6 +682,55 @@ def test_vacuum_online_purges_stale_index_entries(env):
     txns.commit(reader)
 
 
+def test_vacuum_pages_reuses_dead_slot_and_purges_its_index_entry(env):
+    """增量回收后，死根连索引项一起消失，空出的槽位可被后续 INSERT 复用。"""
+    heap, txns, bp, table = env
+    idx = IndexDef(name="idx_age", table=table.name, columns=("age",))
+    table.indexes[idx.name] = idx
+    tree = BPlusTree(
+        bp,
+        KeyCodec([table.column("age").type]),
+        idx.root_page,
+        name=idx.name,
+        root_cell=idx,
+    )
+
+    txn = txns.begin()
+    dead = heap.insert(txn, [1, "a", 10])
+    live = heap.insert(txn, [2, "b", 20])
+    tree.insert(txn, [10], dead)
+    tree.insert(txn, [20], live)
+    txns.commit(txn)
+
+    txn = txns.begin()
+    heap.delete(txn, dead)
+    txns.commit(txn)
+
+    vac = txns.begin()
+    visited, reclaimed, _follow = heap.vacuum_pages(vac, max_pages=64)
+    assert (visited, reclaimed) == (1, 1)
+    txns.commit(vac)
+
+    reader = txns.begin()
+    assert heap.get(reader, dead) is None
+    assert tree.lookup(reader, [10]) == []
+    txns.commit(reader)
+
+    txn = txns.begin()
+    # 槽位号没有增长：新行复用了死根留下的 tombstone。
+    new_rid = heap.insert(txn, [3, "c", 30])
+    assert new_rid == dead
+    tree.insert(txn, [30], new_rid)
+    txns.commit(txn)
+
+    reader = txns.begin()
+    assert heap.get(reader, new_rid) == [3, "c", 30]
+    assert tree.lookup(reader, [10]) == []
+    assert tree.lookup(reader, [30]) == [new_rid]
+    assert tree.lookup(reader, [20]) == [live]
+    txns.commit(reader)
+
+
 def test_vacuum_online_reclaims_empty_page_without_stale_index_hits(env):
     """整页死链回收后，页从堆链摘掉；旧索引项不能命中新行。"""
     heap, txns, bp, table = env
