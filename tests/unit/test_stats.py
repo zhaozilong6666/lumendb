@@ -100,7 +100,7 @@ def test_analyze_histogram_drives_range_estimate(tmp_path):
         db.execute_one("ANALYZE t")
         after = _plan(db, "SELECT id FROM t WHERE id > 90")
         assert "rows≈10" in after, after
-        assert "范围已由 IndexRange 应用" in after
+        assert "等值/范围已由索引应用" in after
         assert "SeqScan≈100 → IndexRange≈10" in after
     finally:
         db.close()

@@ -1383,38 +1383,47 @@ class Binder:
                 lookup = self._try_index_in(select.where, schema, node)
             if lookup is None:
                 lookup = self._try_composite_lookup(select.where, schema, node)
-            if lookup is not None:
-                node = lookup
-            else:
+
+            range_node = None
+            if lookup is None:
                 range_node = self._try_index_range(select.where, schema, node)
                 if range_node is None:
                     range_node = self._try_composite_range(select.where, schema, node)
                 if range_node is None:
                     range_node = self._try_index_like(select.where, schema, node)
-                with self._windows_disallowed():
-                    predicate, _ = self.compile(select.where, schema, allow_agg=False)
-                child = range_node if range_node is not None else node
-                # IndexRange 已经按范围选择率估过一次；上层 Filter 只是复核
-                # 边界（BETWEEN/开闭区间），不能再把同一谓词的选择率乘一遍。
-                selectivity = (
-                    1.0
-                    if range_node is not None
-                    else self._predicate_selectivity(select.where, schema)
-                )
-                node = Filter(
-                    child=child,
-                    predicate=predicate,
-                    columns=child.columns,
-                    estimated=filter_estimate(
-                        self._node_estimate(child),
-                        selectivity,
-                        reason=(
-                            "范围已由 IndexRange 应用，Filter 只复核边界"
-                            if range_node is not None
-                            else "WHERE 谓词过滤"
-                        ),
+
+            # lookup / range 家族命中后都保留残余 Filter：索引节点只承诺
+            # 「不漏行的超集」，残余谓词（类型强制、NULL 三值逻辑、索引未
+            # 覆盖的条件）由 SQL 求值器逐字复核。识别器从此不必手工复刻
+            # compile 的语义——漏掉任何谓词的静默错结果在结构上不再可能。
+            with self._windows_disallowed():
+                predicate, _ = self.compile(select.where, schema, allow_agg=False)
+            child = (
+                lookup
+                if lookup is not None
+                else range_node if range_node is not None else node
+            )
+            # 索引节点已应用 WHERE 里它能表达的谓词；Filter 只做复核，
+            # 不能再把同一谓词的选择率乘一遍。
+            selectivity = (
+                1.0
+                if (lookup is not None or range_node is not None)
+                else self._predicate_selectivity(select.where, schema)
+            )
+            node = Filter(
+                child=child,
+                predicate=predicate,
+                columns=child.columns,
+                estimated=filter_estimate(
+                    self._node_estimate(child),
+                    selectivity,
+                    reason=(
+                        "等值/范围已由索引应用，Filter 只复核残余谓词"
+                        if lookup is not None or range_node is not None
+                        else "WHERE 谓词过滤"
                     ),
-                )
+                ),
+            )
         elif select.where is not None:
             with self._windows_disallowed():
                 predicate, _ = self.compile(select.where, schema, allow_agg=False)
@@ -1823,8 +1832,8 @@ class Binder:
         """把 AND 链上的 ``列 = 常量`` 收成 ``{列名: (ColumnRef, 值)}``。
 
         只接受纯 AND 等值链：混入范围、OR、NULL 比较或同一列重复出现就返回
-        空字典，宁可退回全表扫描 —— 索引路径不挂 Filter，漏掉任何谓词都会
-        改变结果集。
+        空字典，宁可退回全表扫描 —— 残余谓词虽已由上层 Filter 兜底，但识别
+        器仍保持保守：覆盖不全的等值链不值得为它走索引。
         """
         found: dict[str, tuple] = {}
         pending = [expr]
@@ -1865,15 +1874,15 @@ class Binder:
         if len(equalities) < 2:
             return None
         table = self.catalog.get_table(scan.table)
-        # lookup 分支不挂 Filter，必须精确匹配整条 WHERE。索引列必须恰好覆盖
-        # 收集到的全部等值列；若还有索引外的等值列（如 a=1 AND b=2 AND c=3
-        # 走 (a,b)），漏掉的条件会改变结果集，退回 range/Filter 路径。
+        # 索引路径现在统一由上层 Filter 复核残余谓词（超集契约），所以这里
+        # 只要求索引列被等值条件覆盖：``a=1 AND b=2 AND c=3`` 走 (a,b) 索引
+        # 时，``c=3`` 由 Filter 兜底，不再因为「索引没盖全」退回全表扫描。
         equality_columns = set(equalities)
         candidates = [
             index
             for index in table.indexes.values()
             if len(index.columns) > 1
-            and {col.lower() for col in index.columns} == equality_columns
+            and {col.lower() for col in index.columns} <= equality_columns
         ]
         if not candidates:
             return None
@@ -1913,9 +1922,9 @@ class Binder:
         """把 ``col = v1 OR col = v2 ...`` 收成 ``(ColumnRef, [值...])``。
 
         要求 OR 链上每一片都是同一列的 ``= 常量``，且常量非 NULL。混入
-        其他形状就返回 ``(None, [])``——索引路径不挂 Filter，漏掉任何
-        谓词都会改变结果集。NULL 常量同样拒绝：``col = NULL`` 永远不是
-        TRUE，交给上层 Filter 求值更安全。
+        其他形状就返回 ``(None, [])``——残余谓词虽已由上层 Filter 兜底，
+        识别器仍保持保守，不把非等值形状误当等值点查。NULL 常量同样拒绝：
+        ``col = NULL`` 永远不是 TRUE，交给上层 Filter 求值更安全。
         """
         pending = [expr]
         ref: Optional[ColumnRef] = None

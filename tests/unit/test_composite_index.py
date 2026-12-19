@@ -1,4 +1,4 @@
-"""复合索引的多列等值匹配：只走能覆盖全部谓词的索引路径。"""
+"""复合索引的多列等值匹配：索引列被等值条件覆盖即可，未覆盖谓词由 Filter 复核。"""
 
 from __future__ import annotations
 
@@ -30,13 +30,15 @@ def test_composite_index_lookup_matches_full_key(tmp_path):
         db.close()
 
 
-def test_composite_index_rejects_extra_predicate(tmp_path):
-    """索引不挂 Filter，任何未被覆盖的谓词都必须把它踢回全表扫描。"""
+def test_composite_index_applies_extra_predicate_via_filter(tmp_path):
+    """索引路径只承诺超集：索引外的等值条件由残余 Filter 逐字复核。"""
     db = _db_with_composite_index(tmp_path)
     try:
-        sql = "SELECT id FROM t WHERE a = 1 AND b = 2 AND c > 0"
-        assert "IndexScan" not in _plan(db, sql)
-        assert [row[0] for row in db.execute_one(sql).rows] == [11, 26, 41]
+        sql = "SELECT id FROM t WHERE a = 1 AND b = 2 AND c = 4"
+        plan = _plan(db, sql)
+        assert "IndexScan t [idx_ab(a, b) = (1, 2)]" in plan, plan
+        assert "Filter" in plan, plan
+        assert [row[0] for row in db.execute_one(sql).rows] == [11]
     finally:
         db.close()
 
