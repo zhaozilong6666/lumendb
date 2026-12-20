@@ -1521,8 +1521,6 @@ class Binder:
         ] = []
         #: 与 sort_keys 平行的源列名（None 表示表达式，不能靠索引满足）
         order_src_cols: list[Optional[str]] = []
-        order_all_asc = True
-        order_all_desc = True
         out_names = [c.name.lower() for c in proj_cols]
         for item in select.order_by:
             index: Optional[int] = None
@@ -1555,10 +1553,6 @@ class Binder:
                 )
             )
             order_src_cols.append(src_col)
-            if item.descending:
-                order_all_asc = False
-            else:
-                order_all_desc = False
 
         # 窗口节点插在 Project 之下：窗口函数要先看到"分组/过滤之后"的行，
         # 而 Project 只做最后一步取值。窗口结果作为额外列追加在行尾，
@@ -1586,55 +1580,24 @@ class Binder:
                 estimated=distinct_estimate(self._node_estimate(project)),
             )
 
-        # ORDER BY 消除排序：单表、全同向（全升或全降），且排序列恰好是
-        # 底层索引的前导列时，索引键序已经给出正确顺序，不必再排一遍。
-        # DISTINCT 安全：Distinct 算子按输入顺序 yield 每个去重键的首行，
-        # 删重复行不改变剩余行的相对顺序，索引序在去重后仍成立。
-        # 聚合也安全，但要求 GROUP BY 键全是简单列引用且恰好等于 ORDER BY
-        # 键序列——Aggregate 按组键首次出现顺序 yield，两者对齐索引前导列
-        # 时组序才等于索引序；表达式分组 / 排聚合函数一律保留 Sort。
-        # 索引路径不收 NULL，所以不存在 NULL 排在最前/最后的歧义。
-        # 降序只对 IN 点查安全（内存里 sorted(reverse=True) 即可）；单值点查
-        # 与范围扫描依赖 B+ 树的前向链，反向遍历要动 crabbing 并发协议，
-        # 因此这两类仍保留 Sort。
-        group_order_ok = not has_agg
-        if has_agg:
-            group_src_cols = [
-                gexpr.name.lower()
-                for gexpr in select.group_by
-                if isinstance(gexpr, ColumnRef)
-            ]
-            group_order_ok = (
-                len(group_src_cols) == len(select.group_by) == len(order_src_cols)
-                and tuple(group_src_cols) == tuple(order_src_cols)
-            )
+        # ORDER BY 消除排序：把"这个查询要什么顺序"交给计划树自己回答。
+        # 每个节点声明它已保证的排序前缀（``delivered_ordering``），并可以
+        # 被请求额外提供某个前缀（``request_ordering``）；绑定器只问一次，
+        # 拿到的前缀覆盖全部排序键就省掉 Sort，否则补一个 Sort 兜底。
+        # 这样"哪种形状能省排序"由节点的能力决定，不用在绑定器里按节点类型
+        # 堆分支：索引节点知道自己的键序方向，Aggregate 知道组序来自子节点
+        # 行序，Project/Distinct/Filter/Window 知道它们只做逐行映射。
         ordered_prefix = 0
-        if (
-            sort_keys
-            and (order_all_asc or order_all_desc)
-            and group_order_ok
-            and len(select.from_) == 1
-            and not select.from_[0].joins
-            and all(c is not None for c in order_src_cols)
-        ):
-            # node 此刻是 Project（或 DISTINCT 时包在它外面的 Distinct）；
-            # 两者都逐行映射/去重、不改剩余行的相对顺序，真正决定顺序的是
-            # 底下的 Filter -> 索引节点，一路穿过去。
-            probe = node
-            while isinstance(probe, (Project, Distinct, Filter, Aggregate)):
-                probe = probe.child
-            if isinstance(probe, (IndexLookup, IndexRange, IndexInLookup)) and not (
-                order_all_desc and not isinstance(probe, IndexInLookup)
-            ):
-                idx_cols = tuple(c.lower() for c in probe.index_columns)
-                width = len(order_src_cols)
-                if width <= len(idx_cols) and tuple(order_src_cols[:width]) == idx_cols[:width]:
-                    ordered_prefix = width
-                    probe.order_by_prefix = width
-                    if isinstance(probe, IndexInLookup):
-                        probe.order_by_reverse = order_all_desc
+        if sort_keys and all(c is not None for c in order_src_cols):
+            wanted = tuple(
+                (name, descending)
+                for name, (_, descending, _nulls_first) in zip(
+                    order_src_cols, sort_keys
+                )
+            )
+            ordered_prefix = node.request_ordering(wanted)
 
-        if sort_keys and not ordered_prefix:
+        if sort_keys and ordered_prefix < len(sort_keys):
             node = Sort(
                 child=node,
                 keys=sort_keys,
@@ -3314,6 +3277,8 @@ class Binder:
         group_fns: list[Callable[[EvalContext], Any]] = []
         group_cols: list[SchemaColumn] = []
         group_labels: list[str] = []
+        #: 分组键的源列名（小写）；表达式分组记空串，供顺序能力推导使用。
+        group_src: list[str] = []
         # 分组的列 -> 聚合输出行里的物理下标；表达式 -> 合成列名。
         # SELECT/HAVING/ORDER BY 里的同形表达式会被改写成对合成列的引用。
         column_group: dict[int, str] = {}
@@ -3326,6 +3291,7 @@ class Binder:
                 group_cols.append(SchemaColumn(None, synthetic, col.type))
                 group_fns.append(lambda ctx, i=index: ctx.row[i])
                 group_labels.append(col.name)
+                group_src.append(col.name.lower())
                 column_group[index] = synthetic
                 expr_group.setdefault(col.name.lower(), synthetic)
                 expr_group.setdefault(render_expr(gexpr).lower(), synthetic)
@@ -3335,6 +3301,7 @@ class Binder:
             group_cols.append(SchemaColumn(None, synthetic, spec))
             group_fns.append(fn)
             group_labels.append(render_expr(gexpr))
+            group_src.append("")
             expr_group[render_expr(gexpr).lower()] = synthetic
 
         # 第一遍：用原 schema 编译，触发聚合函数注册（结果丢弃）。
@@ -3368,6 +3335,7 @@ class Binder:
             child=child,
             group_exprs=group_fns,
             group_labels=group_labels,
+            group_columns=tuple(group_src),
             aggs=list(self.agg_specs),
             columns=[OutputColumn(c.name, c.type) for c in group_cols]
             + [OutputColumn(f"$agg{i}", s.result_type) for i, s in enumerate(self.agg_specs)],

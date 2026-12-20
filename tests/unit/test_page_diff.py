@@ -160,19 +160,40 @@ class TestCoverageSafety:
         assert _diff_ranges(b"\x00" * 16, b"\x00" * 8) == [(0, 16)]
 
 
+def _best_of(fn, rounds: int, repeats: int = 3) -> float:
+    """跑 ``repeats`` 轮、每轮 ``rounds`` 次，取最快的一轮（毫秒/次）。
+
+    取最小值而不是平均：CI 机器与本地机器负载差异极大，平均值会被偶发抢占
+    拖长，最小值更接近"这条函数本身的成本"。
+    """
+    best = float("inf")
+    for _ in range(repeats):
+        started = time.perf_counter()
+        for _ in range(rounds):
+            fn()
+        best = min(best, (time.perf_counter() - started) / rounds * 1000.0)
+    return best
+
+
 def test_large_equal_page_is_cheap():
-    """页基本没变时必须是 O(页/块) 的 C 层比较，不能退化回逐字节扫满整页。"""
+    """页基本没变时必须是 O(页/块) 的 C 层比较，不能退化回逐字节扫满整页。
+
+    判据用**相对倍数**（相对同文件里的参考实现），不用墙钟绝对值：
+    绝对值随机器和负载漂移，同一份代码在本地 0.023ms、在 CI 上跑到 0.088ms
+    就被判红——测的是噪声，不是退化。倍数才是这条函数真正的不变量：
+    实测块大小 32 时快 15x，退到 1 时只剩 0.9x（等于和参考实现一样慢）。
+    阈值取 4x：给正常实现留足余量，退化实现无论如何过不去。
+    """
     old = bytes(PAGE)
     new = bytearray(old)
     new[2000] = 1
     new = bytes(new)
-    rounds = 300
-    started = time.perf_counter()
-    for _ in range(rounds):
-        _diff_ranges(old, new)
-    per_call_ms = (time.perf_counter() - started) / rounds * 1000.0
-    # 改造前实测 0.36ms/次（块大小退到 1 是 0.54ms），改造后本机 0.023ms。
-    # 阈值给 0.08ms：对正常实现留 3x 余量，对退化实现又足够敏感。
-    # [Review-Fix] 这里原来写成 `per_call < 0.08`，而 per_call 是**秒**——
-    # 等于把门槛放宽了 1000 倍，变异检查（块大小改成 1）打不红才发现。
-    assert per_call_ms < 0.08, f"页 diff 又变慢了：{per_call_ms:.3f} ms/次"
+
+    fast = _best_of(lambda: _diff_ranges(old, new), rounds=200)
+    slow = _best_of(lambda: _reference(old, new), rounds=10)
+
+    ratio = slow / fast
+    assert ratio >= 4.0, (
+        f"页 diff 退化：比逐字节参考实现只快 {ratio:.1f}x"
+        f"（{fast:.3f} ms/次 vs {slow:.3f} ms/次，要求 ≥ 4x）"
+    )

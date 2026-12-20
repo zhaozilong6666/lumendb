@@ -47,6 +47,33 @@ class OutputColumn:
     type: TypeSpec
 
 
+#: 输出行已保证的排序前缀：``(列名小写, 是否降序)`` 的序列。空元组表示没有
+#: 任何顺序保证。
+#:
+#: 键一律用**源列名**表达——即 Project 之下的列名空间。Project 只改名，绑定
+#: 器在向它下面的节点提顺序要求之前，已经把 ORDER BY 解析成源列名（见
+#: ``Binder._bind_select`` 里的 ``order_src_cols``）。这样"能不能省掉排序"就
+#: 变成一次能力查询，而不是在绑定器里按节点类型堆形状分支。
+OrderKey = tuple[tuple[str, bool], ...]
+
+
+def match_ordering(delivered: OrderKey, wanted: OrderKey) -> int:
+    """``delivered`` 能覆盖 ``wanted`` 的前缀长度。"""
+    matched = 0
+    for (delivered_col, delivered_desc), (wanted_col, wanted_desc) in zip(
+        delivered, wanted
+    ):
+        if delivered_col != wanted_col or bool(delivered_desc) != bool(wanted_desc):
+            break
+        matched += 1
+    return matched
+
+
+def _ascending(columns, descending: bool = False) -> OrderKey:
+    """索引列序 -> 全同向的 OrderKey。"""
+    return tuple((str(col).lower(), descending) for col in columns)
+
+
 @dataclass
 class PlanNode:
     columns: list[OutputColumn] = field(default_factory=list)
@@ -62,6 +89,23 @@ class PlanNode:
     def explain_details(self) -> list[str]:
         """跟在 EXPLAIN 本节点行下面的附加说明，默认没有。"""
         return []
+
+    def delivered_ordering(self) -> OrderKey:
+        """本节点输出行已保证的排序前缀；默认没有任何保证。
+
+        默认值刻意保守：拿不准的节点（连接、集合运算、CTE、VALUES、Sort）
+        一律声明"无序"，绑定器就会补一个 Sort 兜底，不会因为声明错而少排序。
+        """
+        return ()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        """请求本节点按 ``wanted`` 顺序产出，返回能保证覆盖的前缀长度。
+
+        契约：只有返回值等于 ``len(wanted)`` 时，实现才真正切换输出顺序；
+        返回更短的前缀表示"做不到"，节点必须保持原状——绑定器看到前缀不足
+        就会补一个 Sort，此时任何被半途改掉的输出顺序都会变成错误结果。
+        """
+        return match_ordering(self.delivered_ordering(), wanted)
 
 
 def _as_of_suffix(lsn: int, when: Optional[str]) -> str:
@@ -121,6 +165,18 @@ class IndexLookup(PlanNode):
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
 
+    def delivered_ordering(self) -> OrderKey:
+        # 点查沿 B+ 树叶链前向走，只保证索引键序的升序前缀。
+        return _ascending(self.index_columns)
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        # 降序要反向遍历 B+ 树（动 crabbing 并发协议），这里一律不接。
+        matched = match_ordering(self.delivered_ordering(), wanted)
+        if matched and matched == len(wanted):
+            self.order_by_prefix = matched
+            return matched
+        return 0
+
 
 @dataclass
 class IndexRange(PlanNode):
@@ -170,6 +226,17 @@ class IndexRange(PlanNode):
             text += _as_of_suffix(self.as_of_lsn, self.as_of_time)
         return text
 
+    def delivered_ordering(self) -> OrderKey:
+        # 区间扫描同样只沿叶链前向走：升序前缀有保证，降序没有。
+        return _ascending(self.index_columns)
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        matched = match_ordering(self.delivered_ordering(), wanted)
+        if matched and matched == len(wanted):
+            self.order_by_prefix = matched
+            return matched
+        return 0
+
 
 @dataclass
 class IndexInLookup(PlanNode):
@@ -205,6 +272,26 @@ class IndexInLookup(PlanNode):
             direction = " DESC" if self.order_by_reverse else ""
             text += f" [order={self.order_by_prefix}{direction}]"
         return text
+
+    def delivered_ordering(self) -> OrderKey:
+        # 未命中消除排序时按书写顺序输出，不声明任何顺序保证。
+        if not self.order_by_prefix:
+            return ()
+        return _ascending(self.index_columns, descending=self.order_by_reverse)
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        """IN 是内存点查：反向只是一次 ``sorted(reverse=True)``，升降都接。
+
+        先试升序（保持既有"书写顺序被规范化成键序"的行为），再试全降序。
+        """
+        for descending in (False, True):
+            delivered = _ascending(self.index_columns, descending=descending)
+            matched = match_ordering(delivered, wanted)
+            if matched and matched == len(wanted):
+                self.order_by_prefix = matched
+                self.order_by_reverse = descending
+                return matched
+        return 0
 
 
 @dataclass
@@ -274,6 +361,13 @@ class Filter(PlanNode):
     def describe(self) -> str:
         return "Filter"
 
+    def delivered_ordering(self) -> OrderKey:
+        # 过滤只删行，剩余行的相对顺序不变（子序列仍有序）。
+        return self.child.delivered_ordering() if self.child else ()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        return self.child.request_ordering(wanted) if self.child else 0
+
 
 @dataclass
 class Join(PlanNode):
@@ -342,6 +436,11 @@ class Aggregate(PlanNode):
     group_exprs: list[EvalFn] = field(default_factory=list)
     group_labels: list[str] = field(default_factory=list)
     aggs: list[Any] = field(default_factory=list)  # list[AggSpec]
+    #: 分组键对应的源列名（小写）；表达式分组记空串。
+    #: 执行器按组键**首次出现**的顺序 yield，所以组序等于子节点的行序——
+    #: 有序序列取子序列（每组首行）仍然有序，这就是本节点能整段转发顺序
+    #: 能力的依据，与分组键有几个、是否含表达式都无关。
+    group_columns: tuple[str, ...] = ()
 
     def children(self):
         return [self.child] if self.child else []
@@ -349,6 +448,30 @@ class Aggregate(PlanNode):
     def describe(self) -> str:
         kinds = ", ".join(f"{a.kind}" for a in self.aggs)
         return f"Aggregate (group {len(self.group_exprs)}, {kinds or 'no agg'})"
+
+    def delivered_ordering(self) -> OrderKey:
+        if not self.child or not self.group_columns:
+            return ()
+        return self.child.delivered_ordering()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        """组序就是子节点行序，所以要求原样转发下去。
+
+        前置条件是分组键与要求的键序列逐一对应：``GROUP BY a, b`` 只
+        ``ORDER BY a`` 时虽然理论上也能满足（各组首次出现按 a 递增），但
+        DISTINCT/HAVING 叠加后边界不好用测试锁死，先保持"必须逐列对齐"的
+        保守口径，把这类放宽留作单独的改动。
+        """
+        if not wanted or self.child is None:
+            return 0
+        if len(self.group_columns) != len(wanted):
+            return 0
+        for (name, _desc), group_col in zip(wanted, self.group_columns):
+            if not group_col or name != group_col:
+                return 0
+        if self.child.request_ordering(wanted) != len(wanted):
+            return 0
+        return len(wanted)
 
 
 @dataclass
@@ -361,6 +484,13 @@ class Project(PlanNode):
 
     def describe(self) -> str:
         return f"Project ({', '.join(c.name for c in self.columns)})"
+
+    def delivered_ordering(self) -> OrderKey:
+        # 投影逐行映射、只改名不重排，子节点的顺序原样成立。
+        return self.child.delivered_ordering() if self.child else ()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        return self.child.request_ordering(wanted) if self.child else 0
 
 
 @dataclass
@@ -400,6 +530,13 @@ class Window(PlanNode):
     def describe(self) -> str:
         calls = ", ".join(self.describe_parts) or "no call"
         return f"Window ({calls})"
+
+    def delivered_ordering(self) -> OrderKey:
+        # 窗口结果只是追加列，行序不变（见类文档）。
+        return self.child.delivered_ordering() if self.child else ()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        return self.child.request_ordering(wanted) if self.child else 0
 
 
 @dataclass
@@ -469,6 +606,13 @@ class Distinct(PlanNode):
 
     def describe(self) -> str:
         return "Distinct"
+
+    def delivered_ordering(self) -> OrderKey:
+        # 流式去重保留每个键的首行：有序序列的子序列仍然有序。
+        return self.child.delivered_ordering() if self.child else ()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        return self.child.request_ordering(wanted) if self.child else 0
 
 
 __all__ = [
