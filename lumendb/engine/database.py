@@ -15,7 +15,6 @@ import time
 from bisect import bisect_right
 from collections import deque
 from dataclasses import fields, is_dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -51,6 +50,7 @@ from ..sql.ast import (
     VacuumCatalog,
 )
 from ..sql.parser import parse_sql
+from ..sql.timeutil import TIME_FORMAT_HINT, parse_time_literal
 from ..storage.bufferpool import BufferPoolManager
 from ..storage.commit_ledger import CommitLedger
 from ..storage.history import HistoryWindow
@@ -607,10 +607,7 @@ class Database:
     # ------------------------------------------------------------------
 
     #: ``AS OF SYSTEM TIME '<时间>'`` 解析失败时的统一提示。
-    _TIME_FORMAT_HINT = (
-        "支持 'YYYY-MM-DD'、'YYYY-MM-DD HH:MM:SS'、带小数秒，或以 Z / +08:00 "
-        "结尾的 ISO-8601；不带时区的按 UTC 解释"
-    )
+    _TIME_FORMAT_HINT = TIME_FORMAT_HINT
 
     @staticmethod
     def _parse_commit_time(text: str) -> int:
@@ -619,23 +616,7 @@ class Database:
         不带时区的一律按 UTC：数据库没有会话时区概念，固定 UTC 才不会让
         同一条 SQL 在不同机器上读到不同的历史点。
         """
-        raw = text.strip()
-        if not raw:
-            raise BinderError("AS OF 的时间字面量不能为空",
-                              hint=Database._TIME_FORMAT_HINT)
-        if raw.endswith(("Z", "z")):
-            raw = raw[:-1] + "+00:00"
-        try:
-            parsed = datetime.fromisoformat(raw)
-        except ValueError as exc:
-            raise BinderError(
-                f"无法解析 AS OF 的时间 {text!r}",
-                detail=str(exc),
-                hint=Database._TIME_FORMAT_HINT,
-            ) from exc
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return int(parsed.timestamp() * 1_000_000)
+        return parse_time_literal(text, context="AS OF")
 
     def commit_timeline(self) -> list[tuple[int, int, int]]:
         """合并持久账本与内存账本，返回 ``(xid, lsn, time_us)`` 升序序列。

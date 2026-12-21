@@ -1668,10 +1668,12 @@ class Parser:
             self._advance()
             alias = self._parse_ident("别名")
         elif self._cur.kind == "ident" and not (
-            # ``FOR SYSTEM_TIME AS OF`` 的 FOR 不是别名；同理 FK 侧的 FOR 也
-            # 不会被当别名（这里只关心时间子句）。
+            # ``FOR SYSTEM_TIME AS OF`` / ``FOR VALID_TIME AS OF`` 的 FOR 都
+            # 不是别名；同理 FK 侧的 FOR 也不会被当别名（这里只关心时间子句）。
             self._cur.value.upper() == "FOR"
-            and self._peek_word("SYSTEM_TIME")
+            and (
+                self._peek_word("SYSTEM_TIME") or self._peek_word("VALID_TIME")
+            )
         ):
             alias = self._advance().value
         aliases = self._parse_column_aliases() if alias is not None else None
@@ -1691,30 +1693,57 @@ class Parser:
 
         后者是 SQL:2011 的时态表写法，两者收进同一组 AST 字段；时间字面量由
         绑定阶段通过提交账本映射成 LSN（账本没有提交时间时明确报错，绝不猜）。
+        同时支持 ``FOR VALID_TIME AS OF <时间>``（有效时间谓词），它可以与
+        SYSTEM TIME 子句叠加，构成双时间轴查询。
         """
-        if self._cur.is_keyword("AS") and self._peek_word("OF"):
-            self._advance()  # AS
-            self._expect_word("OF")
-            self._expect_word("SYSTEM")
-            self._expect_word("TIME")
-        elif (
-            self._cur.kind == "ident"
-            and self._cur.value.upper() == "FOR"
-            and self._peek_word("SYSTEM_TIME")
-        ):
-            self._advance()  # FOR
-            self._advance()  # SYSTEM_TIME
-            self._expect_word("AS")
-            self._expect_word("OF")
-        else:
-            return
-        self._parse_as_of_target(ref)
+        # 循环解析：SYSTEM TIME 与 VALID_TIME 两个子句可同时出现、顺序任意。
+        # 别名只在没有更多时间子句时解析，避免把 ``AS OF`` 的 AS 当别名前缀。
+        while True:
+            if self._cur.is_keyword("AS") and self._peek_word("OF"):
+                self._advance()  # AS
+                self._expect_word("OF")
+                self._expect_word("SYSTEM")
+                self._expect_word("TIME")
+                self._parse_as_of_target(ref)
+            elif (
+                self._cur.kind == "ident"
+                and self._cur.value.upper() == "FOR"
+                and self._peek_word("SYSTEM_TIME")
+            ):
+                self._advance()  # FOR
+                self._advance()  # SYSTEM_TIME
+                self._expect_word("AS")
+                self._expect_word("OF")
+                self._parse_as_of_target(ref)
+            elif (
+                self._cur.kind == "ident"
+                and self._cur.value.upper() == "FOR"
+                and self._peek_word("VALID_TIME")
+            ):
+                self._advance()  # FOR
+                self._advance()  # VALID_TIME
+                self._expect_word("AS")
+                self._expect_word("OF")
+                self._parse_valid_time_target(ref)
+            else:
+                break
         # 允许 ``... AS OF SYSTEM TIME LSN 7 AS t1`` 这种后置别名；别名
         # 必须放在历史子句之后，避免和 AS OF 的 AS 混淆。
         if self._match_kw("AS"):
             ref.alias = self._parse_ident("别名")
         elif self._cur.kind == "ident":
             ref.alias = self._advance().value
+
+    def _parse_valid_time_target(self, ref: TableRef) -> None:
+        """``FOR VALID_TIME AS OF`` 只接受时间字面量（有效时间没有 LSN 概念）。"""
+        if self._cur.kind == "string":
+            ref.valid_time_as_of = self._advance().value
+        else:
+            raise NotSupportedError(
+                "FOR VALID_TIME AS OF 只支持时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 FOR VALID_TIME AS OF '2026-01-01 00:00:00'",
+            )
 
     def _parse_as_of_target(self, ref: TableRef) -> None:
         if self._match_word("LSN"):

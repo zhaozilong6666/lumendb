@@ -6,9 +6,9 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：3291 passed（默认串行模式，本机约 531s）；`LUMEN_CONCURRENT_DML=1` 为
-  3286 passed + 5 skipped（并发写模式的显式事务 VACUUM 回滚被明确拒绝、
-  loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
+- 全量测试：4079 passed（并行 8 进程，本机约 126s；串行模式用例数相同）；
+  `LUMEN_CONCURRENT_DML=1` 为 4074 passed + 5 skipped（并发写模式的显式事务
+  VACUUM 回滚被明确拒绝、loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
 - DML 单列等值条件已索引下推：8 线程 ×1000 行 + 800 次热点自增，默认热点
@@ -1418,6 +1418,21 @@ page 0、`validate`、重建空闲表与溢出链），在写完所有页之后�
 采信 tags 含 `tests`/`ci` 的记录。跑完测试记新基线时忘了 `--tags tests`，
 drift 会退回上一条旧基线，把**改对了的**文档判成漂移。回归用例
 `test_drift_ignores_a_test_run_record_without_the_tests_tag` 钉住这条语义。
+
+2026-12-21 补上 bitemporal 的有效时间轴：`FOR VALID_TIME AS OF '<时间>'`。此前
+只有事务时间 `AS OF SYSTEM TIME`（走版本链读历史提交），现实里"这条业务事实在
+某个业务时刻是否成立"没有对应能力。做法刻意选了风险最低的一条：记录头 38 字节、
+页格式、WAL、崩溃恢复、索引识别器全部不动，有效时间做成普通行过滤谓词
+（约定 `valid_from`/`valid_to` 两个 BIGINT 列存 epoch 微秒，区间左闭右开
+`valid_from <= t AND valid_to > t`），复用现有 `Filter` 节点与 `compile()` 求值。
+关键取舍：索引识别仍只看用户原始 where，有效时间由外层 Filter 复核——索引节点
+继续只承诺"不漏行的超集"，与之前 lookup 家族补残余 Filter 的修复同一口径。
+parser 把 SYSTEM TIME / VALID_TIME 两个子句收进同一次循环解析，顺序任意、可叠加
+成双轴查询；时间解析抽到 `lumendb/sql/timeutil.py`，两种时间轴共用一套 UTC 规则。
+`_contains_as_of` 只认事务时间的 LSN，所以有效时间作为普通谓词在 `INSERT ... SELECT`
+和显式事务里照常生效（不是历史读，不受只读/单 LSN 限制），已加用例钉住。新增
+`tests/unit/test_valid_time.py` 12 例（半开区间边界、WHERE/别名/JOIN 叠加、双轴、
+时间格式、错误路径、重启、写语句与事务）。全量 4079 例通过（并行 8 进程 126.04s）。
 
 ## 明确不做
 

@@ -57,6 +57,7 @@ from ..sql.ast import (
 )
 from ..sql.lexer import Token
 from ..sql.parser import Parser
+from ..sql.timeutil import parse_time_literal
 from .cost import (
     EQ_SELECTIVITY,
     OTHER_SELECTIVITY,
@@ -1403,12 +1404,71 @@ class Binder:
             )
         return fns, cols
 
+    def _valid_time_predicates(self, from_) -> list[Expr]:
+        """把 FROM 里的 ``FOR VALID_TIME AS OF`` 编译成半开区间谓词。
+
+        有效时间是一组普通谓词（``valid_from <= t AND valid_to > t``，区间
+        左闭右开），与事务时间 ``AS OF SYSTEM TIME`` 正交：后者走版本链决定
+        "读哪个提交版本"，前者只是在选定版本上按行的有效区间再过滤一次，
+        不改变版本可见性。谓词交给现有 compile / Filter 路径执行，执行器与
+        页格式都不需要为新语法改动一行。
+
+        需要与 ``valid_from`` / ``valid_to`` 两个 BIGINT 列配合使用（存 epoch
+        微秒）；列不存在时由 compile 抛 ColumnNotFoundError。
+        """
+        result: list[Expr] = []
+
+        def visit(ref) -> None:
+            literal = getattr(ref, "valid_time_as_of", None)
+            if literal is not None:
+                target = parse_time_literal(
+                    str(literal), context="FOR VALID_TIME AS OF"
+                )
+                qualifier = ref.effective_name
+                result.append(
+                    BinaryOp(
+                        op="<=",
+                        left=ColumnRef(table=qualifier, name="valid_from"),
+                        right=Literal(target),
+                    )
+                )
+                result.append(
+                    BinaryOp(
+                        op=">",
+                        left=ColumnRef(table=qualifier, name="valid_to"),
+                        right=Literal(target),
+                    )
+                )
+            for join in getattr(ref, "joins", ()) or ():
+                visit(join.table)
+
+        for ref in from_:
+            visit(ref)
+        return result
+
+    def _with_valid_time(self, from_, where) -> Optional[Expr]:
+        """把有效时间谓词 AND 到 WHERE 上；没有该子句时原样返回。"""
+        preds = self._valid_time_predicates(from_)
+        if not preds:
+            return where
+        combined: Optional[Expr] = None
+        for pred in preds:
+            combined = (
+                pred
+                if combined is None
+                else BinaryOp(op="AND", left=combined, right=pred)
+            )
+        if where is None:
+            return combined
+        return BinaryOp(op="AND", left=where, right=combined)
+
     def bind_select(self, select) -> tuple[PlanNode, list[OutputColumn]]:
         if isinstance(select, CompoundSelect):
             return self._bind_compound(select)
         self.reset_aggregates()
 
-        node, schema = self._bind_from(select.from_, select.where)
+        effective_where = self._with_valid_time(select.from_, select.where)
+        node, schema = self._bind_from(select.from_, effective_where)
 
         if (
             select.where is not None
@@ -1434,7 +1494,7 @@ class Binder:
             # 覆盖的条件）由 SQL 求值器逐字复核。识别器从此不必手工复刻
             # compile 的语义——漏掉任何谓词的静默错结果在结构上不再可能。
             with self._windows_disallowed():
-                predicate, _ = self.compile(select.where, schema, allow_agg=False)
+                predicate, _ = self.compile(effective_where, schema, allow_agg=False)
             child = (
                 lookup
                 if lookup is not None
@@ -1445,7 +1505,7 @@ class Binder:
             selectivity = (
                 1.0
                 if (lookup is not None or range_node is not None)
-                else self._predicate_selectivity(select.where, schema)
+                else self._predicate_selectivity(effective_where, schema)
             )
             node = Filter(
                 child=child,
@@ -1461,16 +1521,16 @@ class Binder:
                     ),
                 ),
             )
-        elif select.where is not None:
+        elif effective_where is not None:
             with self._windows_disallowed():
-                predicate, _ = self.compile(select.where, schema, allow_agg=False)
+                predicate, _ = self.compile(effective_where, schema, allow_agg=False)
             node = Filter(
                 child=node,
                 predicate=predicate,
                 columns=node.columns,
                 estimated=filter_estimate(
                     self._node_estimate(node),
-                    self._predicate_selectivity(select.where, schema),
+                    self._predicate_selectivity(effective_where, schema),
                 ),
             )
 

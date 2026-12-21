@@ -276,7 +276,8 @@ DELETE 在**旧行**上求值。绑定阶段就会检查列是否存在，因此
 ```sql
 SELECT [DISTINCT] expr [AS alias], ...
 FROM t [alias] [, t2 ...]
-  [AS OF SYSTEM TIME LSN n]        -- 只读历史快照；只允许基表
+  [AS OF SYSTEM TIME LSN n]        -- 事务时间轴：只读历史快照；只允许基表
+  [FOR VALID_TIME AS OF '<时间>']  -- 有效时间轴：行级有效区间过滤；两轴可叠加
   [INNER | LEFT | RIGHT | FULL | CROSS] JOIN t2 ON cond
 WHERE cond
 GROUP BY expr [, expr...]        -- 列引用或任意标量表达式，同形表达式可直接用于 SELECT
@@ -301,6 +302,17 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 但必须回堆按目标 LSN 解析版本并复核键，不做索引-only 历史扫描。
 `INSERT ... SELECT` / `CREATE TABLE AS SELECT` 等写语句里出现 `AS OF` 也会拒绝。
 可读窗口由 `SHOW HISTORY WINDOW` 给出，早于下界或晚于最近提交都报错。
+
+`FOR VALID_TIME AS OF '<时间>'` 是**有效时间**（bitemporal 的有效时间轴），与上面的
+事务时间正交：它不改变版本可见性，只是在读到的行上按 `valid_from <= t AND valid_to > t`
+（左闭右开 `[valid_from, valid_to)`）再过滤一次。约定表上有 `valid_from` / `valid_to`
+两个 `BIGINT` 列（存 epoch 微秒）；列不存在时报 `ColumnNotFoundError`。有效时间谓词由
+普通 `Filter` 节点执行，因此可与 `WHERE` / `JOIN` / 别名自由叠加，也支持与
+`AS OF SYSTEM TIME` 组成双轴查询（两子句顺序任意，各自生效）。时间字面量规则与事务时间
+一致（UTC 解释、允许 `Z` / `+08:00` / 小数秒），但有效时间没有 LSN 概念，目标只接受
+字符串字面量。它本质是普通行过滤谓词（而非历史读），所以在 `INSERT ... SELECT` 和
+显式事务里也像等价的 `WHERE` 条件一样正常生效，不受事务时间那套"只读 / 单 LSN /
+显式事务禁用"的限制。
 
 集合运算：
 

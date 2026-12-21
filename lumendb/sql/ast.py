@@ -349,6 +349,11 @@ class TableRef:
     #: ``AS OF SYSTEM TIME '<时间>'`` 的原始字面量；绑定阶段解析成 LSN。
     #: 与 ``as_of_lsn`` 互斥（同时出现时绑定阶段会报错）。
     as_of_time: Optional[str] = None
+    #: ``FOR VALID_TIME AS OF '<时间>'`` 的原始字面量（有效时间 / 业务时间）。
+    #: 与 ``as_of_*`` 正交：AS OF 走版本链读取历史提交状态，VALID_TIME 只是
+    #: 一个普通谓词（按行的 valid_from/valid_to 过滤），不影响版本可见性。
+    #: 绑定阶段解析成微秒并编译成 Filter。
+    valid_time_as_of: Optional[str] = None
     joins: list[Join] = field(default_factory=list)
     #: FROM 里的派生表 ``(SELECT ...) AS alias``；普通表为 None。
     query: Optional[Union[Select, CompoundSelect, Query]] = None
