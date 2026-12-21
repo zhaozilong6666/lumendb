@@ -41,8 +41,48 @@ def test_mutation_manifest_is_still_valid():
 def test_gates_help_lists_the_documented_flags():
     result = _run(str(SCRIPTS / "gates.py"), "--help")
     assert result.returncode == 0
-    for flag in ("--skip-tests", "--full"):
+    for flag in ("--skip-tests", "--full", "--tier"):
         assert flag in result.stdout
+
+
+def test_gates_tier_choices_are_documented():
+    """`--tier` 的三个档位必须都在 help 里露出来。
+
+    档位名是门禁的对外契约：`ops gate run --tier fast/std/full` 直接映射到
+    这里，名字改了而 help 没改，使用者会以为档位不存在。
+    """
+    result = _run(str(SCRIPTS / "gates.py"), "--help")
+    assert result.returncode == 0
+    for tier in ("fast", "std", "full"):
+        assert tier in result.stdout
+
+
+def test_fast_tier_selects_a_real_subset():
+    """fast 档必须真的挑到用例文件，且比全量窄。
+
+    这条守的是"腐烂"：测试文件改名之后 `FAST_PATTERNS` 若一条都匹配不上，
+    fast 档会静默变成空跑——门禁照样绿，什么都没检查。
+    """
+    sys.path.insert(0, str(SCRIPTS))
+    import gates  # noqa: PLC0415
+
+    picked = gates._fast_test_files()
+    assert len(picked) >= 20, picked
+    total = len(list((ROOT / "tests" / "unit").glob("test_*.py")))
+    assert len(picked) < total, (len(picked), total)
+
+
+def test_oracle_tests_all_exist():
+    """`ORACLE_TESTS` 里的每个文件都必须存在。
+
+    语义 oracle 是门禁的判据层，文件被改名/删掉之后若不报错，std 档就会在
+    "没有 oracle"的情况下绿着通过。
+    """
+    sys.path.insert(0, str(SCRIPTS))
+    import gates  # noqa: PLC0415
+
+    missing = [t for t in gates.ORACLE_TESTS if not (ROOT / t).exists()]
+    assert not missing, missing
 
 
 def _run_with_encoding(encoding: str, *args: str) -> subprocess.CompletedProcess:

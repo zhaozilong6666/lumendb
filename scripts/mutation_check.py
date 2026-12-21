@@ -252,6 +252,50 @@ MUTATIONS: list[Mutation] = [
         ),
         why="去掉父行 S 锁后，父行删除与子行插入可以同时成功，提交后悬空引用",
     ),
+    Mutation(
+        label="NOT 把 NULL 当假（三值逻辑塌成二值）",
+        file="lumendb/plan/binder.py",
+        original="""            def _not(ctx):
+                v = fn(ctx)
+                return None if v is None else (not v)""",
+        mutated="""            def _not(ctx):
+                v = fn(ctx)
+                return not bool(v)  # mutation: NULL 当假""",
+        target="tests/unit/test_three_valued_model.py",
+        why=(
+            "SQL 的 NOT NULL 必须是 NULL。折成 False 之后，NULL 行会被搬进"
+            "`WHERE NOT p` 的结果里——用户看到的是「查 NOT p 却查出 NULL 行」。"
+            "参照求值（test_three_valued_model.py）与 TLP 都能抓到这一条。"
+        ),
+    ),
+    Mutation(
+        label="AND 把 NULL 当假（三值逻辑塌成二值）",
+        file="lumendb/plan/binder.py",
+        original="""                    if l is None or r is None:
+                        return None
+                    return bool(l) and bool(r)""",
+        mutated="""                    return bool(l) and bool(r)  # mutation: NULL 当假""",
+        target="tests/unit/test_three_valued_model.py",
+        why=(
+            "NULL AND TRUE 应为 NULL，折成 FALSE 后该行从 `p IS NULL` 分区"
+            "搬到 `NOT p` 分区。**TLP 抓不到这一条**（三分区仍互斥完备，求和"
+            "照样相等，实测 170 项全绿）——必须靠独立的三值参照求值，这条变异"
+            "就是那层判据的存在证明。"
+        ),
+    ),
+    Mutation(
+        label="OR 把 NULL 当假（三值逻辑塌成二值）",
+        file="lumendb/plan/binder.py",
+        original="""                if l is None or r is None:
+                    return None
+                return bool(l) or bool(r)""",
+        mutated="""                return bool(l) or bool(r)  # mutation: NULL 当假""",
+        target="tests/unit/test_three_valued_model.py",
+        why=(
+            "NULL OR FALSE 应为 NULL。与 AND 那条同源：TLP 与差分（DQP）都"
+            "抓不到，只有外部参照求值能钉住。"
+        ),
+    ),
 ]
 
 _IGNORE = shutil.ignore_patterns(

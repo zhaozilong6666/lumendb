@@ -1,0 +1,273 @@
+"""三值逻辑参照求值器：用 Python 独立实现 SQL 的 TRUE/FALSE/NULL 语义做判据。
+
+**为什么 TLP 抓不到 AND/OR 把 NULL 当假。**
+
+`test_tlp_oracle.py` 的三条恒等式只断言"三个分区互斥且完备"。把 ``AND`` 里的
+``None`` 折成 ``False`` 之后，原先落在 ``p IS NULL`` 的行会整体搬到
+``NOT p`` 分区——**划分仍然完备**，等式照旧成立。实测：那条变异在 TLP 的
+170 项用例上全绿。差分（DQP）同样抓不到，因为它比的是两条路径，两条路径共用
+同一个 ``_and`` 实现，一起错。
+
+所以需要一个**不依赖引擎自身求值**的判据：把谓词在 Python 里按 SQL 三值逻辑
+重算一遍，再拿行集合去比对。这就是 model-based oracle，代价是每个谓词要写一
+份参照实现——换来的是"引擎的三值语义错了会立刻红"。
+
+三层判据（逐层更严）：
+
+1. ``WHERE p`` 的行集 == 参照求值为 TRUE 的行集；
+2. ``WHERE NOT p`` 的行集 == 参照求值为 FALSE 的行集；
+3. ``WHERE p IS NULL`` 的行集 == 参照求值为 NULL 的行集。
+
+第 3 条是 TLP 缺的那一刀：它把"NULL 桶里应该有谁"钉在了外部定义上，而不是
+"三个桶加起来对就行"。
+"""
+
+from __future__ import annotations
+
+import operator
+import random
+
+import pytest
+
+from lumendb.engine.database import Database
+
+# 三值逻辑里，任何一个操作数是 NULL，比较结果就是 NULL（UNKNOWN）。
+# 这里统一用 None 表示 UNKNOWN。
+
+
+def _cmp(op, x, y):
+    if x is None or y is None:
+        return None
+    return op(x, y)
+
+
+def _and(x, y):
+    if x is False or y is False:
+        return False
+    if x is None or y is None:
+        return None
+    return True
+
+
+def _or(x, y):
+    if x is True or y is True:
+        return True
+    if x is None or y is None:
+        return None
+    return False
+
+
+def _not(x):
+    return None if x is None else (not x)
+
+
+def _is_null(x):
+    return x is None
+
+
+def _in_list(x, values):
+    if x is None:
+        return None
+    # SQL 的 IN 是 x = v1 OR x = v2 ...：只要命中就是 TRUE，否则 NULL 传播。
+    return x in values
+
+
+def _like_prefix(s, prefix):
+    if s is None:
+        return None
+    return s.startswith(prefix)
+
+
+# (SQL 谓词, 参照实现)。参照实现拿 (a, b, s) 三列原值，返回 True/False/None。
+# 每条都要能造出 NULL：数据里 a/b/s 各留了 NULL，组合谓词才会走到第三个分区。
+MODEL_PREDICATES: list[tuple[str, object]] = [
+    ("a = 5", lambda a, b, s: _cmp(operator.eq, a, 5)),
+    ("a <> 5", lambda a, b, s: _cmp(operator.ne, a, 5)),
+    ("a > 5", lambda a, b, s: _cmp(operator.gt, a, 5)),
+    ("a >= 13", lambda a, b, s: _cmp(operator.ge, a, 13)),
+    ("a < 3", lambda a, b, s: _cmp(operator.lt, a, 3)),
+    ("a <= 2", lambda a, b, s: _cmp(operator.le, a, 2)),
+    ("a IN (1, 5, 13)", lambda a, b, s: _in_list(a, (1, 5, 13))),
+    ("a IS NULL", lambda a, b, s: _is_null(a)),
+    ("a IS NOT NULL", lambda a, b, s: _not(_is_null(a))),
+    ("a > 20 OR a < 10", lambda a, b, s: _or(_cmp(operator.gt, a, 20), _cmp(operator.lt, a, 10))),
+    ("a = 5 OR a = 8", lambda a, b, s: _or(_cmp(operator.eq, a, 5), _cmp(operator.eq, a, 8))),
+    ("a >= 5 AND b > 2", lambda a, b, s: _and(_cmp(operator.ge, a, 5), _cmp(operator.gt, b, 2))),
+    ("a = 5 AND b IS NULL", lambda a, b, s: _and(_cmp(operator.eq, a, 5), _is_null(b))),
+    ("b = 3", lambda a, b, s: _cmp(operator.eq, b, 3)),
+    ("b IS NULL", lambda a, b, s: _is_null(b)),
+    ("s = 'ab'", lambda a, b, s: _cmp(operator.eq, s, "ab")),
+    ("s LIKE 'ab%'", lambda a, b, s: _like_prefix(s, "ab")),
+    ("s IS NULL", lambda a, b, s: _is_null(s)),
+    ("s > 'abc'", lambda a, b, s: _cmp(operator.gt, s, "abc")),
+    # 嵌套组合：三值逻辑最容易在这里走错（NULL AND FALSE 必须是 FALSE，
+    # NULL OR TRUE 必须是 TRUE，只有 NULL AND TRUE / NULL OR FALSE 才是 NULL）。
+    (
+        "a > 5 OR b < 2",
+        lambda a, b, s: _or(_cmp(operator.gt, a, 5), _cmp(operator.lt, b, 2)),
+    ),
+    (
+        "(a > 5 OR b < 2) AND s IS NOT NULL",
+        lambda a, b, s: _and(
+            _or(_cmp(operator.gt, a, 5), _cmp(operator.lt, b, 2)),
+            _not(_is_null(s)),
+        ),
+    ),
+    (
+        "a = 5 AND NOT (b = 2)",
+        lambda a, b, s: _and(_cmp(operator.eq, a, 5), _not(_cmp(operator.eq, b, 2))),
+    ),
+    (
+        "NOT (a > 5 AND b > 2)",
+        lambda a, b, s: _not(_and(_cmp(operator.gt, a, 5), _cmp(operator.gt, b, 2))),
+    ),
+    (
+        "a IS NULL OR b = 2",
+        lambda a, b, s: _or(_is_null(a), _cmp(operator.eq, b, 2)),
+    ),
+    (
+        "s LIKE 'ab%' AND a > 5",
+        lambda a, b, s: _and(_like_prefix(s, "ab"), _cmp(operator.gt, a, 5)),
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    """两棵同源表：t_idx 有索引（走索引求值），t_plain 只有主键（走顺序扫描）。"""
+    root = tmp_path_factory.mktemp("tvf")
+    db = Database(root / "tvf")
+    rng = random.Random(20261223)
+    try:
+        for name in ("t_idx", "t_plain"):
+            db.execute_one(
+                f"CREATE TABLE {name} (id INT PRIMARY KEY, a INT, b INT, s TEXT)"
+            )
+        rows = []
+        for i in range(1, 101):
+            a = rng.choice([None, 1, 2, 3, 5, 8, 13, 21, 34, 55])
+            b = rng.choice([None, 1, 2, 3, 4, 5])
+            s = rng.choice([None, "ab", "abc1", "abc2", "abd", "bcd", "ABCD"])
+            av = "NULL" if a is None else str(a)
+            bv = "NULL" if b is None else str(b)
+            sv = "NULL" if s is None else "'" + s + "'"
+            rows.append((i, a, b, s, f"({i}, {av}, {bv}, {sv})"))
+        for _id, _a, _b, _s, lit in rows:
+            db.execute_one("INSERT INTO t_idx VALUES " + lit)
+            db.execute_one("INSERT INTO t_plain VALUES " + lit)
+        db.execute_one("CREATE INDEX ix_a ON t_idx (a)")
+        db.execute_one("CREATE INDEX ix_ab ON t_idx (a, b)")
+        db.execute_one("CREATE INDEX ix_s ON t_idx (s)")
+        db.execute_one("ANALYZE t_idx")
+        db.execute_one("ANALYZE t_plain")
+        yield db, [(r[0], r[1], r[2], r[3]) for r in rows]
+    finally:
+        db.close()
+
+
+def _ids(db: Database, sql: str) -> list[int]:
+    return sorted(tuple(r)[0] for r in db.execute_one(sql).rows)
+
+
+def _expected(rows, fn, want):
+    out = []
+    for rid, a, b, s in rows:
+        if fn(a, b, s) is want:
+            out.append(rid)
+    return sorted(out)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_true_branch_matches_model(data, table, pred, fn):
+    """``WHERE p`` 的行集必须等于参照求值为 TRUE 的行集。"""
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE {pred}")
+    assert got == _expected(rows, fn, True), (table, pred)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_false_branch_matches_model(data, table, pred, fn):
+    """``WHERE NOT p`` 的行集必须等于参照求值为 FALSE 的行集。
+
+    把 ``AND``/``OR``/``NOT`` 里的 NULL 折成 FALSE 时，这一条和下面那条会同时
+    变红——TLP 的"三分区求和"不会。
+    """
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE NOT ({pred})")
+    assert got == _expected(rows, fn, False), (table, pred)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_null_branch_matches_model(data, table, pred, fn):
+    """``WHERE p IS NULL`` 的行集必须等于参照求值为 NULL 的行集。
+
+    这是 TLP 缺的那一刀：把"NULL 桶里该有谁"钉在外部定义上。
+    """
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE ({pred}) IS NULL")
+    assert got == _expected(rows, fn, None), (table, pred)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_case_when_agrees_with_model(data, table, pred, fn):
+    """``SUM(CASE WHEN p THEN 1 ELSE 0 END)`` 必须只数 TRUE 行。
+
+    WHERE 与 SELECT 是两条求值路径（前者可被索引接管，后者走表达式求值），
+    两者对 NULL 的处理必须一致。
+    """
+    db, rows = data
+    got = tuple(db.execute_one(
+        f"SELECT SUM(CASE WHEN {pred} THEN 1 ELSE 0 END) FROM {table}"
+    ).rows)[0][0]
+    got = 0 if got is None else got
+    assert got == len(_expected(rows, fn, True)), (table, pred)
+
+
+#: 这些谓词**结构上**只可能是 TRUE/FALSE：``IS [NOT] NULL`` 永远给出确定的
+#: 布尔值，是 SQL 里少有的"保证二值"的谓词。它们仍然要跑（行集必须与参照一致），
+#: 但第三分支必然为空，不能算作"没测到三值逻辑"。
+TWO_VALUED: set[str] = {
+    "a IS NULL",
+    "a IS NOT NULL",
+    "b IS NULL",
+    "s IS NULL",
+}
+
+
+def test_model_predicates_cover_all_three_branches(data):
+    """每条谓词的三个分支都得非空，否则这一格没测到三值逻辑。
+
+    ``IS NULL`` 家族结构上二值，豁免；除此之外每条谓词都必须真的造出
+    TRUE/FALSE/NULL 三种结果，否则"参照求值"这一层是空转的。
+    """
+    _db, rows = data
+    thin = []
+    for pred, fn in MODEL_PREDICATES:
+        counts = {want: len(_expected(rows, fn, want)) for want in (True, False, None)}
+        if pred in TWO_VALUED:
+            assert not counts[None], (pred, counts)
+            assert counts[True] and counts[False], (pred, counts)
+            continue
+        if not all(counts.values()):
+            thin.append((pred, counts))
+    assert not thin, thin
+
+
+def test_model_predicates_cover_both_scan_kinds(data):
+    """索引路径与顺序扫描路径都要有谓词落在上面。"""
+    db, _rows = data
+    backed = 0
+    for pred, _fn in MODEL_PREDICATES:
+        plan = "\n".join(
+            r[0]
+            for r in db.execute_one(
+                f"EXPLAIN SELECT id FROM t_idx WHERE {pred}"
+            ).rows
+        )
+        if "Index" in plan:
+            backed += 1
+    assert 0 < backed < len(MODEL_PREDICATES), backed

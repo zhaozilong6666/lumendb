@@ -71,6 +71,52 @@ jobs:
           python -m lumendb exec --path ./ci_data "SELECT COUNT(*) FROM t"
           python -m lumendb exec --path ./ci_data "SELECT * FROM t ORDER BY a"
 
+  oracles:
+    # 语义 oracle 独立成 job：TLP（三分区求和）、三值参照求值（谓词在 Python 里
+    # 重算）、差分（索引路径 vs 全表扫描）。三者互相正交，合起来约 15 秒。
+    #
+    # 为什么单独列出来，而不是「混在 pytest tests 里反正也会跑到」：混在里面时，
+    # 它们失败和「某个集群用例超时」在日志里长得一样，看不出是判据本身红了；
+    # 而且快 oracle 该在四矩阵之前给出结论，先失败先止损。
+    name: Semantic oracles on ubuntu-latest
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Run semantic oracles (TLP + three-valued model + differential)
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest \
+            tests/unit/test_tlp_oracle.py \
+            tests/unit/test_three_valued_model.py \
+            tests/unit/test_order_correctness_diff.py \
+            tests/unit/test_index_correctness_diff.py \
+            -q 2>&1 | tee oracles.log
+
+      - name: Annotate oracle failures
+        if: failure()
+        shell: bash
+        run: |
+          grep -E '^(FAILED|ERROR) ' oracles.log | head -n 20 | while IFS= read -r line; do
+            echo "::error title=Oracle failure::$line"
+          done
+
   concurrent:
     # 并发模式全量放到独立 job：原先挂在 Ubuntu 3.12 的默认 job 后面串行跑，
     # 同一台 runner 要连跑两遍 1471 例，墙钟时间翻倍、看起来像卡住。独立 job
