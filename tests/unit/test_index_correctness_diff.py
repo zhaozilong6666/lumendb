@@ -210,3 +210,131 @@ def test_type_mismatch_is_not_masked_by_index(tmp_path):
             assert with_idx == with_scan, (pred, with_idx, with_scan)
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# bitemporal 有效时间谓词 × 索引路径差分
+#
+# ``FOR VALID_TIME AS OF`` 编译成普通谓词（valid_from <= t AND valid_to > t），
+# 由外层 Filter 复核；索引识别器只看用户原始 WHERE。若索引命中后的 Filter
+# 漏掉有效时间谓词（只复核残余 WHERE），索引表就会多返回"索引命中但不在有效
+# 区间"的行，而全表扫描表正确——差分必然抓到。这正是 lookup 家族补残余 Filter
+# 那条不变量在有效时间维度上的延伸。
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def bitemporal_pair(tmp_path_factory):
+    """bt_idx 建满索引；bt_plain 只有主键。两表带有效时间列且数据相同。"""
+    root = tmp_path_factory.mktemp("bitemporal_index_diff")
+    db = Database(root / "diff")
+    rng = random.Random(20261221)
+    try:
+        for t in ("bt_idx", "bt_plain"):
+            db.execute_one(
+                f"CREATE TABLE {t} (id INT PRIMARY KEY, a INT, b INT, s TEXT, "
+                "valid_from BIGINT, valid_to BIGINT)"
+            )
+        rows = []
+        for i in range(1, 151):
+            a = rng.choice([None, 1, 2, 3, 5, 8, 13, 21, 34])
+            b = rng.randint(1, 5)
+            s = rng.choice([None, "ab", "abc1", "abc2", "bcd", "ABCD"])
+            vf = rng.choice([0, 1_000_000, 1_500_000, 2_000_000])
+            vt = vf + rng.choice([500_000, 1_000_000, 2_000_000])
+
+            def lit(v):
+                if v is None:
+                    return "NULL"
+                return "'" + v + "'" if isinstance(v, str) else str(v)
+
+            rows.append(f"({i}, {lit(a)}, {b}, {lit(s)}, {vf}, {vt})")
+        for r in rows:
+            db.execute_one("INSERT INTO bt_idx VALUES " + r)
+            db.execute_one("INSERT INTO bt_plain VALUES " + r)
+        db.execute_one("CREATE INDEX ix_a ON bt_idx (a)")
+        db.execute_one("CREATE INDEX ix_ab ON bt_idx (a, b)")
+        db.execute_one("CREATE INDEX ix_s ON bt_idx (s)")
+        db.execute_one("ANALYZE bt_idx")
+        db.execute_one("ANALYZE bt_plain")
+        yield db
+    finally:
+        db.close()
+
+
+VALID_TIMES = [
+    "1970-01-01 00:00:00.5",
+    "1970-01-01 00:00:01.2",
+    "1970-01-01 00:00:01.8",
+    "1970-01-01 00:00:02.5",
+    "1970-01-01 00:00:04",
+]
+
+# 覆盖 lookup / IN / 复合等值 / 复合前缀范围 / OR 等值 / LIKE / range，
+# 外加"只有有效时间谓词"这一无索引基线。
+BITEMPORAL_PREDICATES = [
+    "",
+    "a = 5",
+    "a IN (5, 8, 13)",
+    "a = 5 AND b = 3",
+    "a > 2 AND a < 30",
+    "a = 5 OR a = 8",
+    "s LIKE 'abc%'",
+    "a = 1 AND b = 2 AND s = 'abc1'",
+]
+
+
+def test_bitemporal_diff_exercises_index(bitemporal_pair):
+    """护栏：带有效时间的查询必须真的走索引，否则差分形同虚设。"""
+    seen = set()
+    for pred in BITEMPORAL_PREDICATES:
+        if not pred:
+            continue
+        plan = "\n".join(
+            row[0]
+            for row in bitemporal_pair.execute_one(
+                "EXPLAIN SELECT id FROM bt_idx FOR VALID_TIME AS OF "
+                "'1970-01-01 00:00:01.2' WHERE " + pred
+            ).rows
+        )
+        if "IndexScan bt_idx" in plan:
+            seen.add("IndexScan")
+        if "IndexRangeScan bt_idx" in plan:
+            seen.add("IndexRangeScan")
+    assert {"IndexScan", "IndexRangeScan"} <= seen, seen
+
+
+@pytest.mark.parametrize("tm", VALID_TIMES)
+@pytest.mark.parametrize("pred", BITEMPORAL_PREDICATES)
+def test_bitemporal_index_matches_full_scan(bitemporal_pair, tm, pred):
+    """有效时间 × WHERE 谓词矩阵：索引路径与全表扫描逐行一致。"""
+    where = (" WHERE " + pred) if pred else ""
+    sql_idx = f"SELECT id FROM bt_idx FOR VALID_TIME AS OF '{tm}'{where}"
+    sql_plain = f"SELECT id FROM bt_plain FOR VALID_TIME AS OF '{tm}'{where}"
+    got = _rows(bitemporal_pair, sql_idx)
+    expected = _rows(bitemporal_pair, sql_plain)
+    assert got == expected, (tm, pred, got[:5], expected[:5])
+
+
+def test_bitemporal_error_propagates_through_index(bitemporal_pair):
+    """有效时间列缺失时，索引路径与否都必须同样报错，不能被索引掩盖。
+
+    ``a = 5`` 会命中 ix_a；若索引路径跳过有效时间谓词的编译，错误就会被
+    静默吞掉。两表都必须因缺 valid_from 列而报 BinderError。
+    """
+    from lumendb.errors import BinderError
+
+    db = bitemporal_pair
+    db.execute_one("CREATE TABLE no_vt_idx (id INT PRIMARY KEY, a INT)")
+    db.execute_one("CREATE TABLE no_vt_plain (id INT PRIMARY KEY, a INT)")
+    for i, a in enumerate([1, 2, 3, 5, 8] * 4, 1):
+        db.execute_one(f"INSERT INTO no_vt_idx VALUES ({i}, {a})")
+        db.execute_one(f"INSERT INTO no_vt_plain VALUES ({i}, {a})")
+    db.execute_one("CREATE INDEX ix_nv_a ON no_vt_idx (a)")
+    db.execute_one("ANALYZE no_vt_idx")
+    for t in ("no_vt_idx", "no_vt_plain"):
+        with pytest.raises(BinderError):
+            db.execute_one(
+                f"SELECT id FROM {t} FOR VALID_TIME AS OF '1970-01-01 00:00:01' "
+                "WHERE a = 5"
+            )
