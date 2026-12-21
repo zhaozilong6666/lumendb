@@ -349,7 +349,14 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 
 聚合：`COUNT(*)`、`COUNT(expr)`、`SUM`、`AVG`、`MIN`、`MAX`，参数可以是任意表达式；支持 `COUNT(DISTINCT x)` / `SUM(DISTINCT x)` / `AVG(DISTINCT x)`。
 
-表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE`。
+表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE`。
+
+`IS [NOT] TRUE / FALSE / UNKNOWN` 与 `= TRUE` 的关键差别是**永不返回 `NULL`**：
+操作数为 `NULL` 时 `NULL IS TRUE` 与 `NULL IS FALSE` 都是 `FALSE`，
+`NULL IS UNKNOWN` 是 `TRUE`。操作数必须是布尔表达式（`5 IS TRUE` 报
+`TypeMismatchError`，不是"非零为真"）。这三个形式把三值谓词压成确定的二值，
+因此可以作为差分 oracle 的参照形式——`WHERE p` 与 `WHERE (p) IS TRUE` 必须选出
+同一批行，但走的是不同的求值契约。
 
 `LIKE ... ESCAPE 'c'` 用单个字符作为转义符，可把 `%`、`_` 或转义符本身当作普通
 字符匹配；转义符为空、长度不是 1，或模式以转义符结尾时会明确报错。没有 `ESCAPE`

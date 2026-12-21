@@ -45,6 +45,7 @@ from ..sql.ast import (
     InSubquery,
     IsDistinct,
     IsNull,
+    IsTruth,
     Like,
     Literal,
     ParamRef,
@@ -686,6 +687,38 @@ class Binder:
             return equal if negated else not equal
 
         return _distinct, TypeSpec(DataType.BOOLEAN)
+
+    def _is_truth(self, expr: IsTruth, schema, allow_agg):
+        """``x IS [NOT] TRUE / FALSE / UNKNOWN``：把三值状态压成确定的两值。
+
+        与 ``x = TRUE`` 的关键差别是**永不返回 NULL**：
+
+        - ``NULL IS TRUE`` → FALSE（``NULL = TRUE`` 是 NULL）
+        - ``NULL IS FALSE`` → FALSE（``NULL = FALSE`` 是 NULL）
+        - ``NULL IS UNKNOWN`` → TRUE
+
+        正因为它把谓词塌成一个确定的 0/1，NoREC 才能拿它做参照形式：
+        ``SUM(count)`` 与 ``COUNT(*)`` 必须相等，任何 NULL 语义漂移都会露出来。
+        """
+        fn, operand_type = self.compile(expr.operand, schema, allow_agg=allow_agg)
+        # 操作数必须是布尔：``5 IS TRUE`` 在 PostgreSQL 里是类型错误，不是
+        # "非零为真"。unknown（NULL 字面量）按布尔吸收，与 ``NULL IS TRUE``
+        # 返回 FALSE 的语义一致。
+        if not operand_type.unknown and operand_type.kind is not DataType.BOOLEAN:
+            raise TypeMismatchError(
+                "IS TRUE/FALSE/UNKNOWN 的操作数必须是布尔表达式",
+                detail=f"实际类型 {operand_type.sql}",
+            )
+        target = expr.value
+        negated = expr.negated
+
+        def _truth(ctx):
+            value = fn(ctx)
+            state = None if value is None else bool(value)
+            hit = state is target
+            return (not hit) if negated else hit
+
+        return _truth, TypeSpec(DataType.BOOLEAN)
 
     def _in_list(self, expr: InList, schema, allow_agg):
         fn, _ = self.compile(expr.operand, schema, allow_agg=allow_agg)
@@ -3494,6 +3527,8 @@ def _children(expr: Expr) -> list[Expr]:
         return [expr.left, expr.right]
     if isinstance(expr, IsNull):
         return [expr.operand]
+    if isinstance(expr, IsTruth):
+        return [expr.operand]
     if isinstance(expr, IsDistinct):
         return [expr.left, expr.right]
     if isinstance(expr, InList):
@@ -3668,6 +3703,7 @@ _DISPATCH = {
     UnaryOp: Binder._unary,
     BinaryOp: Binder._binary,
     IsNull: Binder._is_null,
+    IsTruth: Binder._is_truth,
     IsDistinct: Binder._is_distinct,
     InList: Binder._in_list,
     InSubquery: Binder._in_subquery,

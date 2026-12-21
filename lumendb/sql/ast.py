@@ -121,6 +121,27 @@ class IsDistinct(Expr):
 
 
 @dataclass(frozen=True)
+class IsTruth(Expr):
+    """``x IS [NOT] TRUE / FALSE / UNKNOWN``。
+
+    ``value`` 为 ``True``/``False`` 分别对应 ``IS TRUE``/``IS FALSE``，
+    ``None`` 对应 ``IS UNKNOWN``（即"操作数是 NULL"）。
+
+    与 ``x = TRUE`` 的区别是**永不返回 NULL**：操作数为 NULL 时
+    ``NULL IS TRUE`` 是 FALSE 而不是 NULL，``NULL IS UNKNOWN`` 是 TRUE。
+    这正是它作为 oracle 参照形式的价值——谓词被压成一个确定的 0/1。
+    """
+
+    operand: Expr
+    value: Optional[bool]
+    negated: bool = False
+
+    def render(self) -> str:
+        word = "UNKNOWN" if self.value is None else ("TRUE" if self.value else "FALSE")
+        return f"{self.operand.render()} IS {'NOT ' if self.negated else ''}{word}"
+
+
+@dataclass(frozen=True)
 class InList(Expr):
     operand: Expr
     items: tuple[Expr, ...]
@@ -273,6 +294,7 @@ ExprNode = Union[
     UnaryOp,
     BinaryOp,
     IsNull,
+    IsTruth,
     InList,
     InSubquery,
     Between,
@@ -881,6 +903,7 @@ __all__ = [
     "UnaryOp",
     "BinaryOp",
     "IsNull",
+    "IsTruth",
     "InList",
     "InSubquery",
     "Between",

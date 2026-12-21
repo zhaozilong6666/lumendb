@@ -20,6 +20,23 @@ WHERE"降级成"聚合函数里的逐行求值"，优化器无从下手——只
 p。于是右边是谓词求值的参照实现，左边是优化后的实现，两者必须相等。关键不在
 "两条路径"，而在**一条路径被剥夺了优化的可能**。
 
+SQLancer 原版的参照形式是
+``SELECT SUM(count) FROM (SELECT (p) IS TRUE AS count FROM t)``：先把谓词塌成
+一个确定的 0/1，再求和。这里保留了它的形状但**不用 SUM**，理由见下文"聚合只用
+COUNT"——本项目 ``SUM`` 不接受 BOOLEAN 参数（PostgreSQL 也不接受），把 ``IS TRUE``
+的结果硬转成整数又会引入 ``CAST(BOOLEAN AS INT)`` 这条本项目明确禁止的隐式转换。
+所以参照形式写成同一形状的计数版：
+
+    SELECT COUNT(*) FROM (SELECT (p) IS TRUE AS cnt FROM t) AS q WHERE cnt
+
+``IS TRUE`` 保留了下来——它是这一层的关键：``WHERE p`` 对 NULL 行"不匹配"，
+而 ``(p) IS TRUE`` 对 NULL 行返回**确定的 FALSE**。两者必须选出同一批行，但走的是
+不同的求值契约，任何一处把 NULL 折成 TRUE 或反之，等式就断。
+
+第二个参照形式是 ``COUNT(CASE WHEN (p) IS TRUE THEN 1 END)``，连外层 WHERE 都没有，
+是三条形式里最不可能被优化器碰到的一条。三种形式互相印证：左边（可优化）、
+子查询式（半隔离）、CASE 式（完全隔离）必须给出同一个数。
+
 CODDTest（Zhang & Rigger, PACMMOD 2025）借编译器的常量折叠：谓词里的
 ``(2 + 3)`` 换成 ``5``，结果必须不变。本项目规划器**没有常量折叠**
 （``rg "def _fold|constant_fold"`` 零命中），所以这条判据在这里测的不是折叠器，
@@ -44,7 +61,8 @@ CODDTest     折叠前 == 折叠后            表达式在不同求值位置语
 聚合只用 ``COUNT``，不用 ``SUM``。``SUM`` 的浮点加法不满足结合律，两条计划
 换一下累加顺序就能让结果差一个 ulp——`Bounded, Indeterminate, or a Bug`
 (arXiv 2609.00381) 讲的正是这类"判据本身不可靠"。``COUNT`` 是精确整数，不存在
-这个歧义。
+这个歧义。``SUM(boolean)`` 更是直接被类型检查拒掉，所以连"要不要担心 ulp"这一步
+都走不到。
 """
 
 from __future__ import annotations
@@ -185,6 +203,25 @@ def _norec_pair(table: str, predicate: str) -> tuple[str, str]:
     )
 
 
+def _norec_is_true_forms(table: str, predicate: str) -> list[str]:
+    """参照形式的第二组：把谓词先塌成确定的 0/1，再计数。
+
+    三条都必须是"不可优化"的写法——谓词不在最外层 WHERE 里，规划器拿不到它去
+    做索引选择。``IS TRUE`` 在这里承担关键作用：``WHERE p`` 在 NULL 行上"不匹配"
+    但谓词本身是 NULL，而 ``(p) IS TRUE`` 在 NULL 行上返回确定的 FALSE。两者
+    必须选出同一批行；任何一处把 NULL 折成 TRUE 或反之，等式就断。
+
+    第一形式沿用 SQLancer 的 ``SUM(count)`` 形状，只把 ``SUM`` 换成 ``COUNT(*)``
+    ——本项目 ``SUM`` 不接受 BOOLEAN 参数（PostgreSQL 同样不接受），而
+    ``CAST(BOOLEAN AS INT)`` 是本项目明确禁止的隐式转换。
+    """
+    return [
+        f"SELECT COUNT(*) FROM (SELECT ({predicate}) IS TRUE AS cnt FROM {table}) AS q"
+        " WHERE cnt",
+        f"SELECT COUNT(CASE WHEN ({predicate}) IS TRUE THEN 1 END) FROM {table}",
+    ]
+
+
 @pytest.mark.parametrize("table", TABLES)
 @pytest.mark.parametrize("predicate", PREDICATES)
 def test_norec_optimized_matches_unoptimized(tables, table, predicate):
@@ -202,6 +239,29 @@ def test_norec_optimized_matches_unoptimized(tables, table, predicate):
 
 
 @pytest.mark.parametrize("table", TABLES)
+@pytest.mark.parametrize("predicate", PREDICATES)
+def test_norec_optimized_matches_is_true_forms(tables, table, predicate):
+    """可优化形式必须与两个 ``IS TRUE`` 参照形式同时相等。
+
+    三条形式各自独立：可优化形式走 WHERE（规划器可下手），子查询式把谓词关进
+    子查询的投影里，CASE 式连外层 WHERE 都没有。三者同时相等，才排除了"参照
+    形式自己也被同一个错改写碰到"这种共模失败。
+    """
+    optimized, _ = _norec_pair(table, predicate)
+    got = _scalar(tables, optimized)
+    for reference in _norec_is_true_forms(table, predicate):
+        expected = _scalar(tables, reference)
+        assert got == expected, (
+            predicate,
+            reference,
+            _plan(tables, optimized).replace("\n", " | "),
+            _plan(tables, reference).replace("\n", " | "),
+            got,
+            expected,
+        )
+
+
+@pytest.mark.parametrize("table", TABLES)
 def test_norec_reference_form_never_touches_an_index(tables, table):
     """参照形式必须真的没有被优化——否则这个 oracle 退化成"自己跟自己比"。
 
@@ -216,10 +276,11 @@ def test_norec_reference_form_never_touches_an_index(tables, table):
     """
     offenders = []
     for predicate in PREDICATES:
-        _, reference = _norec_pair(table, predicate)
-        plan = _plan(tables, reference)
-        if "IndexScan" in plan or "IndexRangeScan" in plan:
-            offenders.append((predicate, plan.replace("\n", " | ")))
+        _, case_reference = _norec_pair(table, predicate)
+        for reference in [case_reference, *_norec_is_true_forms(table, predicate)]:
+            plan = _plan(tables, reference)
+            if "IndexScan" in plan or "IndexRangeScan" in plan:
+                offenders.append((predicate, plan.replace("\n", " | ")))
     assert not offenders, offenders
 
 

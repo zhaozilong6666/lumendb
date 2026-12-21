@@ -797,6 +797,43 @@ class TestExpressions:
         ).select.where
         assert isinstance(expr, IsDistinct) and expr.negated
 
+    def test_is_truth_values(self):
+        from lumendb.sql.ast import IsTruth
+
+        for sql, want in (
+            ("SELECT 1 WHERE a IS TRUE", True),
+            ("SELECT 1 WHERE a IS FALSE", False),
+            ("SELECT 1 WHERE a IS UNKNOWN", None),
+        ):
+            expr = parse_statement(sql).select.where
+            assert isinstance(expr, IsTruth) and not expr.negated, sql
+            assert expr.value is want, sql
+
+    def test_is_not_truth_values(self):
+        from lumendb.sql.ast import IsTruth
+
+        for sql, want in (
+            ("SELECT 1 WHERE a IS NOT TRUE", True),
+            ("SELECT 1 WHERE a IS NOT FALSE", False),
+            ("SELECT 1 WHERE a IS NOT UNKNOWN", None),
+        ):
+            expr = parse_statement(sql).select.where
+            assert isinstance(expr, IsTruth) and expr.negated, sql
+            assert expr.value is want, sql
+
+    def test_is_truth_renders_round_trip(self):
+        from lumendb.sql.ast import render_expr
+
+        for sql in (
+            "SELECT 1 WHERE a IS TRUE",
+            "SELECT 1 WHERE a IS NOT FALSE",
+            "SELECT 1 WHERE (a > 5) IS UNKNOWN",
+            "SELECT 1 WHERE a = 1 AND b IS NOT TRUE",
+        ):
+            expr = parse_statement(sql).select.where
+            # 还原出来的文本必须能被重新解析成同一个表达式。
+            assert parse_statement(f"SELECT 1 WHERE {render_expr(expr)}").select.where == expr
+
     def test_in_list(self):
         expr = parse_statement("SELECT 1 WHERE a IN (1, 2, 3)").select.where
         assert isinstance(expr, InList) and len(expr.items) == 3

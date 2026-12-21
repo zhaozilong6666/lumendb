@@ -46,6 +46,7 @@ from .ast import (
     Insert,
     IsDistinct,
     IsNull,
+    IsTruth,
     Join,
     Like,
     Literal,
@@ -193,6 +194,18 @@ class Parser:
         if tok.kind in ("ident", "keyword") and tok.value.upper() in names:
             return self._advance()
         return None
+
+    def _match_truth_value(self) -> tuple[bool, Optional[bool]]:
+        """匹配 ``IS [NOT] TRUE / FALSE / UNKNOWN`` 里的目标值。
+
+        返回 ``(是否命中, 目标值)``。目标值用 ``Optional[bool]`` 编码：
+        ``True``→``IS TRUE``、``False``→``IS FALSE``、``None``→``IS UNKNOWN``。
+        因为 ``None`` 本身是合法结果，不能拿返回值判空，所以要多带一个命中标志。
+        """
+        for word, value in (("TRUE", True), ("FALSE", False), ("UNKNOWN", None)):
+            if self._match_kw(word) is not None:
+                return True, value
+        return False, None
 
     def _expect_kw(self, *names: str) -> Token:
         tok = self._match_kw(*names)
@@ -1815,6 +1828,10 @@ class Parser:
                     self._expect_kw("FROM")
                     right = self._parse_additive()
                     left = IsDistinct(left, right, negated=negated)
+                    continue
+                matched, truth = self._match_truth_value()
+                if matched:
+                    left = IsTruth(left, truth, negated=negated)
                     continue
                 self._expect_kw("NULL")
                 left = IsNull(left, negated=negated)

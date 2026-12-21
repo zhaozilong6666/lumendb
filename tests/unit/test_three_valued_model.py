@@ -213,6 +213,66 @@ def test_null_branch_matches_model(data, table, pred, fn):
 
 @pytest.mark.parametrize("table", ["t_idx", "t_plain"])
 @pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_is_true_selects_exactly_the_true_rows(data, table, pred, fn):
+    """``WHERE p IS TRUE`` 的行集必须等于参照求值为 TRUE 的行集。
+
+    与 ``WHERE p`` 的区别在**永不返回 NULL**：``NULL IS TRUE`` 是 FALSE 而不是
+    NULL，所以这条判据把"哪些行确定匹配"钉死，不允许三值逻辑漏到外层。
+    ``WHERE p`` 本身在 NULL 行上是"不匹配"，两者结果应一致——但走的是不同的
+    求值契约，任何一处把 NULL 折成 TRUE 或反之，这一条与 ``test_true_branch``
+    会分叉。
+    """
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE ({pred}) IS TRUE")
+    assert got == _expected(rows, fn, True), (table, pred)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_is_false_selects_exactly_the_false_rows(data, table, pred, fn):
+    """``WHERE p IS FALSE`` 的行集必须等于参照求值为 FALSE 的行集。
+
+    这一条与 ``WHERE NOT p`` 的关键差别：``NOT NULL`` 仍是 NULL，所以
+    ``WHERE NOT p`` **不会**选出 NULL 行；而 ``NULL IS FALSE`` 是 FALSE，
+    也不会选出 NULL 行。两者在 NULL 上恰好一致，但在"把 NULL 当假"的实现里
+    ``WHERE NOT p`` 会多出 NULL 行——这正是历史上 ``a > 20 OR a < 10`` 那类
+    静默错的行集形状。
+    """
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE ({pred}) IS FALSE")
+    assert got == _expected(rows, fn, False), (table, pred)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
+def test_is_unknown_selects_exactly_the_null_rows(data, table, pred, fn):
+    """``WHERE p IS UNKNOWN`` 与 ``WHERE p IS NULL`` 必须给出同一行集。
+
+    ``IS UNKNOWN`` 是 ``IS NULL`` 在布尔语境下的同义词（PostgreSQL 语义）。
+    两条独立写法对同一个参照定义，任何一条被单独改坏都会分叉。
+    """
+    db, rows = data
+    got = _ids(db, f"SELECT id FROM {table} WHERE ({pred}) IS UNKNOWN")
+    assert got == _expected(rows, fn, None), (table, pred)
+
+
+def test_is_truth_never_yields_null(data):
+    """``p IS [NOT] TRUE/FALSE/UNKNOWN`` 必须是确定的两值，永不返回 NULL。
+
+    这是它作为 oracle 参照形式的前提：``SUM(count)`` 里的 count 若可能是
+    NULL，聚合就吞掉行，参照值偏小，判据失效。
+    """
+    db, rows = data
+    for pred, _fn in MODEL_PREDICATES:
+        for form in ("IS TRUE", "IS FALSE", "IS UNKNOWN", "IS NOT TRUE"):
+            nulls = db.execute_one(
+                f"SELECT COUNT(*) FROM t_idx WHERE (({pred}) {form}) IS NULL"
+            ).rows[0][0]
+            assert nulls == 0, (pred, form)
+
+
+@pytest.mark.parametrize("table", ["t_idx", "t_plain"])
+@pytest.mark.parametrize("pred,fn", MODEL_PREDICATES)
 def test_case_when_agrees_with_model(data, table, pred, fn):
     """``SUM(CASE WHEN p THEN 1 ELSE 0 END)`` 必须只数 TRUE 行。
 
