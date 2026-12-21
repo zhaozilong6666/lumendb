@@ -211,14 +211,22 @@ class WindowSpec:
 
     ``frame`` 是显式窗口帧子句的原文（``ROWS BETWEEN ...``）；None 表示
     用默认帧。目前只接受默认帧——见 ``Binder._window_spec`` 的说明。
+
+    ``ref`` 是 ``OVER w`` / ``OVER (w ...)`` 里的窗口名：指向 ``WINDOW``
+    子句里定义的命名窗口。绑定阶段会把它展开成具体的 ``partition_by`` /
+    ``order_by``（见 ``Binder._resolve_named_windows``），因此执行期看到的
+    始终是自包含的 spec。
     """
 
     partition_by: tuple[Expr, ...] = ()
     order_by: tuple["OrderItem", ...] = ()
     frame: Optional[str] = None
+    ref: Optional[str] = None
 
     def render(self) -> str:
         parts: list[str] = []
+        if self.ref is not None:
+            parts.append(self.ref)
         if self.partition_by:
             inner = ", ".join(e.render() for e in self.partition_by)
             parts.append(f"PARTITION BY {inner}")
@@ -235,6 +243,14 @@ class WindowSpec:
         if self.frame is not None:
             parts.append(self.frame)
         return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class NamedWindow:
+    """``WINDOW w AS (PARTITION BY ... ORDER BY ...)`` 的一条定义。"""
+
+    name: str
+    spec: WindowSpec
 
 
 @dataclass(frozen=True)
@@ -377,6 +393,8 @@ class Select:
     offset: Optional[Union[int, ParamRef]] = None
     distinct: bool = False
     with_ties: bool = False
+    #: ``WINDOW w AS (...)`` 子句里的命名窗口定义；绑定阶段展开到 OVER 引用。
+    windows: list[NamedWindow] = field(default_factory=list)
 
 
 @dataclass

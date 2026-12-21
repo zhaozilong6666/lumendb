@@ -50,6 +50,7 @@ from .ast import (
     Join,
     Like,
     Literal,
+    NamedWindow,
     OrderItem,
     ParamRef,
     Query,
@@ -1544,6 +1545,20 @@ class Parser:
         if self._match_kw("HAVING"):
             having = self._parse_expr()
 
+        # WINDOW 子句：SELECT ... [HAVING ...] WINDOW w AS (...), w2 AS (...)
+        # 位于 HAVING 之后、ORDER BY（tail）之前。
+        windows: list[NamedWindow] = []
+        if self._match_kw("WINDOW"):
+            while True:
+                name = self._parse_ident("窗口名").lower()
+                self._expect_kw("AS")
+                self._expect_punct("lparen", "(")
+                spec = self._parse_window_body()
+                self._expect_punct("rparen", ")")
+                windows.append(NamedWindow(name=name, spec=spec))
+                if not self._match_punct("comma"):
+                    break
+
         return Select(
             items=items,
             from_=from_,
@@ -1551,6 +1566,7 @@ class Parser:
             group_by=group_by,
             having=having,
             distinct=distinct,
+            windows=windows,
         )
 
     def _parse_select_tail(self):
@@ -2057,19 +2073,45 @@ class Parser:
         )
 
     def _parse_window_spec(self) -> "WindowSpec":
-        """解析 ``OVER (PARTITION BY ... ORDER BY ...)``。
+        """解析 ``OVER (...)`` / ``OVER w`` / ``OVER (w ...)``。
 
-        ``OVER w``（引用 ``WINDOW`` 子句里的命名窗口）不认：本引擎没有
-        ``WINDOW`` 子句，遇到时明确报错，而不是悄悄当成空窗口。
+        后两种引用 ``WINDOW`` 子句里的命名窗口；``OVER (w ...)`` 以 w 为
+        基础窗口，追加/覆盖本处写的 PARTITION BY / ORDER BY。命名引用的
+        解析、继承展开与循环检测在绑定阶段完成。
         """
         if not self._match_kw("OVER"):
             raise self._error("期望 OVER")
-        if not self._cur.is_punct("lparen"):
-            raise NotSupportedError(
-                "不支持 OVER 后跟窗口名",
-                hint="把窗口定义直接写在 OVER (...) 里；WINDOW 子句尚未实现",
-            )
-        self._advance()  # (
+        if self._cur.is_punct("lparen"):
+            self._advance()  # (
+            spec = self._parse_window_body()
+            self._expect_punct("rparen", ")")
+            return spec
+        # OVER w：直接跟窗口名（标识符，或 WINDOW 这类非保留关键字）
+        tok = self._cur
+        if tok.kind == "ident" or (
+            tok.kind == "keyword" and tok.keyword not in RESERVED
+        ):
+            name = self._parse_ident("窗口名").lower()
+            return WindowSpec(ref=name)
+        raise self._error("OVER 之后期望 ( 或窗口名")
+
+    def _parse_window_body(self) -> "WindowSpec":
+        """解析窗口括号内部：可选的 base 名 + PARTITION BY + ORDER BY。
+
+        ``OVER (w ORDER BY x)`` 与 ``WINDOW w2 AS (w ORDER BY x)`` 共用此
+        解析：紧跟左括号的标识符被当作被继承的窗口名（ref），其余部分与
+        直接写在括号里的定义一样。
+        """
+        ref: Optional[str] = None
+        tok = self._cur
+        # 括号内第一个 token 若是标识符（而非 PARTITION/ORDER/ROWS/RANGE），
+        # 就是继承的窗口名。关键字要排除 PARTITION/ORDER 等本语法自身的词。
+        if tok.kind == "ident" or (
+            tok.kind == "keyword"
+            and tok.keyword not in RESERVED
+            and not tok.is_keyword("PARTITION", "ORDER", "ROWS", "RANGE")
+        ):
+            ref = self._parse_ident("窗口名").lower()
         partition_by: list = []
         if self._match_kw("PARTITION"):
             if not self._match_kw("BY"):
@@ -2089,9 +2131,10 @@ class Parser:
                 "窗口帧子句（ROWS/RANGE BETWEEN ...）尚未实现",
                 hint="默认帧是 RANGE UNBOUNDED PRECEDING TO CURRENT ROW",
             )
-        self._expect_punct("rparen", ")")
         return WindowSpec(
-            partition_by=tuple(partition_by), order_by=tuple(order_by)
+            partition_by=tuple(partition_by),
+            order_by=tuple(order_by),
+            ref=ref,
         )
 
     def _parse_ident(self, what: str) -> str:

@@ -6,8 +6,8 @@ LumenDB 是一个长期项目。路线图按“基础设施 → 优化器 → �
 
 ## 当前基线
 
-- 全量测试：4079 passed（并行 8 进程，本机约 126s；串行模式用例数相同）；
-  `LUMEN_CONCURRENT_DML=1` 为 4074 passed + 5 skipped（并发写模式的显式事务
+- 全量测试：4133 passed（并行 8 进程，本机约 121s；串行模式用例数相同）；
+  `LUMEN_CONCURRENT_DML=1` 为 4128 passed + 5 skipped（并发写模式的显式事务
   VACUUM 回滚被明确拒绝、loser DML 走逻辑撤销没有物理 undo 段，对应用例按模式跳过）。故障注入覆盖
   fsync/WAL 追加/页写/torn/ENOSPC，见
   [`docs/faults.md`](faults.md)。确定性重放（200 seeds × 5 场景）已进 CI。
@@ -1433,6 +1433,23 @@ parser 把 SYSTEM TIME / VALID_TIME 两个子句收进同一次循环解析，�
 和显式事务里照常生效（不是历史读，不受只读/单 LSN 限制），已加用例钉住。新增
 `tests/unit/test_valid_time.py` 12 例（半开区间边界、WHERE/别名/JOIN 叠加、双轴、
 时间格式、错误路径、重启、写语句与事务）。全量 4079 例通过（并行 8 进程 126.04s）。
+
+2026-12-21 补上 SQL 标准的 `WINDOW` 命名子句：`SELECT ... FROM t WINDOW w AS
+(PARTITION BY g) [,...]` 配合 `OVER w` / `OVER (w ORDER BY ...)` 引用。此前
+`OVER` 后跟名字直接报"WINDOW 子句尚未实现"，用户只能把窗口定义在每处重复写一遍，
+长查询里同一份分区/排序定义散落多份，改一处就要改全部。做法：AST 加 `WindowSpec.ref`
+与 `NamedWindow`，parser 把命名定义收进 `Select.windows`、把 `OVER w` 解析成只带
+`ref` 的空壳，绑定阶段再展开——这样 `OVER w` 与其等价的内联定义 render 出相同文本、
+落到同一趟窗口计算，结果必然一致（差分用例即以此为准绳）。
+
+关键取舍：命名窗口表是 **SELECT 局部**的。`bind_select` 进入时保存外层表、挂上本层
+解析好的定义，退出时恢复，内层子查询/CTE/视图的同名窗口不会污染外层；展开时用引用
+栈检测环，`w AS (w)` 和 `w1 AS (w2), w2 AS (w1)` 都报"命名窗口循环引用"而不是
+无限递归。`OVER (w ...)` 的语义按标准的覆盖式继承：本层写了 `PARTITION BY` 或
+`ORDER BY` 就整体覆盖对应子句，没写才继承基础窗口。新增
+`tests/unit/test_named_window.py` 12 例（命名 vs 内联差分、继承、覆盖、链式继承、
+多窗口并存、聚合窗口、同趟合并、未定义/循环/间接循环/重复定义四种错误路径、
+子查询作用域隔离）。
 
 ## 明确不做
 

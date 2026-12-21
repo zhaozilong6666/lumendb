@@ -454,6 +454,9 @@ class Binder:
         #: 当前是否允许出现窗口调用。WHERE / GROUP BY / HAVING 以及窗口自己
         #: 的参数、PARTITION BY、ORDER BY 里都不允许（SQL 标准如此）。
         self._window_allowed: bool = True
+        #: 当前 SELECT 的 WINDOW 子句：name -> 原始 WindowSpec（可能带 ref）。
+        #: 由 bind_select 的作用域包装设置/恢复；命名引用在窗口调用处展开。
+        self._named_windows: dict[str, Any] = {}
         #: 视图绑定时收集的基表列依赖：(表名, 列名)
         self.column_dependencies: set[tuple[str, str]] = set()
         #: 需要执行子查询时由执行器注入的钩子：
@@ -851,7 +854,14 @@ class Binder:
         """
         spec = expr.over
         assert spec is not None
-        key = render_expr(expr).lower()
+        # 命名窗口（OVER w / OVER (w ...)）先展开成完整定义：pass 的
+        # PARTITION BY / ORDER BY 必须按展开后的 spec 编译，否则继承的
+        # 排序/分区会丢失。
+        spec = self._expand_window_spec(spec)
+        # key 用展开后的 spec 渲染整调用，保证 OVER w 与其等价的内联定义
+        # render 文本相同、合并到同一趟（差分验证的基础）；函数名与参数
+        # 仍由 render_expr 自然参与。
+        key = render_expr(dataclasses.replace(expr, over=spec)).lower()
         cell = self._window_cells.get(key)
         result_type = self._window_result_type(expr, schema)
         if cell is None:
@@ -1463,6 +1473,67 @@ class Binder:
         return BinaryOp(op="AND", left=where, right=combined)
 
     def bind_select(self, select) -> tuple[PlanNode, list[OutputColumn]]:
+        """绑定一个 SELECT，并为其 WINDOW 子句建立作用域。
+
+        命名窗口表是 SELECT 局部的：每个 SELECT（含 CTE / 视图 / 子查询的
+        递归绑定）都有自己的表。进入时保存外层表、挂上本层解析好的表，
+        退出时恢复——这样内层 WINDOW w 不会污染外层同名引用。
+        """
+        saved = self._named_windows
+        self._named_windows = self._resolve_named_windows(
+            getattr(select, "windows", ())
+        )
+        try:
+            return self._bind_select_impl(select)
+        finally:
+            self._named_windows = saved
+
+    def _resolve_named_windows(self, windows) -> dict[str, Any]:
+        """把 SELECT 的 ``WINDOW w AS (...)`` 列表建成 name -> spec 表。
+
+        只做登记与重名检查；继承展开（``OVER (w ...)``）和循环检测在真正
+        使用窗口的 ``_expand_window_spec`` 里做，因为只有那里才知道引用链。
+        """
+        table: dict[str, Any] = {}
+        for named in windows:
+            key = named.name.lower()
+            if key in table:
+                raise NotSupportedError(f"重复的命名窗口定义: {named.name}")
+            table[key] = named.spec
+        return table
+
+    def _expand_window_spec(self, spec, _stack=None) -> Any:
+        """把可能带 ``ref`` 的 WindowSpec 展开成完整定义。
+
+        ``OVER w`` / ``OVER (w PARTITION BY ...)`` 里的 ref 指向 WINDOW 子句
+        登记的名字；展开时把本层的 PARTITION BY / ORDER BY 覆盖到基础窗
+        口之上（SQL 标准：本层写了就覆盖，没写就继承）。``_stack`` 记录
+        引用链，回头即循环引用，直接报错而不是无限递归。
+        """
+        from ..sql.ast import WindowSpec
+
+        if spec.ref is None:
+            return spec
+        if _stack is None:
+            _stack = []
+        name = spec.ref.lower()
+        if name in _stack:
+            chain = " -> ".join(_stack + [name])
+            raise NotSupportedError(f"命名窗口循环引用: {chain}")
+        base = self._named_windows.get(name)
+        if base is None:
+            raise NotSupportedError(
+                f"未定义的命名窗口: {spec.ref}",
+                hint="先在 SELECT ... WINDOW w AS (...) 里定义，再用 OVER w 引用",
+            )
+        expanded_base = self._expand_window_spec(base, _stack + [name])
+        return WindowSpec(
+            partition_by=spec.partition_by or expanded_base.partition_by,
+            order_by=spec.order_by or expanded_base.order_by,
+            frame=spec.frame if spec.frame is not None else expanded_base.frame,
+        )
+
+    def _bind_select_impl(self, select) -> tuple[PlanNode, list[OutputColumn]]:
         if isinstance(select, CompoundSelect):
             return self._bind_compound(select)
         self.reset_aggregates()

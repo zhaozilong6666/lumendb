@@ -422,6 +422,26 @@ FROM t
 均匀切成 n 组；`LAG` / `LEAD` 越界时返回第三个参数（缺省 NULL），偏移量
 必须是整数字面量且非负。`EXPLAIN` 里窗口节点显示 `Window (...)` 与趟数。
 
+命名窗口：`SELECT ... FROM t WINDOW w AS (...), w2 AS (...)` 可把 `OVER`
+定义命名，再用 `OVER w` 或 `OVER (w ...)` 引用。WINDOW 子句位于 `WHERE`
+/ `GROUP BY` / `HAVING` 之后、`ORDER BY` 之前；名字大小写不敏感。
+
+```sql
+SELECT id,
+       ROW_NUMBER() OVER w AS rn,
+       SUM(v) OVER (w ORDER BY v) AS running
+FROM t
+WINDOW w AS (PARTITION BY g)
+ORDER BY rn
+```
+
+`OVER (w ...)` 以 `w` 为基础窗口：本层写了 `PARTITION BY` 或 `ORDER BY`
+就覆盖基础窗口的对应子句，没写则继承。命名窗口可链式继承另一个命名窗口
+（`w2 AS (w ORDER BY v)`）。绑定阶段把引用展开成完整 spec，因此 `OVER w`
+与其等价的内联 `OVER (PARTITION BY ... ORDER BY ...)` 落到同一趟、结果完全
+相同。引用未定义的名字、窗口间形成环、或重复定义同名窗口都会报错。
+每个 SELECT（含子查询 / CTE / 视图）的命名窗口表相互独立，不互相污染。
+
 ### 参数占位符
 
 ```sql
