@@ -296,6 +296,40 @@ MUTATIONS: list[Mutation] = [
             "抓不到，只有外部参照求值能钉住。"
         ),
     ),
+    Mutation(
+        label="索引命中不再挂残余 Filter（超集契约退回精确匹配契约）",
+        file="lumendb/plan/binder.py",
+        original="""            node = Filter(
+                child=child,
+                predicate=predicate,""",
+        mutated="""            node = child  # mutation: 索引命中不挂残余 Filter""",
+        target="tests/unit/test_norec_codd_oracle.py",
+        why=(
+            "这是 12-15 到 12-17 那三个静默错的共同形状：lookup 识别器命中后"
+            "直接返回，索引节点被当成「已经精确匹配」，残余谓词不再复核。"
+            "实测这条变异让五个 oracle 全红（TLP 106 项、三值参照 140 项、"
+            "ORDER 差分 27 项、索引差分 21 项、NoREC/CODD 63 项），所以它**不是**"
+            "NoREC 独有的能力——这一条只是把 NoREC 也纳入同一张网，防止将来某次"
+            "重构让 Filter 只挂在部分识别器上时，恰好只剩 NoREC 还看得见。"
+        ),
+    ),
+    Mutation(
+        label="聚合把 NULL 也算进 COUNT（COUNT(CASE WHEN p ...) 的 ELSE NULL 失效）",
+        file="lumendb/plan/binder.py",
+        original="""        value = self.spec.arg(ctx)
+        if value is None:
+            return""",
+        mutated="""        value = self.spec.arg(ctx)
+        if value is None and False:  # mutation: NULL 也算进 COUNT/SUM""",
+        target="tests/unit/test_norec_codd_oracle.py",
+        why=(
+            "SQL 规定聚合跳过 NULL：``COUNT(CASE WHEN p THEN 1 END)`` 里不匹配的"
+            "行走 ELSE NULL 分支，必须不计入。把 NULL 算进来之后参照形式恒等于"
+            "``COUNT(*)``，NoREC 的等式必然破——实测 50 项变红，而"
+            "**三值参照求值全绿**（它测谓词求值，不测聚合累积），两条差分也全绿"
+            "（它们比计划，不比聚合语义）。"
+        ),
+    ),
 ]
 
 _IGNORE = shutil.ignore_patterns(

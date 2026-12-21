@@ -98,7 +98,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + three-valued model + differential)
+      - name: Run semantic oracles (TLP + model + differential + NoREC/CODD)
         shell: bash
         run: |
           set -o pipefail
@@ -107,6 +107,7 @@ jobs:
             tests/unit/test_three_valued_model.py \
             tests/unit/test_order_correctness_diff.py \
             tests/unit/test_index_correctness_diff.py \
+            tests/unit/test_norec_codd_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures

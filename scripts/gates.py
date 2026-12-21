@@ -63,11 +63,18 @@ FAST_PATTERNS = (
 #: 语义 oracle：无论哪一档都必须跑。它们不是"某个模块的测试"，而是**判据本身**
 #: ——差分比两条路径，TLP 比三个分区之和，三值参照把谓词在 Python 里重算一遍。
 #: 三者互相正交：TLP 抓不到 AND/OR 把 NULL 当假（分区仍完备），只有参照求值能抓。
+#:
+#: NoREC / CODDTest 是第四、第五个判据，补的是前三者共同的盲区：**优化改写
+#: 本身错了，而两条路径都走了这个错改写**。差分比不出（两边同错），TLP 比不出
+#: （分区仍完备），参照求值比不出（它测的是谓词求值，不是计划）。NoREC 把谓词
+#: 从 WHERE 挪进聚合函数，剥夺优化器下手的机会；CODDTest 用等值算术表达式替换
+#: 字面量，让同一条谓词落到不同计划上。详见 tests/unit/test_norec_codd_oracle.py。
 ORACLE_TESTS = (
     "tests/unit/test_tlp_oracle.py",
     "tests/unit/test_three_valued_model.py",
     "tests/unit/test_order_correctness_diff.py",
     "tests/unit/test_index_correctness_diff.py",
+    "tests/unit/test_norec_codd_oracle.py",
 )
 
 
