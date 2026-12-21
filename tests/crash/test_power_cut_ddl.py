@@ -71,8 +71,15 @@ def _prepare(path) -> None:
     第一版把 CREATE TABLE 也放在窗口里，于是"目录不落盘"这种故障会让表直接消失，
     而用例把"表不存在"当成合法情况跳过——整条用例空转还绿着。建表先落盘之后，
     "表不见了"就只能是真丢东西。
+
+    必须用 ``concurrent_dml=True`` 建库：本用例从头到尾跑的是并发 DML
+    （``_workload`` / 重开检查都用 concurrent_dml=True），中止模式是库的持久
+    属性、在建库时定下。若这里用默认参数建库，持久模式是 PHYSICAL，而运行期
+    却按逻辑中止写——掉电留下的 loser 既不是真的物理 undo 失败，也不是干净的
+    逻辑中止，检查器（按持久模式判断）会正确地报 unreachable_row。建库模式与
+    用途一致，这个矛盾才不会掩盖真实的损坏判据。
     """
-    db = Database(path)
+    db = Database(path, concurrent_dml=True)
     db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
     db.close()
 

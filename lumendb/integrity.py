@@ -54,6 +54,7 @@ from typing import Any, Optional
 from .storage.btree import BPlusTree, KeyCodec
 from .storage.heap import HeapFile
 from .storage.page import INVALID_PAGE_ID, Page, PageType
+from .storage.pager import ABORT_MODE_LOGICAL, ABORT_MODE_UNKNOWN
 
 ERROR = "error"
 
@@ -382,7 +383,23 @@ def check_open_database(db: Any, *, path: str = "", deep: bool = False) -> Repor
     # 与"真损坏"在形状上完全一样（都是 ROOT + 未提交 xmin + prev=INVALID），
     # 所以在这种模式下报它只会制造假阳性——实测就是这样：并发掉电用例里两条
     # 从未提交的插入被当成了损坏。
-    check_unreachable = not getattr(db.bp, "logical_abort", False)
+    #
+    # 关键是这个模式必须取**库的持久属性**，不能看本次打开的运行期参数：
+    # 掉电用例用并发模式建库、再用默认参数重开做检查，此时 ``bp.logical_abort``
+    # 是 False，但库里那些中止插入仍是逻辑中止留下的。元数据页的
+    # ``abort_mode`` 在建库时定下、不同参数重开不覆盖，才是正确判据。
+    # 老库（UNKNOWN）没有这个字段，回落到运行期值，保持兼容。
+    _meta = getattr(db, "disk", None)
+    _mode = (
+        getattr(_meta.meta, "abort_mode", ABORT_MODE_UNKNOWN)
+        if _meta
+        else ABORT_MODE_UNKNOWN
+    )
+    if _mode == ABORT_MODE_UNKNOWN:
+        logical_abort = bool(getattr(db.bp, "logical_abort", False))
+    else:
+        logical_abort = _mode == ABORT_MODE_LOGICAL
+    check_unreachable = not logical_abort
     for table in tables:
         heap = HeapFile(db.bp, table, db.txns)
         try:

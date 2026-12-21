@@ -55,7 +55,13 @@ from ..storage.bufferpool import BufferPoolManager
 from ..storage.commit_ledger import CommitLedger
 from ..storage.history import HistoryWindow
 from ..storage.lock import LockManager
-from ..storage.pager import DiskManager, META_OFF_CATALOG_ROOT
+from ..storage.pager import (
+    ABORT_MODE_LOGICAL,
+    ABORT_MODE_PHYSICAL,
+    ABORT_MODE_UNKNOWN,
+    DiskManager,
+    META_OFF_CATALOG_ROOT,
+)
 from ..storage.page import INVALID_PAGE_ID, PAGE_SIZE, PageType
 from ..storage.recovery import RecoveryManager
 from ..storage.txn import Transaction, TransactionManager, TxnState
@@ -482,6 +488,17 @@ class Database:
             self.wal.retain_lsn = wal_retain_lsn
         self.bp = BufferPoolManager(self.disk, self.wal, pool_size=pool_size)
         self.bp.logical_abort = concurrent_dml
+        # 中止模式是库的持久属性，不是打开参数：掉电恢复后 fsck 要区分
+        # "逻辑中止留下的未提交插入"（不是损坏）和"物理 undo 被跳过的真损坏"。
+        # 每种模式只写一次——首次打开（新库或旧库升级）时定下来，之后不同参数
+        # 重开不再覆盖（否则默认参数重开一个并发库会把 LOGICAL 改回 PHYSICAL，
+        # 检查器又开始假阳性）。必须在 recovery 之前落盘。
+        if self.disk.meta.abort_mode == ABORT_MODE_UNKNOWN:
+            self.disk.meta.abort_mode = (
+                ABORT_MODE_LOGICAL if self._concurrent_dml else ABORT_MODE_PHYSICAL
+            )
+            self.disk._persist_meta()
+            self.disk.sync()
         #: 关闭标志：放在 TransactionManager 之前，提交点围栏回调在初始化
         #: 阶段就能安全读取它。
         self._closed = False

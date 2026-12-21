@@ -34,6 +34,10 @@ META_OFF_NEXT_XID = 16
 # 注意：24..32 是通用页头的 pageLSN，元数据页不能复用它存 checkpoint。
 # 把 checkpoint_lsn 放到页头之后的 40 字节处，避免每次刷新元数据时
 # 把 pageLSN 覆盖成 0，导致恢复阶段重放已经回滚的 catalog_root 更新。
+# 32..40 空闲，用来存中止模式（物理 undo / 逻辑中止）。这是库的持久属性：
+# 掉电恢复后 fsck 靠它区分"逻辑中止留下的未提交插入"和"物理 undo 被跳过的
+# 真损坏"，不能依赖打开时的运行期参数。
+META_OFF_ABORT_MODE = 32
 META_OFF_CHECKPOINT_LSN = 40
 #: 历史读的结构下界（VACUUM / DDL 开始 LSN）。与 checkpoint 分开保存：
 #: checkpoint 不再限制历史读，只有真正回收旧版本或改 schema 的操作才限制。
@@ -47,6 +51,11 @@ META_OFF_FREE_COUNT = 56
 META_OFF_FREE_OVERFLOW = 60
 META_OFF_FREE_LIST = 64
 META_FREE_CAPACITY = (PAGE_SIZE - META_OFF_FREE_LIST) // 4
+
+#: 中止模式三态。0=未知（老库，回落运行期值，保持兼容），1=物理 undo，2=逻辑中止。
+ABORT_MODE_UNKNOWN = 0
+ABORT_MODE_PHYSICAL = 1
+ABORT_MODE_LOGICAL = 2
 
 
 class MetaPage(Page):
@@ -64,6 +73,7 @@ class MetaPage(Page):
         self.set_u32(META_OFF_NEXT_PAGE, 1)
         self.set_u32(META_OFF_CATALOG_ROOT, 0)
         self.set_u64(META_OFF_NEXT_XID, 1)
+        self.set_u8(META_OFF_ABORT_MODE, ABORT_MODE_UNKNOWN)
         self.set_u64(META_OFF_CHECKPOINT_LSN, 0)
         self.set_u64(META_OFF_HISTORY_FLOOR, 0)
         self.set_u32(META_OFF_FREE_COUNT, 0)
@@ -125,6 +135,16 @@ class MetaPage(Page):
     @checkpoint_lsn.setter
     def checkpoint_lsn(self, v: int) -> None:
         self.set_u64(META_OFF_CHECKPOINT_LSN, v)
+
+    @property
+    def abort_mode(self) -> int:
+        return self.get_u8(META_OFF_ABORT_MODE)
+
+    @abort_mode.setter
+    def abort_mode(self, v: int) -> None:
+        if v not in (ABORT_MODE_UNKNOWN, ABORT_MODE_PHYSICAL, ABORT_MODE_LOGICAL):
+            raise ValueError(f"未知的中止模式 {v}")
+        self.set_u8(META_OFF_ABORT_MODE, v)
 
     @property
     def history_floor_lsn(self) -> int:
@@ -321,6 +341,7 @@ class DiskManager:
             buf = bytearray(raw)
             struct.pack_into("<I", buf, META_OFF_NEXT_PAGE, self._meta.next_page_id)
             struct.pack_into("<Q", buf, META_OFF_NEXT_XID, self._meta.next_xid)
+            struct.pack_into("<B", buf, META_OFF_ABORT_MODE, self._meta.abort_mode)
             struct.pack_into("<Q", buf, META_OFF_CHECKPOINT_LSN, self._meta.checkpoint_lsn)
             struct.pack_into("<Q", buf, META_OFF_HISTORY_FLOOR, self._meta.history_floor_lsn)
             free_ids = self._meta.free_page_ids()
@@ -676,6 +697,7 @@ class DiskManager:
         buf = bytearray(data)
         struct.pack_into("<I", buf, META_OFF_NEXT_PAGE, self._meta.next_page_id)
         struct.pack_into("<Q", buf, META_OFF_NEXT_XID, self._meta.next_xid)
+        struct.pack_into("<B", buf, META_OFF_ABORT_MODE, self._meta.abort_mode)
         struct.pack_into("<Q", buf, META_OFF_CHECKPOINT_LSN, self._meta.checkpoint_lsn)
         struct.pack_into("<Q", buf, META_OFF_HISTORY_FLOOR, self._meta.history_floor_lsn)
         free_ids = self._meta.free_page_ids()

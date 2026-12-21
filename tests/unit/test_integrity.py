@@ -211,3 +211,66 @@ def test_zeroed_page_lsn_is_reported(db):
     assert zero, [f.code for f in report.findings]
     assert str(index.root_page) in zero[0].detail
     assert "增量备份" in zero[0].detail
+
+
+def test_logical_abort_loser_is_not_reported_after_default_reopen(tmp_path):
+    """并发模式建库、默认参数重开：检查器不能把逻辑中止的 loser 报成损坏。
+
+    这是 CI #50748202466 的实测失败：并发写入留下一个未提交的插入，掉电后
+    用默认参数（``concurrent_dml=False``）重开做 fsck。此时 ``bp.logical_abort``
+    是 False，若检查器只看运行期参数，就会把这行"ROOT + 未提交 xmin +
+    prev=INVALID"的逻辑中止记录误判成 ``mvcc.unreachable_row``——形状和真损坏
+    完全一样，实际它只是并发模式按设计不做物理 undo 留下的记录。
+
+    判据是元数据页里的持久 ``abort_mode``：建库时定为 LOGICAL，任何参数重开
+    都不覆盖。老库（UNKNOWN）仍回落运行期值，保持兼容。
+    """
+    from lumendb.storage.pager import ABORT_MODE_LOGICAL, ABORT_MODE_UNKNOWN
+    from tests.crash.power_cut import PowerCutController, detach
+
+    path = tmp_path / "db"
+    # 1) 并发模式建库并插入一条已提交的行。
+    db = Database(path, concurrent_dml=True, checkpoint_wal_bytes=0)
+    db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    db.execute_one("INSERT INTO t VALUES (1, 'committed')")
+    db.close()
+
+    # 2) 再开一个未提交事务插入 ghost，让 WAL/脏页落盘后掉电，留下 loser。
+    controller = PowerCutController(path)
+    controller.fsyncs = -1000
+    db = Database(path, concurrent_dml=True, checkpoint_wal_bytes=0)
+    try:
+        assert db.disk.meta.abort_mode == ABORT_MODE_LOGICAL
+        db.execute_one("BEGIN")
+        db.execute_one("INSERT INTO t VALUES (42, 'ghost')")
+        db.wal.flush()
+        db.bp.flush_all()
+    finally:
+        detach(db, controller)
+
+    # 3) 默认参数重开（模拟运维 `lumendb check` 用默认参数打开）。
+    reopened = Database(path)
+    try:
+        assert reopened.disk.meta.abort_mode == ABORT_MODE_LOGICAL, (
+            "默认参数重开不允许覆盖库的中止模式"
+        )
+        assert reopened.recovery_report.losers, "这个负载应当留下一个 loser"
+        report = check_open_database(reopened, path=str(path))
+        assert report.ok, [f.detail for f in report.findings]
+        assert "mvcc.unreachable_row" not in _codes(report)
+    finally:
+        reopened.close()
+
+
+def test_old_database_unknown_mode_falls_back_to_runtime(db):
+    """老库（abort_mode=UNKNOWN）回落运行期值，行为与修复前一致。"""
+    from lumendb.storage.pager import ABORT_MODE_UNKNOWN
+
+    # 模拟老库：新库建好后把持久字段抹回 UNKNOWN（升级前的库没有这个字段）。
+    db.disk.meta.abort_mode = ABORT_MODE_UNKNOWN
+    db.disk._persist_meta()
+    db.disk.sync()
+    # 默认库是物理 undo 模式：检查器仍会查 unreachable 这条。
+    report = check_open_database(db)
+    assert "mvcc.unreachable_row" in report.checks
+    assert report.ok

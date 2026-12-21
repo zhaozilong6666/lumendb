@@ -166,6 +166,7 @@ WAL 只追加；checkpoint 成功后允许从头截断（保留 checkpoint 记�
 +12 u32 catalog_root   目录 JSON 所在的页号（0 表示内联）
 +16 u64 next_xid
 +24 u64 pageLSN       通用页头的日志位置（不能复用为 checkpoint）
++32 u8  abort_mode    中止模式：0=未知(旧库) 1=物理undo 2=逻辑中止
 +40 u64 checkpoint_lsn
 +48 u64 history_floor   历史读的结构下界（VACUUM / DDL 开始 LSN）
 ```
