@@ -66,10 +66,25 @@ def _is_null(x):
 
 
 def _in_list(x, values):
+    """SQL 的 IN 是 ``x = v1 OR x = v2 ...``，按 OR 的三值真值表求值。
+
+    不能用 Python 的 ``in``：列表里有 NULL 时，未命中的行结果必须是 UNKNOWN
+    而不是 FALSE——否则 ``NOT IN`` 会把它们错误地选出来。
+    """
     if x is None:
         return None
-    # SQL 的 IN 是 x = v1 OR x = v2 ...：只要命中就是 TRUE，否则 NULL 传播。
-    return x in values
+    saw_null = False
+    for v in values:
+        if v is None:
+            saw_null = True
+            continue
+        if v == x:
+            return True
+    return None if saw_null else False
+
+
+def _not_in_list(x, values):
+    return _not(_in_list(x, values))
 
 
 def _like_prefix(s, prefix):
@@ -88,6 +103,12 @@ MODEL_PREDICATES: list[tuple[str, object]] = [
     ("a < 3", lambda a, b, s: _cmp(operator.lt, a, 3)),
     ("a <= 2", lambda a, b, s: _cmp(operator.le, a, 2)),
     ("a IN (1, 5, 13)", lambda a, b, s: _in_list(a, (1, 5, 13))),
+    # IN / NOT IN 的 NULL 语义：列表里只要有一个 NULL，未命中的行就是 UNKNOWN。
+    # 这两条是把 ``any(x == v)`` 那种"Python 布尔"实现钉死的判据——用布尔实现时
+    # ``NOT IN`` 会把未命中的行错误地选出来。
+    ("a IN (1, 5, NULL)", lambda a, b, s: _in_list(a, (1, 5, None))),
+    ("a NOT IN (1, 5, NULL)", lambda a, b, s: _not_in_list(a, (1, 5, None))),
+    ("a NOT IN (1, 5)", lambda a, b, s: _not_in_list(a, (1, 5))),
     ("a IS NULL", lambda a, b, s: _is_null(a)),
     ("a IS NOT NULL", lambda a, b, s: _not(_is_null(a))),
     ("a > 20 OR a < 10", lambda a, b, s: _or(_cmp(operator.gt, a, 20), _cmp(operator.lt, a, 10))),
@@ -297,6 +318,18 @@ TWO_VALUED: set[str] = {
     "s IS NULL",
 }
 
+#: 列表里带 NULL 时，``IN`` / ``NOT IN`` 各有一格**结构上**必然为空，因为未命中的
+#: 行是 UNKNOWN（``x = NULL`` 是 NULL），而不是 FALSE：
+#:
+#: - ``x IN (..., NULL)``：命中 → TRUE，未命中 → UNKNOWN，**没有 FALSE**
+#: - ``x NOT IN (..., NULL)``：命中 → FALSE，未命中 → UNKNOWN，**没有 TRUE**
+#:
+#: 这些谓词仍然必须跑（另外两格的行集要对得上参照），但空格是语义，不是漏测。
+NULL_LIST_IN: dict[str, bool] = {
+    "a IN (1, 5, NULL)": False,
+    "a NOT IN (1, 5, NULL)": True,
+}
+
 
 def test_model_predicates_cover_all_three_branches(data):
     """每条谓词的三个分支都得非空，否则这一格没测到三值逻辑。
@@ -308,6 +341,11 @@ def test_model_predicates_cover_all_three_branches(data):
     thin = []
     for pred, fn in MODEL_PREDICATES:
         counts = {want: len(_expected(rows, fn, want)) for want in (True, False, None)}
+        if pred in NULL_LIST_IN:
+            empty = NULL_LIST_IN[pred]
+            assert not counts[empty], (pred, counts)
+            assert counts[not empty] and counts[None], (pred, counts)
+            continue
         if pred in TWO_VALUED:
             assert not counts[None], (pred, counts)
             assert counts[True] and counts[False], (pred, counts)

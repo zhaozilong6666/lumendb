@@ -727,10 +727,10 @@ class Binder:
 
         def _in(ctx):
             value = fn(ctx)
-            if value is None:
+            state = _in_three_valued(value, [item(ctx) for item in items])
+            if state is None:
                 return None
-            hit = any(value == i(ctx) for i in items)
-            return (not hit) if negated else hit
+            return (not state) if negated else state
 
         return _in, TypeSpec(DataType.BOOLEAN)
 
@@ -1187,11 +1187,15 @@ class Binder:
 
         def _in(ctx):
             value = fn(ctx)
-            if value is None:
-                return None
             rows = runner(expr.query, ctx, outer_schemas) or []
-            hit = any(r[0] == value for r in rows)
-            return (not hit) if negated else hit
+            if not rows:
+                # 空集：``x IN (空)`` 恒为 FALSE（即使 x 是 NULL），``NOT IN`` 恒为 TRUE。
+                # 这与"列表里有 NULL"是两种不同的情形，不能一起按 UNKNOWN 处理。
+                return bool(negated)
+            state = _in_three_valued(value, [r[0] for r in rows])
+            if state is None:
+                return None
+            return (not state) if negated else state
 
         return _in, TypeSpec(DataType.BOOLEAN)
 
@@ -3606,6 +3610,33 @@ def _comparable_types(left: TypeSpec, right: TypeSpec) -> bool:
     if left.kind in _TEXT_KINDS and right.kind in _TEXT_KINDS:
         return True
     return False
+
+
+def _in_three_valued(value, candidates) -> Optional[bool]:
+    """``value IN (candidates...)`` 的 SQL 三值求值。
+
+    ``IN`` 是 ``value = c1 OR value = c2 OR ...`` 的语法糖，因此必须按 OR 的
+    三值真值表求值，不能用 Python 的 ``in`` / ``any(==)``——后者只返回 bool，
+    会把"比较结果是 UNKNOWN"和"比较结果是 FALSE"混为一谈：
+
+    - 命中任一候选 → TRUE（即使后面还有 NULL 候选，OR 已被 TRUE 短路）
+    - 未命中但存在 NULL 候选 → UNKNOWN（``x = NULL`` 是 NULL，OR 传播 NULL）
+    - 未命中且没有 NULL 候选 → FALSE
+
+    ``value`` 为 NULL 时结果总是 UNKNOWN（除非候选为空，那是另一条路径）。
+    这个函数不处理 ``NOT IN`` 取反——取反由调用方在 UNKNOWN 检查之后做，
+    因为 ``NOT UNKNOWN`` 仍是 UNKNOWN。
+    """
+    if value is None:
+        return None
+    saw_null = False
+    for candidate in candidates:
+        if candidate is None:
+            saw_null = True
+            continue
+        if candidate == value:
+            return True
+    return None if saw_null else False
 
 
 def _make_comparison(op: str, left_fn, right_fn, lt: TypeSpec, rt: TypeSpec):
