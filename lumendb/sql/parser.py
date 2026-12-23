@@ -2210,12 +2210,11 @@ class Parser:
             order_by.append(self._parse_order_item())
             while self._match_punct("comma"):
                 order_by.append(self._parse_order_item())
-        frame = self._parse_window_frame() if self._cur.value.upper() == "ROWS" else None
-        if self._match_word("RANGE"):
-            raise NotSupportedError(
-                "RANGE 窗口帧子句尚未实现",
-                hint="目前支持 ROWS BETWEEN ... 显式帧；默认帧为 RANGE UNBOUNDED PRECEDING TO CURRENT ROW",
-            )
+        frame = (
+            self._parse_window_frame()
+            if self._cur.value.upper() in ("ROWS", "RANGE")
+            else None
+        )
         return WindowSpec(
             partition_by=tuple(partition_by),
             order_by=tuple(order_by),
@@ -2224,19 +2223,20 @@ class Parser:
         )
 
     def _parse_window_frame(self) -> str:
-        """解析 ``ROWS <bound>`` 或 ``ROWS BETWEEN <bound> AND <bound>``。
+        """解析 ``ROWS|RANGE <bound>`` 或 ``ROWS|RANGE BETWEEN <bound> AND <bound>``。
 
         返回规范化后的帧原文，绑定器再把它解析成执行期用的边界元组。
         """
-        if not self._match_word("ROWS"):
-            raise self._error("期望 ROWS")
+        mode = self._cur.value.upper()
+        if mode not in ("ROWS", "RANGE") or not self._match_word(mode):
+            raise self._error("期望 ROWS 或 RANGE")
         if self._match_word("BETWEEN"):
-            start = self._parse_frame_bound()
+            start = self._parse_frame_bound(mode)
             if not self._match_word("AND"):
-                raise self._error("ROWS BETWEEN <bound> 之后期望 AND")
-            end = self._parse_frame_bound()
+                raise self._error(f"{mode} BETWEEN <bound> 之后期望 AND")
+            end = self._parse_frame_bound(mode)
         else:
-            start = self._parse_frame_bound()
+            start = self._parse_frame_bound(mode)
             end = ("current", 0)
         def frame_order(bound: tuple[str, int]) -> tuple[int, int]:
             kind, n = bound
@@ -2252,9 +2252,9 @@ class Parser:
 
         if frame_order(start) > frame_order(end):
             raise self._error("窗口帧起点不能晚于终点")
-        return f"ROWS BETWEEN {self._frame_bound_sql(start)} AND {self._frame_bound_sql(end)}"
+        return f"{mode} BETWEEN {self._frame_bound_sql(start)} AND {self._frame_bound_sql(end)}"
 
-    def _parse_frame_bound(self) -> tuple[str, int]:
+    def _parse_frame_bound(self, mode: str) -> tuple[str, int | float]:
         if self._match_word("UNBOUNDED"):
             if self._match_word("PRECEDING"):
                 return ("unbounded_preceding", 0)
@@ -2266,9 +2266,10 @@ class Parser:
                 raise self._error("CURRENT 之后期望 ROW")
             return ("current", 0)
         tok = self._cur
-        if tok.kind != "int":
+        if tok.kind == "int" or (mode == "RANGE" and tok.kind == "float"):
+            n = int(tok.value) if tok.kind == "int" else float(tok.value)
+        else:
             raise self._error("窗口帧边界期望整数、CURRENT ROW 或 UNBOUNDED")
-        n = int(tok.value)
         self._advance()
         if self._match_word("PRECEDING"):
             return ("preceding", n)
@@ -2277,7 +2278,7 @@ class Parser:
         raise self._error("帧边界整数之后期望 PRECEDING 或 FOLLOWING")
 
     @staticmethod
-    def _frame_bound_sql(bound: tuple[str, int]) -> str:
+    def _frame_bound_sql(bound: tuple[str, int | float]) -> str:
         kind, n = bound
         if kind == "unbounded_preceding":
             return "UNBOUNDED PRECEDING"

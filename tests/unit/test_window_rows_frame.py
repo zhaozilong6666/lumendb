@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from lumendb.engine.database import Database
-from lumendb.errors import NotSupportedError, SQLSyntaxError
+from lumendb.errors import SQLSyntaxError
 
 
 @pytest.fixture
@@ -65,8 +65,4 @@ def test_rows_frame_rejects_invalid_bounds(db):
     with pytest.raises(SQLSyntaxError):
         db.execute_one(
             "SELECT SUM(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND 3 PRECEDING) FROM t"
-        )
-    with pytest.raises(NotSupportedError):
-        db.execute_one(
-            "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
         )

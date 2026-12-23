@@ -986,14 +986,17 @@ class Binder:
                 self.compile(e, schema, allow_agg=False)[0] for e in spec.partition_by
             ]
             order_specs = []
+            order_types = []
             for item in spec.order_by:
-                fn, _ = self.compile(item.expr, schema, allow_agg=False)
+                fn, order_type = self.compile(item.expr, schema, allow_agg=False)
                 order_specs.append((fn, item.descending, item.nulls_first))
+                order_types.append(order_type)
+        frame = _parse_window_frame(spec.frame, order_types)
         self._window_passes.append(
             WindowPass(
                 partition_fns=partition_fns,
                 order_specs=order_specs,
-                frame=_parse_window_frame(spec.frame),
+                frame=frame,
             )
         )
         index = len(self._window_passes) - 1
@@ -4452,11 +4455,17 @@ __all__ = [
 ]
 
 
-def _parse_window_frame(text: Optional[str]) -> Optional[tuple[str, int, str, int]]:
-    """把 parser 规范化的 ``ROWS BETWEEN <a> AND <b>`` 拆成边界元组。"""
+def _parse_window_frame(text: Optional[str], order_types: list) -> Optional[tuple]:
+    """把 parser 规范化的 ``ROWS|RANGE BETWEEN <a> AND <b>`` 拆成边界元组。"""
     if text is None:
         return None
-    parts = text.removeprefix("ROWS BETWEEN ").split(" AND ")
+    if text.startswith("ROWS BETWEEN "):
+        mode = "ROWS"
+    elif text.startswith("RANGE BETWEEN "):
+        mode = "RANGE"
+    else:
+        raise NotSupportedError(f"不支持的窗口帧: {text}")
+    parts = text.split(" BETWEEN ", 1)[1].split(" AND ")
     if len(parts) != 2:
         raise NotSupportedError(f"不支持的窗口帧: {text}")
     bounds = []
@@ -4468,10 +4477,22 @@ def _parse_window_frame(text: Optional[str]) -> Optional[tuple[str, int, str, in
             bounds.append(("unbounded_following", 0))
         elif words[:2] == ["CURRENT", "ROW"]:
             bounds.append(("current", 0))
-        elif len(words) == 2 and words[0].isdigit() and words[1] in ("PRECEDING", "FOLLOWING"):
-            bounds.append((words[1].lower(), int(words[0])))
+        elif len(words) == 2 and words[1] in ("PRECEDING", "FOLLOWING"):
+            try:
+                n = int(words[0]) if mode == "ROWS" else float(words[0])
+            except ValueError:
+                raise NotSupportedError(f"不支持的窗口帧: {text}") from None
+            bounds.append((words[1].lower(), n))
         else:
             raise NotSupportedError(f"不支持的窗口帧: {text}")
+    if mode == "RANGE":
+        if len(order_types) != 1:
+            raise NotSupportedError("RANGE 显式帧要求 ORDER BY 恰好一列")
+        if any(kind in ("preceding", "following") for kind, _ in bounds):
+            order_type = order_types[0]
+            if not order_type.unknown and order_type.kind not in (DataType.INT, DataType.FLOAT):
+                raise NotSupportedError("RANGE <n> PRECEDING/FOLLOWING 仅支持数值 ORDER BY 列")
+    return (mode, bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
     return (bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
 
 

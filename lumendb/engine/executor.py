@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import cmp_to_key
 import heapq
+import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import random
@@ -6405,7 +6406,7 @@ def _window_values(
         if window_pass.frame is not None:
             values = []
             for i in range(count):
-                lo, hi = _frame_span(window_pass.frame, i, count)
+                lo, hi = _frame_bounds(window_pass.frame, rows, members, i, window_pass)
                 values.append(
                     call.arg_fn(EvalContext(rows[members[lo]])) if lo < hi else None
                 )
@@ -6418,7 +6419,7 @@ def _window_values(
         if window_pass.frame is not None:
             values = []
             for i in range(count):
-                lo, hi = _frame_span(window_pass.frame, i, count)
+                lo, hi = _frame_bounds(window_pass.frame, rows, members, i, window_pass)
                 values.append(
                     call.arg_fn(EvalContext(rows[members[hi - 1]])) if lo < hi else None
                 )
@@ -6428,9 +6429,16 @@ def _window_values(
     return _window_aggregate_values(rows, members, call, window_pass)
 
 
-def _frame_span(frame: tuple[str, int, str, int], position: int, count: int) -> tuple[int, int]:
+def _frame_bounds(frame, rows, members, position, window_pass) -> tuple[int, int]:
+    """显式帧在 ``position`` 处的半开区间 [lo, hi)（相对 members）。"""
+    if frame[0] == "RANGE":
+        return _range_span(frame, rows, members, position, window_pass.order_specs)
+    return _frame_span(frame, position, len(members))
+
+
+def _frame_span(frame: tuple, position: int, count: int) -> tuple[int, int]:
     """显式 ROWS 帧在 ``position`` 处的半开区间 [lo, hi)（相对 members）。"""
-    start_kind, start_n, end_kind, end_n = frame
+    _, start_kind, start_n, end_kind, end_n = frame
     if start_kind == "unbounded_preceding":
         lo = 0
     elif start_kind == "preceding":
@@ -6451,6 +6459,49 @@ def _frame_span(frame: tuple[str, int, str, int], position: int, count: int) -> 
         hi = position + end_n + 1
     else:
         hi = position
+    return lo, max(lo, min(count, hi))
+
+
+def _range_span(frame: tuple, rows, members, position: int, order_specs) -> tuple[int, int]:
+    """显式 RANGE 帧在 ``position`` 处的半开区间 [lo, hi)（相对 members）。
+
+    RANGE 按 ORDER BY 列的**值**划帧：``CURRENT ROW`` 含当前行的全部并列行，
+    ``<n> PRECEDING/FOLLOWING`` 是相对当前行值加减 n 的数值区间；降序时
+    先取负号再按升序比较，NULL 按 NULLS FIRST/LAST 落在 ±∞，与并列行同帧。
+    """
+    count = len(members)
+    _, start_kind, start_n, end_kind, end_n = frame
+    order_fn, descending, nulls_first = order_specs[0]
+    nulls_first = descending if nulls_first is None else nulls_first
+    inf = math.inf
+
+    def order_key(value):
+        if value is None:
+            return -inf if nulls_first else inf
+        if isinstance(value, bool):
+            value = int(value)
+        return -value if descending else value
+
+    keys = [order_key(order_fn(EvalContext(rows[i]))) for i in members]
+    current = keys[position]
+
+    def bound(kind: str, n):
+        if kind == "unbounded_preceding":
+            return -inf
+        if kind == "unbounded_following":
+            return inf
+        if kind == "current":
+            return current
+        return current + (-n if kind == "preceding" else n)
+
+    lo_bound = bound(start_kind, start_n)
+    hi_bound = bound(end_kind, end_n)
+    lo = 0
+    while lo < count and keys[lo] < lo_bound:
+        lo += 1
+    hi = lo
+    while hi < count and keys[hi] <= hi_bound:
+        hi += 1
     return lo, max(lo, min(count, hi))
 
 
@@ -6513,10 +6564,10 @@ def _window_aggregate_values(rows, members, call, window_pass) -> list[Any]:
     values: list[Any] = []
 
     if window_pass.frame is not None:
-        # 显式 ROWS 帧：每行按自己的帧切片重新累加，帧为空时给出空累加器结果。
+        # 显式帧：每行按自己的帧切片重新累加，帧为空时给出空累加器结果。
         frame = window_pass.frame
         for position, row_index in enumerate(members):
-            lo, hi = _frame_span(frame, position, len(members))
+            lo, hi = _frame_bounds(frame, rows, members, position, window_pass)
             row_acc = _Accumulator(
                 AggSpec(call.kind, call.arg_fn, call.distinct, call.result_type)
             )
