@@ -822,7 +822,7 @@ class Binder:
         if build is None:
             raise NotSupportedError(
                 f"函数 {name} 尚未实现",
-                hint="支持 COUNT/SUM/AVG/MIN/MAX/LENGTH/UPPER/LOWER/ABS/COALESCE",
+                hint="支持 COUNT/SUM/AVG/MIN/MAX/LENGTH/UPPER/LOWER/ABS/COALESCE 及 Allen 区间谓词",
             )
         return build(args)
 
@@ -4028,6 +4028,48 @@ def _coalesce(args):
 
 
 _SCALAR_FUNCTIONS["COALESCE"] = _coalesce
+
+
+# Allen 区间谓词：四个参数 (a_from, a_to, b_from, b_to) 表示半开区间
+# [a_from, a_to) 与 [b_from, b_to)，对齐 SQL:2011 / Stratum 的 4-arg 形式。
+# 任一参数为 NULL 时按三值逻辑返回 NULL。
+_ALLEN_PREDICATES = {
+    "OVERLAPS": lambda af, at, bf, bt: af < bt and bf < at,
+    "EQUALS_PERIOD": lambda af, at, bf, bt: af == bf and at == bt,
+    "CONTAINS_PERIOD": lambda af, at, bf, bt: af <= bf and at >= bt,
+    "PRECEDES": lambda af, at, bf, bt: at <= bf,
+    "STRICTLY_PRECEDES": lambda af, at, bf, bt: at < bf,
+    "IMMEDIATELY_PRECEDES": lambda af, at, bf, bt: at == bf,
+    "SUCCEEDS": lambda af, at, bf, bt: af >= bt,
+    "STRICTLY_SUCCEEDS": lambda af, at, bf, bt: af > bt,
+    "IMMEDIATELY_SUCCEEDS": lambda af, at, bf, bt: af == bt,
+    "MEETS": lambda af, at, bf, bt: at == bf,
+}
+
+
+def _allen(name: str, pred):
+    def build(args):
+        if len(args) != 4:
+            raise TypeMismatchError(f"{name} 需要 4 个参数 (a_from, a_to, b_from, b_to)")
+        fns = []
+        for fn, spec in args:
+            if not spec.is_numeric:
+                raise TypeMismatchError(f"{name} 需要数值参数", detail=f"实际 {spec.sql}")
+            fns.append(fn)
+
+        def _call(ctx):
+            values = [fn(ctx) for fn in fns]
+            if any(v is None for v in values):
+                return None
+            return pred(*values)
+
+        return _call, TypeSpec(DataType.BOOLEAN)
+
+    return build
+
+
+for _allen_name, _allen_pred in _ALLEN_PREDICATES.items():
+    _SCALAR_FUNCTIONS[_allen_name] = _allen(_allen_name, _allen_pred)
 
 
 _DISPATCH = {

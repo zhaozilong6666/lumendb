@@ -390,7 +390,17 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 
 聚合：`COUNT(*)`、`COUNT(expr)`、`SUM`、`AVG`、`MIN`、`MAX`，参数可以是任意表达式；支持 `COUNT(DISTINCT x)` / `SUM(DISTINCT x)` / `AVG(DISTINCT x)`。
 
-表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE`。
+表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE` 与 Allen 区间谓词。
+
+Allen 区间谓词统一取 4 个数值参数 `(a_from, a_to, b_from, b_to)`，表示两个半开区间
+`[a_from, a_to)` 与 `[b_from, b_to)`；任一参数为 `NULL` 时返回 `NULL`（三值逻辑）。
+对齐 Stratum 的 4-arg 形式：`OVERLAPS`（`af < bt AND bf < at`）、
+`EQUALS_PERIOD`（`af = bf AND at = bt`）、`CONTAINS_PERIOD`（`af <= bf AND at >= bt`）、
+`PRECEDES`（`at <= bf`）、`STRICTLY_PRECEDES`（`at < bf`）、
+`IMMEDIATELY_PRECEDES`（`at = bf`）、`SUCCEEDS`（`af >= bt`）、
+`STRICTLY_SUCCEEDS`（`af > bt`）、`IMMEDIATELY_SUCCEEDS`（`af = bt`）、
+`MEETS`（`at = bf`，`IMMEDIATELY_PRECEDES` 的别名）。可直接用于任意数值区间列，
+包括 `valid_from` / `valid_to` 与 `FOR VALID_TIME` 组合使用。
 
 `IS [NOT] TRUE / FALSE / UNKNOWN` 与 `= TRUE` 的关键差别是**永不返回 `NULL`**：
 操作数为 `NULL` 时 `NULL IS TRUE` 与 `NULL IS FALSE` 都是 `FALSE`，

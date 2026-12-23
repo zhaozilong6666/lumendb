@@ -1475,6 +1475,17 @@ BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND
 更强。新增 `tests/unit/test_sequenced_valid_time.py` 中闭区间边界、退化点窗、
 `FOR ALL` 全历史、重复子句与 BETWEEN 错误路径用例。
 
+2026-12-23 按 Stratum `src/stratum/sql.clj` 的 `translate-predicate` 与
+`doc/temporal-design.md`「Allen interval predicates」补齐 10 个 4-arg 区间谓词
+（`OVERLAPS` / `EQUALS_PERIOD` / `CONTAINS_PERIOD` / `PRECEDES` /
+`STRICTLY_PRECEDES` / `IMMEDIATELY_PRECEDES` / `SUCCEEDS` /
+`STRICTLY_SUCCEEDS` / `IMMEDIATELY_SUCCEEDS` / `MEETS`），取
+`(a_from, a_to, b_from, b_to)` 表示半开区间，任一参数 `NULL` 按三值逻辑返回
+`NULL`。实现落在 `_SCALAR_FUNCTIONS`，不新增 AST 节点或执行器路径；新增
+`tests/unit/test_allen_intervals.py`（边界真值表、WHERE 过滤、NULL 传播、
+与 `valid_from`/`valid_to` 联用、参数数量/类型错误路径、120 组随机区间 ×
+10 谓词的朴素参照差分）。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。
