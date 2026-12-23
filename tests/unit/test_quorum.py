@@ -1116,6 +1116,33 @@ def test_election_watchdog_fires_when_leader_heartbeats_stop(tmp_path):
         node.stop()
 
 
+def test_watchdog_restart_baselines_missing_heartbeat(tmp_path):
+    """重启看门狗时按当前时刻起算，不能沿用上一轮的“从未收到心跳”立即回调。"""
+    node = QuorumNode(
+        "n0",
+        state_path=tmp_path / "n0.vote.json",
+        timeout=1.0,
+    ).start()
+    try:
+        fired = []
+        node.election_timeout = 0.15
+        node.on_leader_lost = lambda: fired.append("first")
+        node.start_election_watchdog()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not fired:
+            time.sleep(0.01)
+        assert fired == ["first"]
+
+        node.stop_election_watchdog()
+        node.on_leader_lost = lambda: fired.append("restart")
+        node.start_election_watchdog()
+        node.heartbeat(0, "leader", 0, commit_lsn=0)
+        time.sleep(0.12)
+        assert "restart" not in fired
+    finally:
+        node.stop()
+
+
 def test_append_entries_divergence_is_visible_over_the_wire(tmp_path):
     """RPC 路径同样携带 entry_terms，并能把 rebuild_required 送回 leader。"""
     nodes = _cluster(tmp_path, count=2)

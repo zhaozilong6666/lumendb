@@ -527,7 +527,8 @@ class Executor:
         """
         resource = row_resource(table.name, rid)
         if wait:
-            self._locks.acquire(txn.xid, resource, LockMode.EXCLUSIVE)
+            # 热点行自动提交会串行排队；慢盘上 100 次更新可超过默认 10s 等锁上限。
+            self._locks.acquire(txn.xid, resource, LockMode.EXCLUSIVE, timeout=30.0)
             return
         self._acquire_or_fail(
             txn,

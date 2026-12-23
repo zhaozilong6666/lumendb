@@ -858,6 +858,9 @@ class QuorumNode:
             ):
                 return
             self._watchdog_stop.clear()
+            if self._last_heartbeat_at is None:
+                # 重启看门狗时从“现在”起算，避免沿用上一轮的 None 立即误触发。
+                self._last_heartbeat_at = time.time()
             self._watchdog_thread = threading.Thread(
                 target=self._watchdog_loop,
                 name="lumendb-election-watchdog",
@@ -878,12 +881,12 @@ class QuorumNode:
         import random as _random
 
         while True:
-            # 每次等待都加 ±35% 抖动：多个 follower 在同一时刻超时会同票
-            # 瓜分、谁都选不上；随机错开后赢家在下一轮把输家喂回跟随状态。
+            # 每次等待至少一个完整选举周期再叠 0~35% 抖动：既错开多个
+            # follower 的超时，也保证刚启动的看门狗不会在首次心跳前抢跑。
             base = float(self.election_timeout or 0)
             if base <= 0:
                 return
-            if self._watchdog_stop.wait(base * _random.uniform(0.85, 1.35)):
+            if self._watchdog_stop.wait(base * _random.uniform(1.0, 1.35)):
                 return
             with self._lock:
                 last = self._last_heartbeat_at
