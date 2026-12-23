@@ -4113,6 +4113,200 @@ def _coalesce(args):
 _SCALAR_FUNCTIONS["COALESCE"] = _coalesce
 
 
+def _numeric(name: str, fn, result_type: TypeSpec, nargs: int = 1, *, min_args: int | None = None):
+    """构建数值标量函数：参数全为数值，任一 NULL 则返回 NULL。"""
+    lo = min_args if min_args is not None else nargs
+
+    def build(args):
+        if not (lo <= len(args) <= nargs):
+            raise TypeMismatchError(f"{name} 需要 {lo if lo == nargs else f'{lo}-{nargs}'} 个参数")
+        fns = []
+        for fn_arg, spec in args:
+            if not spec.is_numeric:
+                raise TypeMismatchError(f"{name} 需要数值参数", detail=f"实际 {spec.sql}")
+            fns.append(fn_arg)
+
+        def _call(ctx):
+            values = [f(ctx) for f in fns]
+            if any(v is None for v in values):
+                return None
+            try:
+                return fn(*values)
+            except (ValueError, OverflowError, ZeroDivisionError, TypeError) as exc:
+                raise TypeMismatchError(f"{name} 参数超出定义域", detail=str(exc)) from exc
+
+        return _call, result_type
+
+    return build
+
+
+_FLOAT_TYPE = TypeSpec(DataType.FLOAT)
+_INT_TYPE = TypeSpec(DataType.INT)
+_TEXT_TYPE = TypeSpec(DataType.TEXT)
+
+
+def _round_half_up(value, digits=0) -> float:
+    from decimal import Decimal, ROUND_HALF_UP
+
+    if digits != int(digits):
+        raise ValueError("ROUND 的小数位数必须是整数")
+    quantum = Decimal(1).scaleb(-int(digits))
+    return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP))
+
+
+def _sql_mod(a, b):
+    """SQL 取余：结果符号与被除数一致（区别于 Python % 跟随除数）。"""
+    if b == 0:
+        raise ZeroDivisionError("除数不能为 0")
+    return a - int(a / b) * b
+
+
+def _substr(args):
+    if not (2 <= len(args) <= 3):
+        raise TypeMismatchError("SUBSTR 需要 2-3 个参数 (s, start[, length])")
+    str_fn, str_spec = args[0]
+    start_fn, start_spec = args[1]
+    if str_spec.kind not in (DataType.TEXT, DataType.VARCHAR):
+        raise TypeMismatchError("SUBSTR 需要字符串参数", detail=f"实际 {str_spec.sql}")
+    if not start_spec.is_numeric or start_spec.kind is DataType.FLOAT:
+        raise TypeMismatchError("SUBSTR 的 start 需要整数参数", detail=f"实际 {start_spec.sql}")
+    len_fn = None
+    if len(args) == 3:
+        len_fn, len_spec = args[2]
+        if not len_spec.is_numeric or len_spec.kind is DataType.FLOAT:
+            raise TypeMismatchError("SUBSTR 的 length 需要整数参数", detail=f"实际 {len_spec.sql}")
+
+    def _call(ctx):
+        s = str_fn(ctx)
+        start = start_fn(ctx)
+        length = len_fn(ctx) if len_fn is not None else None
+        if s is None or start is None or (len_fn is not None and length is None):
+            return None
+        if length is not None and length < 0:
+            raise TypeMismatchError("SUBSTR 的 length 不能为负数", detail=f"实际 {length}")
+        if start == 0:
+            return ""
+        if start > 0:
+            begin = start - 1
+        else:
+            begin = max(0, len(s) + start)
+        return s[begin:] if length is None else s[begin:begin + length]
+
+    return _call, _TEXT_TYPE
+
+
+def _replace(args):
+    if len(args) != 3:
+        raise TypeMismatchError("REPLACE 需要 3 个参数 (s, old, new)")
+    fns = []
+    for (fn, spec), label in zip(args, ("s", "old", "new")):
+        if spec.kind not in (DataType.TEXT, DataType.VARCHAR):
+            raise TypeMismatchError(f"REPLACE 的 {label} 需要字符串参数", detail=f"实际 {spec.sql}")
+        fns.append(fn)
+
+    def _call(ctx):
+        values = [f(ctx) for f in fns]
+        if any(v is None for v in values):
+            return None
+        return values[0].replace(values[1], values[2])
+
+    return _call, _TEXT_TYPE
+
+
+def _trim(args):
+    if len(args) != 1:
+        raise TypeMismatchError("TRIM 需要 1 个参数")
+    fn, spec = args[0]
+    if spec.kind not in (DataType.TEXT, DataType.VARCHAR):
+        raise TypeMismatchError("TRIM 需要字符串参数", detail=f"实际 {spec.sql}")
+
+    def _call(ctx):
+        value = fn(ctx)
+        return None if value is None else value.strip()
+
+    return _call, _TEXT_TYPE
+
+
+def _concat(args):
+    if len(args) < 2:
+        raise TypeMismatchError("CONCAT 至少需要 2 个参数")
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        values = [fn(ctx) for fn in fns]
+        if any(v is None for v in values):
+            return None
+        return "".join(str(v) for v in values)
+
+    return _call, _TEXT_TYPE
+
+
+def _nullif(args):
+    if len(args) != 2:
+        raise TypeMismatchError("NULLIF 需要 2 个参数")
+    (a_fn, a_type), (b_fn, b_type) = args
+    try:
+        result_type = common_type(a_type, b_type)
+    except TypeMismatchError as exc:
+        raise TypeMismatchError("NULLIF 的参数类型必须兼容",
+                                detail=f"{a_type.sql} 与 {b_type.sql}") from exc
+
+    def _call(ctx):
+        a, b = a_fn(ctx), b_fn(ctx)
+        if a is None or b is None:
+            return a
+        return None if a == b else a
+
+    return _call, result_type
+
+
+def _extremum(name: str, pick):
+    def build(args):
+        if len(args) < 2:
+            raise TypeMismatchError(f"{name} 至少需要 2 个参数")
+        fns = []
+        result_type = args[0][1]
+        for fn, spec in args:
+            if not spec.is_numeric:
+                raise TypeMismatchError(f"{name} 需要数值参数", detail=f"实际 {spec.sql}")
+            try:
+                result_type = common_type(result_type, spec)
+            except TypeMismatchError as exc:
+                raise TypeMismatchError(f"{name} 的参数类型必须兼容") from exc
+            fns.append(fn)
+
+        def _call(ctx):
+            values = [v for v in (f(ctx) for f in fns) if v is not None]
+            return pick(values) if values else None
+
+        return _call, result_type
+
+    return build
+
+
+_SCALAR_FUNCTIONS.update({
+    "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
+    "LOG": _numeric("LOG", math.log, _FLOAT_TYPE),
+    "LOG10": _numeric("LOG10", math.log10, _FLOAT_TYPE),
+    "EXP": _numeric("EXP", math.exp, _FLOAT_TYPE),
+    "FLOOR": _numeric("FLOOR", lambda v: float(math.floor(v)), _FLOAT_TYPE),
+    "CEIL": _numeric("CEIL", lambda v: float(math.ceil(v)), _FLOAT_TYPE),
+    "CEILING": _numeric("CEILING", lambda v: float(math.ceil(v)), _FLOAT_TYPE),
+    "SIGN": _numeric("SIGN", lambda v: (v > 0) - (v < 0), _INT_TYPE),
+    "ROUND": _numeric("ROUND", _round_half_up, _FLOAT_TYPE, nargs=2, min_args=1),
+    "MOD": _numeric("MOD", _sql_mod, _FLOAT_TYPE, nargs=2),
+    "POWER": _numeric("POWER", lambda a, b: float(a ** b), _FLOAT_TYPE, nargs=2),
+    "SUBSTR": _substr,
+    "SUBSTRING": _substr,
+    "REPLACE": _replace,
+    "TRIM": _trim,
+    "CONCAT": _concat,
+    "NULLIF": _nullif,
+    "GREATEST": _extremum("GREATEST", max),
+    "LEAST": _extremum("LEAST", min),
+})
+
+
 # Allen 区间谓词：四个参数 (a_from, a_to, b_from, b_to) 表示半开区间
 # [a_from, a_to) 与 [b_from, b_to)，对齐 SQL:2011 / Stratum 的 4-arg 形式。
 # 任一参数为 NULL 时按三值逻辑返回 NULL。

@@ -398,7 +398,13 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 `NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
 `GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
 
-表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE` 与 Allen 区间谓词。
+表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、标量函数与 Allen 区间谓词。
+
+标量函数（任一参数为 `NULL` 时返回 `NULL`，越界或定义域错误报 `TypeMismatchError`）：
+
+- 数学：`ABS`、`SQRT`、`LOG`（自然对数）、`LOG10`、`EXP`、`FLOOR`、`CEIL` / `CEILING`、`SIGN`、`ROUND(x[, d])`（四舍五入，半入）、`MOD(a, b)`（结果符号随被除数）、`POWER(a, b)`。
+- 字符串：`LENGTH`、`UPPER`、`LOWER`、`SUBSTR` / `SUBSTRING(s, start[, length])`（1 基索引，负 `start` 从末尾计）、`REPLACE(s, old, new)`、`TRIM(s)`、`CONCAT(a, b, ...)`（至少 2 个参数，按 `||` 的规则传播 `NULL`）。
+- NULL 处理：`COALESCE(...)`、`NULLIF(a, b)`（相等返回 `NULL`）、`GREATEST(...)` / `LEAST(...)`（至少 2 个数值参数，忽略 `NULL`）。
 
 Allen 区间谓词统一取 4 个数值参数 `(a_from, a_to, b_from, b_to)`，表示两个半开区间
 `[a_from, a_to)` 与 `[b_from, b_to)`；任一参数为 `NULL` 时返回 `NULL`（三值逻辑）。

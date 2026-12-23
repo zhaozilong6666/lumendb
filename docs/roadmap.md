@@ -1496,6 +1496,15 @@ BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND
 （精确数值、NULL/空组/单行、GROUP BY + HAVING + DISTINCT、错误路径、
 3 组随机数据 × 10 指标的朴素参照差分）。
 
+2026-12-23 按 Stratum `src/stratum/sql.clj` 的 `translate-function` 与
+`doc/sql-interface.md`「Supported SQL Subset」补齐 19 个标量函数：数学
+`SQRT` / `LOG` / `LOG10` / `EXP` / `FLOOR` / `CEIL` / `CEILING` / `SIGN` /
+`ROUND` / `MOD` / `POWER`，字符串 `SUBSTR` / `SUBSTRING` / `REPLACE` /
+`TRIM` / `CONCAT`，NULL 处理 `NULLIF` / `GREATEST` / `LEAST`。全部落在
+`_SCALAR_FUNCTIONS`，不触碰 AST 与执行器；新增
+`tests/unit/test_scalar_functions.py`（正常值、NULL 传播、19 条参数错误
+路径、40 组随机数据的朴素参照差分）。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。
