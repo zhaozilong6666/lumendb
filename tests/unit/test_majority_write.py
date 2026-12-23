@@ -236,7 +236,9 @@ def test_promoted_primary_stops_writing_after_partition(tmp_path):
         nodes[1].stop()
         nodes[2].stop()
         deadline = 0
-        while guard.node.majority_observed() is not False and deadline < 200:
+        # 已停止的 peer 在 Windows 上可能要等到 RPC 超时才返回错误，
+        # 一轮心跳就可能超过 2s；4s 的等待上限在满负载 CI 上太紧。
+        while guard.node.majority_observed() is not False and deadline < 500:
             import time
 
             time.sleep(0.02)

@@ -707,10 +707,13 @@ class BPlusTree:
                     last -= 1
                 ranges = [(first, last)]
             lsn = 0
-            for first, last in ranges:
-                lsn = self._bp.log_page_update(
-                    txn.xid, page, first, old[first:last], newb[first:last]
-                )
+            # 整组区间必须同批可见：flush 若切在两条 UPDATE 之间，恢复会
+            # 只重放半页（例如 nkeys 已 +1、槽位目录尚未写），索引结构损坏。
+            with self._bp._wal.atomic_group():
+                for first, last in ranges:
+                    lsn = self._bp.log_page_update(
+                        txn.xid, page, first, old[first:last], newb[first:last]
+                    )
             page.buf[:] = newb
             if lsn:
                 page.page_lsn = lsn

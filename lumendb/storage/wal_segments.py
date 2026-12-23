@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
@@ -70,6 +71,10 @@ class SegmentedWAL(WAL):
         # 让其它线程继续 append 到 _pending，下一轮 flush 就能搭上更大的一批。
         # 锁序固定为 _flush_lock → _lock。
         self._flush_lock = threading.RLock()
+        self._group_depth = 0
+        self._group_owner: int | None = None
+        self._group_cond = threading.Condition(self._lock)
+        self._group_batch: list[tuple[int, bytes]] | None = None
         self._pending: list[tuple[int, bytes]] = []
         self._fh = None
         self._current_path: Path | None = None
@@ -178,10 +183,13 @@ class SegmentedWAL(WAL):
     def append(self, xid: int, rtype: int, payload: bytes = b"") -> int:
         _fault_check("wal_segment.append")
         with self._lock:
+            while self._group_depth and self._group_owner != threading.get_ident():
+                self._group_cond.wait()
             lsn = self._next_lsn
             record = LogRecord(lsn, xid, int(rtype), payload)
             data = record.encode()
-            self._pending.append((lsn, data))
+            target = self._group_batch if self._group_batch is not None else self._pending
+            target.append((lsn, data))
             self._next_lsn += len(data)
             self._last_lsn = lsn
             return lsn
@@ -256,6 +264,8 @@ class SegmentedWAL(WAL):
         """
         with self._flush_lock:
             with self._lock:
+                if self._group_depth:
+                    return self._size
                 if not self._pending:
                     if self._fh is not None:
                         self._fh.flush()

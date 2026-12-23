@@ -15,6 +15,7 @@ import os
 import struct
 import threading
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -218,6 +219,13 @@ class WAL:
         self._last_lsn = 0
         # 多个提交线程可能同时追加；文件写入与 pending 必须成组保护。
         self._lock = threading.RLock()
+        #: 逻辑原子组深度：组内的多条 UPDATE 必须一起对 flush 可见。
+        #: 组内串行化其他线程的 append（不持 _flush_lock，也不让 flush 等待组，
+        #: 否则会与 bufferpool._lock 构成 ABBA）；LSN 顺序始终与 _pending 一致。
+        self._group_depth = 0
+        self._group_owner: int | None = None
+        self._group_cond = threading.Condition(self._lock)
+        self._group_batch: bytearray | list[tuple[int, bytes]] | None = None
         if self._size:
             valid_end = 0
             last_record = None
@@ -228,6 +236,7 @@ class WAL:
             except BaseException:
                 self._fh.close()
                 raise
+
             if last_record is not None:
                 # LSN 是字节偏移 + 1；旧记录 has_crc=False 时 encode() 仍是原长度。
                 # 只需要重编码最后一条来算有效末尾，避免启动时复制整段历史 payload。
@@ -242,6 +251,35 @@ class WAL:
                 self._fh = open(self.path, "ab")
                 self._size = valid_end
                 self._next_lsn = valid_end + 1
+
+    @contextmanager
+    def atomic_group(self):
+        """一次逻辑页修改的多条日志不可被 flush 拆开。
+
+        叶子插入会拆成记录区与槽位目录等多条 UPDATE；若 flush 正好切在
+        中间，恢复只重放半页（nkeys 已 +1、槽位还是 0），B+ 树结构损坏。
+        """
+        with self._lock:
+            while self._group_depth:
+                self._group_cond.wait()
+            self._group_owner = threading.get_ident()
+            self._group_depth += 1
+            if self._group_depth == 1:
+                self._group_batch = (
+                    bytearray() if isinstance(self._pending, bytearray) else []
+                )
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._group_depth -= 1
+                if self._group_depth == 0:
+                    batch = self._group_batch
+                    self._group_batch = None
+                    if batch:
+                        self._pending.extend(batch)
+                    self._group_owner = None
+                    self._group_cond.notify_all()
 
     # -- 属性 ---------------------------------------------------------------
 
@@ -273,10 +311,13 @@ class WAL:
     def append(self, xid: int, rtype: int, payload: bytes = b"") -> int:
         _fault_check("wal.append")
         with self._lock:
+            while self._group_depth and self._group_owner != threading.get_ident():
+                self._group_cond.wait()
             lsn = self._next_lsn
             rec = LogRecord(lsn, xid, int(rtype), payload)
             data = rec.encode()
-            self._pending += data
+            target = self._group_batch if self._group_batch is not None else self._pending
+            target += data
             self._next_lsn += len(data)
             self._last_lsn = lsn
             return lsn
@@ -335,6 +376,10 @@ class WAL:
         日志里。
         """
         with self._lock:
+            # 组进行中直接跳过：既不等待组（会与 bufferpool._lock 构成 ABBA），
+            # 也不把半组日志落盘；组退出时整批进入 _pending。
+            if self._group_depth:
+                return self._size
             if self._pending:
                 pending = bytes(self._pending)
                 self._pending.clear()

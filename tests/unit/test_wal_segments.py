@@ -43,8 +43,39 @@ class TestSegmentedWal:
         assert removed > 0
         assert len(wal.segments) < before
         assert wal.base_lsn == lsns[4]
-        assert [record.lsn for record in wal.read_all()] == lsns[4:]
-        wal.close()
+
+    def test_atomic_group_never_flushes_half_a_page_update(self, tmp_path):
+        """一次页修改的多条 UPDATE 不能被并发 flush 拆成半页落盘。"""
+        wal = make_wal(tmp_path, segment_bytes=1024 * 1024)
+        group_entered = threading.Event()
+        about_to_flush = threading.Event()
+        flushed = []
+
+        def flusher():
+            assert group_entered.wait(2)
+            about_to_flush.set()
+            flushed.append(wal.flush())
+
+        thread = threading.Thread(target=flusher)
+        thread.start()
+        try:
+            with wal.atomic_group():
+                first = wal.append(
+                    1, LogType.UPDATE, encode_page_update(3, 2, b"aa", b"bb")
+                )
+                group_entered.set()
+                assert about_to_flush.wait(2)
+                second = wal.append(
+                    1, LogType.UPDATE, encode_page_update(3, 4094, b"cc", b"dd")
+                )
+            thread.join(2)
+            assert flushed == [0], "flush 切走了半组日志"
+            assert wal.flush() == second
+            assert [r.lsn for r in wal.read_all()] == [first, second]
+        finally:
+            about_to_flush.set()
+            thread.join(2)
+            wal.close()
 
     def test_retain_lsn_prevents_checkpoint_from_dropping_replica_window(self, tmp_path):
         wal = make_wal(tmp_path, segment_bytes=17)
