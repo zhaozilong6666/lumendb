@@ -30,6 +30,7 @@ from ..errors import (
     TypeMismatchError,
     UndefinedParameterError,
 )
+from .datefuncs import DATE_FUNCTIONS
 from ..storage.history import HistoryWindow
 from ..sql.ast import (
     Between,
@@ -912,7 +913,7 @@ class Binder:
                 f"函数 {name} 尚未实现",
                 hint="支持 COUNT/SUM/AVG/MIN/MAX/STDDEV/VARIANCE/MEDIAN/PERCENTILE_CONT/"
                 "PERCENTILE_DISC/CORR/APPROX_QUANTILE/LENGTH/UPPER/LOWER/ABS/COALESCE "
-                "及 Allen 区间谓词",
+                "DATE_TRUNC/EXTRACT/DATE_ADD/DATE_DIFF 及 Allen 区间谓词",
             )
         return build(args)
 
@@ -4420,6 +4421,8 @@ def _allen(name: str, pred):
 
 for _allen_name, _allen_pred in _ALLEN_PREDICATES.items():
     _SCALAR_FUNCTIONS[_allen_name] = _allen(_allen_name, _allen_pred)
+
+_SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
 
 
 _DISPATCH = {

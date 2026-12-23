@@ -1515,6 +1515,12 @@ ORDER BY / DISTINCT / GROUP BY / LIMIT 查询，对照 Python 参照模型逐项
 比对内容与排序键；加入 `scripts/gates.py` 的 `ORACLE_TESTS`，所有档位
 必跑，约 1 秒。
 
+同日再按 Stratum 的 `DATE_TRUNC` / `EXTRACT` / `DATE_ADD` / `DATE_DIFF`
+补齐日期/时间标量函数（`lumendb/plan/datefuncs.py`）：以 UTC 微秒整数
+表示时间点，接受 ISO-8601 字符串输入，支持固定与日历单位、周一为周起点、
+月末夹日与 `EXTRACT(field FROM ts)` / `EXTRACT(field, ts)` 两种语法；
+`parser.py` 增补 EXTRACT 专用语法，新增 `tests/unit/test_date_functions.py`。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

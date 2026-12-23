@@ -2082,6 +2082,24 @@ class Parser:
             self._advance()
             return Star()
 
+        if tok.kind == "ident" and tok.value.upper() == "EXTRACT":
+            self._advance()
+            self._expect_punct("lparen", "(")
+            if self._cur.kind == "string":
+                field = self._advance().value.upper()
+            else:
+                field = self._parse_ident("EXTRACT 字段").upper()
+            if self._match_kw("FROM") is not None:
+                arg = self._parse_expr()
+                self._expect_punct("rparen", ")")
+                return FunctionCall("EXTRACT", (Literal(field), arg))
+            # Stratum 也接受 EXTRACT(field, timestamp) 的函数形式
+            args = [Literal(field)]
+            while self._match_punct("comma"):
+                args.append(self._parse_expr())
+            self._expect_punct("rparen", ")")
+            return FunctionCall("EXTRACT", tuple(args))
+
         if tok.kind in ("ident", "keyword"):
             if tok.kind == "keyword" and tok.keyword in RESERVED:
                 raise self._error(f"关键字 {tok.value.upper()} 不能出现在名字位置")

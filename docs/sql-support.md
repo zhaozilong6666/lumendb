@@ -414,6 +414,7 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 - 数学：`ABS`、`SQRT`、`LOG`（自然对数）、`LOG10`、`EXP`、`FLOOR`、`CEIL` / `CEILING`、`SIGN`、`ROUND(x[, d])`（四舍五入，半入）、`MOD(a, b)`（结果符号随被除数）、`POWER(a, b)`。
 - 字符串：`LENGTH`、`UPPER`、`LOWER`、`SUBSTR` / `SUBSTRING(s, start[, length])`（1 基索引，负 `start` 从末尾计）、`REPLACE(s, old, new)`、`TRIM(s)`、`CONCAT(a, b, ...)`（至少 2 个参数，按 `||` 的规则传播 `NULL`）。
 - NULL 处理：`COALESCE(...)`、`NULLIF(a, b)`（相等返回 `NULL`）、`GREATEST(...)` / `LEAST(...)`（至少 2 个数值参数，忽略 `NULL`）。
+- 日期/时间：时间参数为 UTC 微秒整数（与 `FOR VALID_TIME` 一致）或 ISO-8601 字符串，结果为微秒整数；对齐 Stratum 的 `DATE_TRUNC(unit, ts)`、`DATE_ADD(unit, n, ts)`、`DATE_DIFF(unit, ts1, ts2)`、`EXTRACT(field FROM ts)` / `EXTRACT(field, ts)`（返回 `ts1 - ts2`，固定单位可为小数）。单位支持 `microsecond`/`millisecond`/`second`/`minute`/`hour`/`day`/`week`（周一为周起点）与 `month`/`quarter`/`year`/`decade`/`century`/`millennium`（`century` 从 01 年起）；`DATE_ADD` calendar 单位按月末夹日。EXTRACT 另支持 `DOW`（周日=0）、`ISODOW`（周一=1）、`WEEK`、`QUARTER`、`DECADE`、`CENTURY`、`MILLENNIUM`、`EPOCH`、`NANOSECOND`。
 
 Allen 区间谓词统一取 4 个数值参数 `(a_from, a_to, b_from, b_to)`，表示两个半开区间
 `[a_from, a_to)` 与 `[b_from, b_to)`；任一参数为 `NULL` 时返回 `NULL`（三值逻辑）。
