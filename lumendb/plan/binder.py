@@ -344,6 +344,7 @@ class AggSpec:
     distinct: bool
     result_type: TypeSpec
     extra: Optional[Callable[[EvalContext], Any]] = None
+    filter: Optional[Callable[[EvalContext], Any]] = None
 
 
 class _Accumulator:
@@ -364,6 +365,8 @@ class _Accumulator:
         self.fraction: Any = None
 
     def update(self, ctx: EvalContext) -> None:
+        if self.spec.filter is not None and not self.spec.filter(ctx):
+            return
         kind = self.spec.kind
         if kind == "COUNT" and self.spec.arg is None:
             self.count += 1
@@ -855,6 +858,8 @@ class Binder:
 
     def _function(self, expr: FunctionCall, schema, allow_agg):
         name = expr.name.upper()
+        if expr.filter is not None and name not in AGGREGATE_FUNCTIONS:
+            raise NotSupportedError("FILTER 子句只能用于聚合函数")
         if expr.over is not None:
             if not self._window_allowed:
                 raise NotSupportedError(
@@ -1084,8 +1089,17 @@ class Binder:
 
     def _make_agg_spec(self, expr: FunctionCall, schema) -> AggSpec:
         kind = expr.name.upper()
+        filter_fn = None
+        if expr.filter is not None:
+            with self._windows_disallowed():
+                filter_fn, filter_type = self.compile(expr.filter, schema, allow_agg=False)
+            if not filter_type.unknown and filter_type.kind != DataType.BOOLEAN:
+                raise TypeMismatchError(
+                    "FILTER 条件需要布尔表达式",
+                    detail=f"实际类型 {filter_type.sql}",
+                )
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
-            return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT))
+            return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT), filter=filter_fn)
         if kind in STAT_AGGREGATES:
             nargs = 2 if kind in ("PERCENTILE_CONT", "PERCENTILE_DISC") else 1
             if len(expr.args) != nargs:
@@ -1107,7 +1121,9 @@ class Binder:
                     f"{kind} 需要数值参数",
                     detail=f"实际类型 {arg_type.sql}",
                 )
-            return AggSpec(kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra)
+            return AggSpec(
+                kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra, filter=filter_fn
+            )
         if len(expr.args) != 1:
             raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
         # 聚合的参数里不能出现窗口调用（``SUM(SUM(v) OVER ())`` 非法）：
@@ -1121,7 +1137,7 @@ class Binder:
                 if kind == "SUM"
                 else TypeSpec(DataType.FLOAT)
             )
-            return AggSpec(kind, arg_fn, expr.distinct, result)
+            return AggSpec(kind, arg_fn, expr.distinct, result, filter=filter_fn)
         if kind in ("SUM", "AVG") and not arg_type.is_numeric:
             raise TypeMismatchError(
                 f"{kind} 需要数值参数",
@@ -1134,7 +1150,7 @@ class Binder:
             "MIN": arg_type,
             "MAX": arg_type,
         }[kind]
-        return AggSpec(kind, arg_fn, expr.distinct, result)
+        return AggSpec(kind, arg_fn, expr.distinct, result, filter=filter_fn)
 
     def _cast(self, expr: Cast, schema, allow_agg):
         fn, _ = self.compile(expr.operand, schema, allow_agg=allow_agg)

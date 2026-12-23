@@ -2137,9 +2137,20 @@ class Parser:
                 while self._match_punct("comma"):
                     args.append(self._parse_expr())
         self._expect_punct("rparen", ")")
+        filter_expr = None
+        if self._cur.is_keyword("FILTER"):
+            self._advance()
+            self._expect_punct("lparen", "(")
+            self._expect_kw("WHERE")
+            filter_expr = self._parse_expr()
+            self._expect_punct("rparen", ")")
         over = self._parse_window_spec() if self._cur.is_keyword("OVER") else None
         return FunctionCall(
-            name=name.upper(), args=tuple(args), distinct=distinct, over=over
+            name=name.upper(),
+            args=tuple(args),
+            distinct=distinct,
+            over=over,
+            filter=filter_expr,
         )
 
     def _parse_window_spec(self) -> "WindowSpec":

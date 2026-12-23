@@ -197,11 +197,15 @@ class FunctionCall(Expr):
     distinct: bool = False
     #: ``OVER (...)`` 窗口定义；None 表示普通标量/聚合调用。
     over: Optional["WindowSpec"] = None
+    #: ``FILTER (WHERE ...)`` 聚合过滤；None 表示不过滤。
+    filter: Optional[Expr] = None
 
     def render(self) -> str:
         inner = ", ".join(a.render() for a in self.args)
         d = "DISTINCT " if self.distinct else ""
         call = f"{self.name.upper()}({d}{inner})"
+        if self.filter is not None:
+            call = f"{call} FILTER (WHERE {self.filter.render()})"
         if self.over is None:
             return call
         return f"{call} OVER ({self.over.render()})"

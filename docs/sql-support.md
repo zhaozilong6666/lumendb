@@ -398,6 +398,10 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 `NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
 `GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
 
+聚合过滤：`expr FILTER (WHERE cond)` 可用于任一聚合函数（标准 SQL，Stratum 亦支持），
+仅把满足 `cond` 的行交给该聚合；`cond` 必须是布尔表达式、不能包含聚合或窗口函数，
+三值逻辑下 `NULL` / `FALSE` 均视为未通过。同一查询里的多个聚合可各带不同 `FILTER`。
+
 表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE` / `ILIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义；`ILIKE` 大小写不敏感）、`CAST(x AS type)`、括号、标量函数与 Allen 区间谓词。
 
 标量函数（任一参数为 `NULL` 时返回 `NULL`，越界或定义域错误报 `TypeMismatchError`）：
