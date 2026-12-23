@@ -279,6 +279,8 @@ FROM t [alias] [, t2 ...]
   [AS OF SYSTEM TIME LSN n]        -- 事务时间轴：只读历史快照；只允许基表
   [FOR VALID_TIME AS OF '<时间>']  -- 有效时间轴：单点有效区间过滤；两轴可叠加
   [FOR VALID_TIME FROM '<起>' TO '<止>']  -- 有效时间轴：窗口读（左闭右开），多表做 sequenced 对齐
+  [FOR VALID_TIME BETWEEN '<起>' AND '<止>']  -- 有效时间轴：闭区间窗口读
+  [FOR ALL VALID_TIME]            -- 有效时间轴：不过滤，读全部有效时间历史
   [INNER | LEFT | RIGHT | FULL | CROSS] JOIN t2 ON cond
 WHERE cond
 GROUP BY expr [, expr...]        -- 列引用或任意标量表达式，同形表达式可直接用于 SELECT
@@ -326,6 +328,15 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 链上每一对区间相交，等价于 sequenced 语义要求的公共交非空，避免"两行各自
 在窗口内有效、彼此却从未同时有效"的伪匹配；多表链要求整条链两两相交。
 这仍是普通谓词 + `Filter` 路径，不改动执行器、索引识别器与页格式。
+
+SQL:2011 的另两种读法也已补齐：`FOR VALID_TIME BETWEEN '<起点>' AND '<终点>'`
+把查询窗口扩成闭区间 `[起点, 终点]`，相交条件相应为
+`valid_from <= 终点 AND valid_to > 起点`（允许两端相等）；`FOR ALL VALID_TIME`
+不生成有效时间谓词，读全部有效时间历史。每个数据源最多给出一个有效时间子句
+（`AS OF` / `FROM ... TO` / `BETWEEN ... AND` / `FOR ALL` 四选一），重复给出
+明确报错；不同数据源可各自选不同读法，且与 `FOR SYSTEM_TIME AS OF` 正交叠加。
+与 Stratum 在 SELECT 侧拒绝同一查询出现两个 `FOR VALID_TIME` 的做法相比，
+LumenDB 的子句紧贴数据源、列引用带表限定，因此多表 JOIN 各表可用不同窗口。
 
 集合运算：
 

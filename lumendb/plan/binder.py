@@ -1426,6 +1426,9 @@ class Binder:
         ``FOR VALID_TIME FROM t1 TO t2`` 把行的 ``[valid_from, valid_to)``
         与查询窗口 ``[t1, t2)`` 求交，非空条件为
         ``valid_from < t2 AND valid_to > t1``；与 ``AS OF`` 互斥。
+        ``FOR VALID_TIME BETWEEN t1 AND t2`` 的查询窗口为闭区间 ``[t1, t2]``，
+        非空条件为 ``valid_from <= t2 AND valid_to > t1``；``FOR ALL VALID_TIME``
+        不生成谓词（读全部有效时间历史）。
 
         需要与 ``valid_from`` / ``valid_to`` 两个 BIGINT 列配合使用（存 epoch
         微秒）；列不存在时由 compile 抛 ColumnNotFoundError。
@@ -1463,16 +1466,21 @@ class Binder:
             elif start is not None:
                 low = parse_time_literal(str(start), context="FOR VALID_TIME FROM")
                 high = parse_time_literal(str(end), context="FOR VALID_TIME TO")
-                if low >= high:
+                between = getattr(ref, "valid_time_between", False)
+                if low > high or (not between and low == high):
                     raise NotSupportedError(
-                        "FOR VALID_TIME FROM 的起点必须早于 TO 的终点",
+                        "FOR VALID_TIME FROM 的起点必须早于 TO 的终点"
+                        if not between
+                        else "FOR VALID_TIME BETWEEN 的起点不能晚于终点",
                         detail=f"起点 {low} >= 终点 {high}",
-                        hint="有效时间窗口是左闭右开 [起点, 终点)，不能倒置或为空",
+                        hint="有效时间窗口是左闭右开 [起点, 终点)，不能倒置或为空"
+                        if not between
+                        else "BETWEEN 是闭区间 [起点, 终点]，允许两端相等",
                     )
                 qualifier = ref.effective_name
                 result.append(
                     BinaryOp(
-                        op="<",
+                        op="<=" if between else "<",
                         left=ColumnRef(table=qualifier, name="valid_from"),
                         right=Literal(high),
                     )

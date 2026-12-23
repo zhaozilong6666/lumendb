@@ -1466,6 +1466,15 @@ AS OF` 只能把每张表各自裁到同一时刻，连接时会把"各自在窗
 `tests/unit/test_sequenced_valid_time.py`，其中含常量扰动差分用例，以朴素
 三向交参照逐行比对随机数据与随机窗口。
 
+2026-12-23 继续按 SQL:2011 的 SELECT 侧时态读法补齐语法面：`FOR VALID_TIME
+BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND valid_to > 起点`）
+与 `FOR ALL VALID_TIME`（无有效时间过滤），并限制每个数据源最多一个有效时间子句；
+不同数据源仍可各用不同读法。参照 Stratum 的 `doc/temporal-design.md`（其 SELECT 侧
+覆盖 `AS OF` / `BETWEEN` / `FROM ... TO` / `ALL`，但因 rewriter 发出无限定列名而
+拒绝同一查询出现两个 `FOR VALID_TIME`）；LumenDB 的限定名 per-table 子句组合能力
+更强。新增 `tests/unit/test_sequenced_valid_time.py` 中闭区间边界、退化点窗、
+`FOR ALL` 全历史、重复子句与 BETWEEN 错误路径用例。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

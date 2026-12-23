@@ -375,6 +375,9 @@ class TableRef:
     #: 连接上追加 pairwise 重叠对齐，使结果满足 sequenced 语义。
     valid_time_from: Optional[str] = None
     valid_time_to: Optional[str] = None
+    #: ``FOR VALID_TIME BETWEEN '<起>' AND '<止>'`` 用闭区间 [起, 止]；
+    #: 与 FROM ... TO 的左闭右开 [起, 止) 在绑定阶段走不同的上界比较。
+    valid_time_between: bool = False
     joins: list[Join] = field(default_factory=list)
     #: FROM 里的派生表 ``(SELECT ...) AS alias``；普通表为 None。
     query: Optional[Union[Select, CompoundSelect, Query]] = None

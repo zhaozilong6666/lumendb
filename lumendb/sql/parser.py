@@ -1685,10 +1685,12 @@ class Parser:
             alias = self._parse_ident("别名")
         elif self._cur.kind == "ident" and not (
             # ``FOR SYSTEM_TIME AS OF`` / ``FOR VALID_TIME AS OF`` 的 FOR 都
-            # 不是别名；同理 FK 侧的 FOR 也不会被当别名（这里只关心时间子句）。
+            # 不是别名；``FOR ALL VALID_TIME`` 同理（这里只关心时间子句）。
             self._cur.value.upper() == "FOR"
             and (
-                self._peek_word("SYSTEM_TIME") or self._peek_word("VALID_TIME")
+                self._peek_word("SYSTEM_TIME")
+                or self._peek_word("VALID_TIME")
+                or self._peek_word("ALL")
             )
         ):
             alias = self._advance().value
@@ -1714,6 +1716,7 @@ class Parser:
         """
         # 循环解析：SYSTEM TIME 与 VALID_TIME 两个子句可同时出现、顺序任意。
         # 别名只在没有更多时间子句时解析，避免把 ``AS OF`` 的 AS 当别名前缀。
+        vt_seen = False
         while True:
             if self._cur.is_keyword("AS") and self._peek_word("OF"):
                 self._advance()  # AS
@@ -1734,12 +1737,34 @@ class Parser:
             elif (
                 self._cur.kind == "ident"
                 and self._cur.value.upper() == "FOR"
+                and self._peek_word("ALL")
+            ):
+                if vt_seen:
+                    raise NotSupportedError(
+                        "同一个数据源不能给出多个 FOR VALID_TIME 子句",
+                        hint="每个数据源只保留一种有效时间读法",
+                    )
+                vt_seen = True
+                self._advance()  # FOR
+                self._expect_word("ALL")
+                self._expect_word("VALID_TIME")
+            elif (
+                self._cur.kind == "ident"
+                and self._cur.value.upper() == "FOR"
                 and self._peek_word("VALID_TIME")
             ):
+                if vt_seen:
+                    raise NotSupportedError(
+                        "同一个数据源不能给出多个 FOR VALID_TIME 子句",
+                        hint="每个数据源只保留一种有效时间读法",
+                    )
+                vt_seen = True
                 self._advance()  # FOR
                 self._advance()  # VALID_TIME
                 if self._match_kw("FROM"):
                     self._parse_valid_time_window(ref)
+                elif self._match_kw("BETWEEN"):
+                    self._parse_valid_time_between(ref)
                 else:
                     self._expect_word("AS")
                     self._expect_word("OF")
@@ -1783,6 +1808,27 @@ class Parser:
         end = self._advance().value
         ref.valid_time_from = start
         ref.valid_time_to = end
+
+    def _parse_valid_time_between(self, ref: TableRef) -> None:
+        """``FOR VALID_TIME BETWEEN '<起>' AND '<止>'``：闭区间 [起, 止]。"""
+        if self._cur.kind != "string":
+            raise NotSupportedError(
+                "FOR VALID_TIME BETWEEN 只支持时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
+            )
+        start = self._advance().value
+        self._expect_kw("AND")
+        if self._cur.kind != "string":
+            raise NotSupportedError(
+                "FOR VALID_TIME BETWEEN ... AND 只支持时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
+            )
+        end = self._advance().value
+        ref.valid_time_from = start
+        ref.valid_time_to = end
+        ref.valid_time_between = True
 
     def _parse_as_of_target(self, ref: TableRef) -> None:
         if self._match_word("LSN"):

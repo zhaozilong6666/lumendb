@@ -164,7 +164,7 @@ def test_valid_time_window_errors(tmp_path):
     try:
         with pytest.raises(NotSupportedError, match="起点必须早于"):
             db.execute(f"SELECT * FROM a {_window(5_000_000, 5_000_000)}")
-        with pytest.raises(NotSupportedError, match="不能同时给出"):
+        with pytest.raises(NotSupportedError, match="不能同时给出|多个 FOR VALID_TIME"):
             db.execute(
                 f"SELECT * FROM a FOR VALID_TIME AS OF '{_ts(2_000_000)}' "
                 f"{_window(0, 10_000_000)}"
@@ -222,5 +222,93 @@ def test_sequenced_join_differential_random(tmp_path):
                 and alo < bhi and blo < ahi
             )
             assert actual == expected
+    finally:
+        db.close()
+
+
+def _between(low: int, high: int) -> str:
+    return f"FOR VALID_TIME BETWEEN '{_ts(low)}' AND '{_ts(high)}'"
+
+
+def test_valid_time_between_closed_upper_bound(tmp_path):
+    db = _setup(tmp_path)
+    try:
+        # [1.0s, 2.0s] 闭区间：a1 的 valid_to=2.0s 仍在窗口内，与 FROM..TO 相反。
+        rows = db.execute(
+            f"SELECT va FROM a {_between(1_000_000, 2_000_000)} ORDER BY va"
+        )[0].rows
+        assert rows == [("a1",), ("a3",)]
+        # 窗口 [2.0s, 2.0s]：a1 的 valid_from=2.0s 不在窗口内（行本身左闭右开），
+        # a3 覆盖 2.0s，故只剩 a3。
+        assert db.execute(
+            f"SELECT va FROM a {_between(2_000_000, 2_000_000)}"
+        )[0].rows == [("a3",)]
+        # 闭区间 BETWEEN 允许起点等于终点；a3 覆盖 9.0s，仍命中。
+        assert db.execute(
+            f"SELECT va FROM a {_between(9_000_000, 9_000_000)}"
+        )[0].rows == [("a3",)]
+    finally:
+        db.close()
+
+
+def test_valid_time_between_sequenced_join(tmp_path):
+    db = _setup(tmp_path)
+    try:
+        q = (
+            f"SELECT a.va, b.vb FROM a {_between(0, 10_000_000)} "
+            f"JOIN b {_between(0, 10_000_000)} ON a.id = b.id "
+            "ORDER BY a.va, b.vb"
+        )
+        assert db.execute(q)[0].rows == [("a1", "b1"), ("a3", "b3")]
+        # 每表可用不同读法：a 用 BETWEEN，b 用 FROM..TO。
+        q2 = (
+            f"SELECT a.va, b.vb FROM a {_between(0, 10_000_000)} "
+            f"JOIN b {_window(0, 10_000_000)} ON a.id = b.id "
+            "ORDER BY a.va, b.vb"
+        )
+        assert db.execute(q2)[0].rows == [("a1", "b1"), ("a3", "b3")]
+    finally:
+        db.close()
+
+
+def test_valid_time_all_reads_full_history(tmp_path):
+    db = _setup(tmp_path)
+    try:
+        assert db.execute(
+            "SELECT va FROM a FOR ALL VALID_TIME ORDER BY va"
+        )[0].rows == [("a1",), ("a2",), ("a3",)]
+        assert db.execute(
+            "SELECT a.va, b.vb FROM a FOR ALL VALID_TIME "
+            "JOIN b FOR ALL VALID_TIME ON a.id = b.id ORDER BY a.va, b.vb"
+        )[0].rows == [
+            ("a1", "b1"),
+            ("a1", "b2"),
+            ("a2", "b1"),
+            ("a2", "b2"),
+            ("a3", "b3"),
+        ]
+    finally:
+        db.close()
+
+
+def test_valid_time_duplicate_and_between_errors(tmp_path):
+    db = _setup(tmp_path)
+    try:
+        for bad in (
+            "SELECT * FROM a FOR VALID_TIME AS OF '2026-01-01' "
+            "FOR ALL VALID_TIME",
+            "SELECT * FROM a FOR ALL VALID_TIME "
+            f"{_between(0, 10_000_000)}",
+            f"SELECT * FROM a {_window(0, 10_000_000)} "
+            f"{_between(0, 10_000_000)}",
+        ):
+            with pytest.raises(NotSupportedError, match="多个 FOR VALID_TIME"):
+                db.execute(bad)
+        with pytest.raises(NotSupportedError, match="起点不能晚于终点"):
+            db.execute(f"SELECT * FROM a {_between(5_000_000, 4_000_000)}")
+        with pytest.raises(NotSupportedError, match="只支持时间字面量"):
+            db.execute(
+                "SELECT * FROM a FOR VALID_TIME BETWEEN '2026-01-01' AND id"
+            )
     finally:
         db.close()
