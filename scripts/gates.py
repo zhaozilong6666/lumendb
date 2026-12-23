@@ -69,12 +69,15 @@ FAST_PATTERNS = (
 #: （分区仍完备），参照求值比不出（它测的是谓词求值，不是计划）。NoREC 把谓词
 #: 从 WHERE 挪进聚合函数，剥夺优化器下手的机会；CODDTest 用等值算术表达式替换
 #: 字面量，让同一条谓词落到不同计划上。详见 tests/unit/test_norec_codd_oracle.py。
+#: 第六个判据是固定种子的随机查询差分（600 组 WHERE × ORDER BY/DISTINCT/
+#: GROUP BY/LIMIT 对照 Python 参照模型），详见 tests/unit/test_query_fuzz_oracle.py。
 ORACLE_TESTS = (
     "tests/unit/test_tlp_oracle.py",
     "tests/unit/test_three_valued_model.py",
     "tests/unit/test_order_correctness_diff.py",
     "tests/unit/test_index_correctness_diff.py",
     "tests/unit/test_norec_codd_oracle.py",
+    "tests/unit/test_query_fuzz_oracle.py",
 )
 
 

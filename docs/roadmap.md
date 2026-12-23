@@ -1509,6 +1509,12 @@ BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND
 Binder 对模式正则加 `re.IGNORECASE`，且显式禁止 `ILIKE` 走大小写敏感的
 `LIKE` 前缀范围索引；新增 `tests/unit/test_ilike.py`。
 
+同日把随机查询差分 fuzz 固化为常设门禁：`tests/unit/test_query_fuzz_oracle.py`
+用固定种子生成 600 组 WHERE（三值逻辑、OR/IN/LIKE/BETWEEN、NULL）×
+ORDER BY / DISTINCT / GROUP BY / LIMIT 查询，对照 Python 参照模型逐项
+比对内容与排序键；加入 `scripts/gates.py` 的 `ORACLE_TESTS`，所有档位
+必跑，约 1 秒。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。
