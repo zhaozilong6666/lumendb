@@ -1129,6 +1129,10 @@ class Binder:
             ) else 1
             if len(expr.args) != nargs:
                 raise TypeMismatchError(f"{kind} 需要且只需要 {nargs} 个参数")
+            if nargs == 2 and expr.distinct:
+                # 累积器只对第一个参数去重，双参数聚合的 DISTINCT 语义
+                # 需要对 (y, x) 成对去重，直接拒绝避免静默错结果。
+                raise NotSupportedError(f"{kind} 不支持 DISTINCT")
             # Stratum 语法：PERCENTILE_CONT(fraction, column)（分位在前）；
             # CORR(y, x)、APPROX_QUANTILE(column, fraction)（数值在前）。
             if kind in ("PERCENTILE_CONT", "PERCENTILE_DISC"):

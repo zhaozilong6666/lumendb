@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from lumendb.engine.database import Database
-from lumendb.errors import TypeMismatchError
+from lumendb.errors import NotSupportedError, TypeMismatchError
 
 
 @pytest.fixture
@@ -64,3 +64,13 @@ def test_approx_quantile_rejects_bad_fraction(db):
         db.execute_one("SELECT APPROX_QUANTILE(x, 2) FROM t")
     with pytest.raises(TypeMismatchError):
         db.execute_one("SELECT CORR(y, 'bad') FROM t")
+
+
+def test_two_arg_stat_aggregates_reject_distinct(db):
+    _setup(db)
+    with pytest.raises(NotSupportedError):
+        db.execute_one("SELECT CORR(DISTINCT y, x) FROM t")
+    with pytest.raises(NotSupportedError):
+        db.execute_one("SELECT APPROX_QUANTILE(DISTINCT x, 0.5) FROM t")
+    with pytest.raises(NotSupportedError):
+        db.execute_one("SELECT PERCENTILE_CONT(DISTINCT 0.5, x) FROM t")

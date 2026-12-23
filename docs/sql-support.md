@@ -395,8 +395,9 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 `STDDEV` / `STDDEV_SAMP` / `STDDEV_POP`（对应标准差，Welford 在线算法）、
 `MEDIAN`（连续插值中位数）、`PERCENTILE_CONT(p, x)`（R-7 线性插值分位）与
 `PERCENTILE_DISC(p, x)`（离散分位）。分位参数 `p` 在前、数值列在后，须为 0 到 1 的数值；
-`NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
-`GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
+`NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。单参数统计聚合支持 `DISTINCT`，
+双参数统计聚合（`PERCENTILE_*` / `CORR` / `APPROX_QUANTILE`）不支持 `DISTINCT`；
+所有统计聚合都支持 `GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
 
 另有 `CORR(y, x)`（Welford 在线协方差计算的 Pearson 相关系数，样本不足或方差为 0 返回 `NULL`）
 与 `APPROX_QUANTILE(x, p)`（数值列在前、分位在后；当前用精确的 R-7 分位实现，误差为 0）。
