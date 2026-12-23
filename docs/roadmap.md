@@ -1505,6 +1505,10 @@ BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND
 `tests/unit/test_scalar_functions.py`（正常值、NULL 传播、19 条参数错误
 路径、40 组随机数据的朴素参照差分）。
 
+同日再补 `ILIKE` / `NOT ILIKE`：词法/语法/AST 增加 `case_insensitive` 标志，
+Binder 对模式正则加 `re.IGNORECASE`，且显式禁止 `ILIKE` 走大小写敏感的
+`LIKE` 前缀范围索引；新增 `tests/unit/test_ilike.py`。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

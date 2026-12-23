@@ -1949,7 +1949,7 @@ class Parser:
 
             negated = False
             if tok.is_keyword("NOT") and self._tokens[self._i + 1].is_keyword(
-                "IN", "LIKE", "BETWEEN"
+                "IN", "LIKE", "ILIKE", "BETWEEN"
             ):
                 self._advance()
                 negated = True
@@ -1978,19 +1978,24 @@ class Parser:
                 left = Between(left, low, high, negated=negated)
                 continue
 
-            if tok.is_keyword("LIKE"):
+            if tok.is_keyword("LIKE", "ILIKE"):
+                case_insensitive = tok.is_keyword("ILIKE")
                 self._advance()
                 pattern = self._parse_additive()
                 escape = None
                 if self._match_kw("ESCAPE"):
                     escape = self._parse_additive()
                 left = Like(
-                    left, pattern, negated=negated, escape=escape
+                    left,
+                    pattern,
+                    negated=negated,
+                    escape=escape,
+                    case_insensitive=case_insensitive,
                 )
                 continue
 
             if tok.is_keyword("NOT"):
-                raise self._error("NOT 之后期望 IN / LIKE / BETWEEN")
+                raise self._error("NOT 之后期望 IN / LIKE / ILIKE / BETWEEN")
             return left
 
     def _parse_additive(self):

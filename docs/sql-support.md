@@ -398,7 +398,7 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 `NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
 `GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
 
-表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、标量函数与 Allen 区间谓词。
+表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE` / `ILIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义；`ILIKE` 大小写不敏感）、`CAST(x AS type)`、括号、标量函数与 Allen 区间谓词。
 
 标量函数（任一参数为 `NULL` 时返回 `NULL`，越界或定义域错误报 `TypeMismatchError`）：
 
@@ -426,6 +426,9 @@ Allen 区间谓词统一取 4 个数值参数 `(a_from, a_to, b_from, b_to)`，�
 `LIKE ... ESCAPE 'c'` 用单个字符作为转义符，可把 `%`、`_` 或转义符本身当作普通
 字符匹配；转义符为空、长度不是 1，或模式以转义符结尾时会明确报错。没有 `ESCAPE`
 时保持原行为，`\` 不是默认转义符。
+
+`ILIKE` / `NOT ILIKE` 是大小写不敏感版本，同样支持 `ESCAPE`。因大小写不敏感，
+即使列上有索引也不走 `LIKE` 前缀范围扫描，始终由 Filter 复核。
 
 条件表达式（两种形式都支持）：
 

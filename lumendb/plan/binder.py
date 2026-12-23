@@ -843,7 +843,8 @@ class Binder:
             rx = cache.get(key)
             if rx is None:
                 rx = re.compile(
-                    _like_to_regex(pattern, escape), re.DOTALL
+                    _like_to_regex(pattern, escape),
+                    re.DOTALL | (re.IGNORECASE if expr.case_insensitive else 0),
                 )
                 if len(cache) < 256:
                     cache[key] = rx
@@ -2712,7 +2713,7 @@ class Binder:
         """
         if not isinstance(scan, Scan) or not isinstance(where, Like):
             return None
-        if where.negated or where.escape is not None:
+        if where.negated or where.escape is not None or where.case_insensitive:
             return None
         if not isinstance(where.operand, ColumnRef) or not isinstance(
             where.pattern, Literal
