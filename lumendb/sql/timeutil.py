@@ -40,3 +40,19 @@ def parse_time_literal(text: str, *, context: str = "AS OF") -> int:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return int(parsed.timestamp() * 1_000_000)
+
+
+# Stratum 的 START_OF_TIME / END_OF_TIME 哨兵：有效时间轴用 int64 边界表示
+# 无界历史， Allen 区间谓词（< / >）和半开窗相交无需特判。
+START_OF_TIME = -(1 << 63)
+END_OF_TIME = (1 << 63) - 1
+
+
+def parse_valid_time_bound(text: str, *, context: str) -> int:
+    """有效时间边界：ISO-8601 字面量或 START_OF_TIME / END_OF_TIME 哨兵。"""
+    raw = text.strip().upper()
+    if raw == "START_OF_TIME":
+        return START_OF_TIME
+    if raw == "END_OF_TIME":
+        return END_OF_TIME
+    return parse_time_literal(text, context=context)

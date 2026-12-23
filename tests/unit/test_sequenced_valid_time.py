@@ -312,3 +312,51 @@ def test_valid_time_duplicate_and_between_errors(tmp_path):
             )
     finally:
         db.close()
+
+
+def test_valid_time_unbounded_sentinels(tmp_path):
+    """START_OF_TIME / END_OF_TIME 表示有效时间轴的无界端（Stratum 哨兵）。"""
+    db = _setup(tmp_path)
+    try:
+        # 全历史窗口与 FOR ALL VALID_TIME 等价。
+        q = (
+            "SELECT va FROM a "
+            "FOR VALID_TIME FROM START_OF_TIME TO END_OF_TIME ORDER BY va"
+        )
+        assert db.execute(q)[0].rows == [("a1",), ("a2",), ("a3",)]
+        assert db.execute(
+            "SELECT va FROM a FOR ALL VALID_TIME ORDER BY va"
+        )[0].rows == [("a1",), ("a2",), ("a3",)]
+        # 只抬下界 / 只压上界：哨兵无需特判，仍走同一组相交谓词。
+        assert db.execute(
+            f"SELECT va FROM a FOR VALID_TIME FROM START_OF_TIME TO '{_ts(2_000_000)}' "
+            "ORDER BY va"
+        )[0].rows == [("a1",), ("a3",)]
+        assert db.execute(
+            f"SELECT va FROM a FOR VALID_TIME FROM '{_ts(8_000_000)}' TO END_OF_TIME "
+            "ORDER BY va"
+        )[0].rows == [("a2",), ("a3",)]
+        # 带引号的哨兵字符串与裸标识符等价；BETWEEN 闭区间同样接受哨兵。
+        assert db.execute(
+            "SELECT va FROM a "
+            "FOR VALID_TIME BETWEEN 'START_OF_TIME' AND 'END_OF_TIME' ORDER BY va"
+        )[0].rows == [("a1",), ("a2",), ("a3",)]
+    finally:
+        db.close()
+
+
+def test_valid_time_sentinel_in_sequenced_join(tmp_path):
+    db = _setup(tmp_path)
+    try:
+        q = (
+            "SELECT a.va, b.vb FROM a "
+            "FOR VALID_TIME FROM START_OF_TIME TO END_OF_TIME "
+            "JOIN b FOR ALL VALID_TIME ON a.id = b.id "
+            "ORDER BY a.va, b.vb"
+        )
+        assert db.execute(q)[0].rows == [
+            ("a1", "b1"), ("a1", "b2"), ("a2", "b1"),
+            ("a2", "b2"), ("a3", "b3"),
+        ]
+    finally:
+        db.close()

@@ -312,8 +312,9 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 两个 `BIGINT` 列（存 epoch 微秒）；列不存在时报 `ColumnNotFoundError`。有效时间谓词由
 普通 `Filter` 节点执行，因此可与 `WHERE` / `JOIN` / 别名自由叠加，也支持与
 `AS OF SYSTEM TIME` 组成双轴查询（两子句顺序任意，各自生效）。时间字面量规则与事务时间
-一致（UTC 解释、允许 `Z` / `+08:00` / 小数秒），但有效时间没有 LSN 概念，目标只接受
-字符串字面量。它本质是普通行过滤谓词（而非历史读），所以在 `INSERT ... SELECT` 和
+一致（UTC 解释、允许 `Z` / `+08:00` / 小数秒），但有效时间没有 LSN 概念，目标接受
+字符串字面量或 `START_OF_TIME` / `END_OF_TIME` 无界哨兵（可带引号）。
+它本质是普通行过滤谓词（而非历史读），所以在 `INSERT ... SELECT` 和
 显式事务里也像等价的 `WHERE` 条件一样正常生效，不受事务时间那套"只读 / 单 LSN /
 显式事务禁用"的限制。
 
@@ -337,6 +338,10 @@ SQL:2011 的另两种读法也已补齐：`FOR VALID_TIME BETWEEN '<起点>' AND
 明确报错；不同数据源可各自选不同读法，且与 `FOR SYSTEM_TIME AS OF` 正交叠加。
 与 Stratum 在 SELECT 侧拒绝同一查询出现两个 `FOR VALID_TIME` 的做法相比，
 LumenDB 的子句紧贴数据源、列引用带表限定，因此多表 JOIN 各表可用不同窗口。
+窗口端点还可写 `START_OF_TIME` / `END_OF_TIME`（对齐 Stratum 的 `Long/MIN_VALUE`
+与 `Long/MAX_VALUE`）：分别编译成 int64 最小 / 最大微秒值，表示无界历史起点与
+终点，无需特判即可与有限端点混用，例如
+`FOR VALID_TIME FROM START_OF_TIME TO '2026-02-01'`。
 
 集合运算：
 

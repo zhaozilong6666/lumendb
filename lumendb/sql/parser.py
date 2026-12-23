@@ -1780,52 +1780,48 @@ class Parser:
 
     def _parse_valid_time_target(self, ref: TableRef) -> None:
         """``FOR VALID_TIME AS OF`` 只接受时间字面量（有效时间没有 LSN 概念）。"""
-        if self._cur.kind == "string":
-            ref.valid_time_as_of = self._advance().value
-        else:
-            raise NotSupportedError(
-                "FOR VALID_TIME AS OF 只支持时间字面量",
-                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
-                hint="写成 FOR VALID_TIME AS OF '2026-01-01 00:00:00'",
-            )
+        ref.valid_time_as_of = self._parse_valid_time_literal(
+            "FOR VALID_TIME AS OF", "写成 FOR VALID_TIME AS OF '2026-01-01 00:00:00'"
+        )
+
+    def _parse_valid_time_literal(self, clause: str, hint: str) -> str:
+        """时间字面量或 START_OF_TIME / END_OF_TIME 哨兵（可带引号）。"""
+        if self._cur.kind == "string" or (
+            self._cur.kind == "ident"
+            and self._cur.value.upper() in ("START_OF_TIME", "END_OF_TIME")
+        ):
+            return self._advance().value.upper()
+        raise NotSupportedError(
+            f"{clause} 只支持时间字面量或 START_OF_TIME / END_OF_TIME",
+            detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+            hint=hint,
+        )
 
     def _parse_valid_time_window(self, ref: TableRef) -> None:
         """``FOR VALID_TIME FROM '<起>' TO '<止>'``：有效时间窗口（左闭右开）。"""
-        if self._cur.kind != "string":
-            raise NotSupportedError(
-                "FOR VALID_TIME FROM 只支持时间字面量",
-                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
-                hint="写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
-            )
-        start = self._advance().value
+        start = self._parse_valid_time_literal(
+            "FOR VALID_TIME FROM",
+            "写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
+        )
         self._expect_kw("TO")
-        if self._cur.kind != "string":
-            raise NotSupportedError(
-                "FOR VALID_TIME FROM ... TO 只支持时间字面量",
-                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
-                hint="写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
-            )
-        end = self._advance().value
+        end = self._parse_valid_time_literal(
+            "FOR VALID_TIME FROM ... TO",
+            "写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
+        )
         ref.valid_time_from = start
         ref.valid_time_to = end
 
     def _parse_valid_time_between(self, ref: TableRef) -> None:
         """``FOR VALID_TIME BETWEEN '<起>' AND '<止>'``：闭区间 [起, 止]。"""
-        if self._cur.kind != "string":
-            raise NotSupportedError(
-                "FOR VALID_TIME BETWEEN 只支持时间字面量",
-                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
-                hint="写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
-            )
-        start = self._advance().value
+        start = self._parse_valid_time_literal(
+            "FOR VALID_TIME BETWEEN",
+            "写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
+        )
         self._expect_kw("AND")
-        if self._cur.kind != "string":
-            raise NotSupportedError(
-                "FOR VALID_TIME BETWEEN ... AND 只支持时间字面量",
-                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
-                hint="写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
-            )
-        end = self._advance().value
+        end = self._parse_valid_time_literal(
+            "FOR VALID_TIME BETWEEN ... AND",
+            "写成 FOR VALID_TIME BETWEEN '2026-01-01' AND '2026-02-01'",
+        )
         ref.valid_time_from = start
         ref.valid_time_to = end
         ref.valid_time_between = True

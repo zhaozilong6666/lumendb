@@ -57,7 +57,7 @@ from ..sql.ast import (
 )
 from ..sql.lexer import Token
 from ..sql.parser import Parser
-from ..sql.timeutil import parse_time_literal
+from ..sql.timeutil import parse_time_literal, parse_valid_time_bound
 from .cost import (
     EQ_SELECTIVITY,
     OTHER_SELECTIVITY,
@@ -1445,7 +1445,7 @@ class Binder:
                     hint="只保留一种有效时间读法",
                 )
             if literal is not None:
-                target = parse_time_literal(
+                target = parse_valid_time_bound(
                     str(literal), context="FOR VALID_TIME AS OF"
                 )
                 qualifier = ref.effective_name
@@ -1464,8 +1464,8 @@ class Binder:
                     )
                 )
             elif start is not None:
-                low = parse_time_literal(str(start), context="FOR VALID_TIME FROM")
-                high = parse_time_literal(str(end), context="FOR VALID_TIME TO")
+                low = parse_valid_time_bound(str(start), context="FOR VALID_TIME FROM")
+                high = parse_valid_time_bound(str(end), context="FOR VALID_TIME TO")
                 between = getattr(ref, "valid_time_between", False)
                 if low > high or (not between and low == high):
                     raise NotSupportedError(
