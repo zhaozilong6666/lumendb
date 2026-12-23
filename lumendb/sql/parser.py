@@ -1654,8 +1654,9 @@ class Parser:
         Optional[str],
         Optional[Select | CompoundSelect | Query],
         Optional[list[str]],
+        Optional[str],
     ]:
-        """解析一个 FROM 数据源：普通表或 ``(SELECT ...) AS alias``。"""
+        """解析一个 FROM 数据源：普通表、``(SELECT ...) AS alias`` 或 ``read_csv('path')``。"""
         if self._match_punct("lparen"):
             if self._cur.is_keyword("WITH"):
                 query = self._parse_with()
@@ -1674,7 +1675,35 @@ class Parser:
             if alias is None:
                 raise self._error("FROM 里的子查询必须提供别名")
             aliases = self._parse_column_aliases()
-            return alias, alias, query, aliases
+            return alias, alias, query, aliases, None
+
+        if (
+            self._cur.kind == "ident"
+            and self._cur.value.upper() == "READ_CSV"
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].is_punct("lparen")
+        ):
+            self._advance()
+            self._expect_punct("lparen", "(")
+            if self._cur.kind != "string":
+                raise self._error("read_csv 只接受字符串字面量路径")
+            csv_path = self._advance().value
+            self._expect_punct("rparen", ")")
+            alias = "read_csv"
+            if self._cur.is_keyword("AS") and not self._peek_word("OF"):
+                self._advance()
+                alias = self._parse_ident("别名")
+            elif self._cur.kind == "ident" and not (
+                self._cur.value.upper() == "FOR"
+                and (
+                    self._peek_word("SYSTEM_TIME")
+                    or self._peek_word("VALID_TIME")
+                    or self._peek_word("ALL")
+                )
+            ):
+                alias = self._advance().value
+            aliases = self._parse_column_aliases() if alias != "read_csv" else None
+            return alias, alias, None, aliases, csv_path
 
         name = self._parse_ident("表名")
         alias = None
@@ -1695,7 +1724,7 @@ class Parser:
         ):
             alias = self._advance().value
         aliases = self._parse_column_aliases() if alias is not None else None
-        return name, alias, None, aliases
+        return name, alias, None, aliases, None
 
     def _parse_column_aliases(self) -> Optional[list[str]]:
         if not self._match_punct("lparen"):
@@ -1842,12 +1871,13 @@ class Parser:
             )
 
     def _parse_table_ref(self) -> TableRef:
-        name, alias, query, column_aliases = self._parse_relation()
+        name, alias, query, column_aliases, csv_path = self._parse_relation()
         ref = TableRef(
             name=name,
             alias=alias,
             query=query,
             column_aliases=column_aliases,
+            csv_path=csv_path,
         )
         self._parse_as_of_clause(ref)
 
@@ -1877,7 +1907,7 @@ class Parser:
                 cross = True
             if kind is None:
                 return ref
-            right_name, right_alias, right_query, right_aliases = (
+            right_name, right_alias, right_query, right_aliases, right_csv = (
                 self._parse_relation()
             )
             right = TableRef(
@@ -1885,6 +1915,7 @@ class Parser:
                 alias=right_alias,
                 query=right_query,
                 column_aliases=right_aliases,
+                csv_path=right_csv,
             )
             self._parse_as_of_clause(right)
             on = None

@@ -1521,6 +1521,11 @@ ORDER BY / DISTINCT / GROUP BY / LIMIT 查询，对照 Python 参照模型逐项
 月末夹日与 `EXTRACT(field FROM ts)` / `EXTRACT(field, ts)` 两种语法；
 `parser.py` 增补 EXTRACT 专用语法，新增 `tests/unit/test_date_functions.py`。
 
+同日再补 Stratum Supported SQL Subset 中的 `FROM read_csv('file.csv')` 表函数：
+`lumendb/plan/csvsource.py` 按表头推断 INT/FLOAT/TEXT 并把空单元格映射为
+NULL；`TableRef` 增加 `csv_path`，绑定阶段生成 `Values` 节点，因此 WHERE /
+GROUP BY / JOIN / 别名等全部复用既有路径；新增 `tests/unit/test_read_csv.py`。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

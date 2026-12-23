@@ -366,6 +366,8 @@ class Join:
 class TableRef:
     name: str
     alias: Optional[str] = None
+    #: ``FROM read_csv('file.csv')`` 的文件路径；与普通表名互斥。
+    csv_path: Optional[str] = None
     #: ``AS OF SYSTEM TIME LSN n`` 的目标提交点；None 表示当前读。
     as_of_lsn: Optional[int] = None
     #: ``AS OF SYSTEM TIME '<时间>'`` 的原始字面量；绑定阶段解析成 LSN。

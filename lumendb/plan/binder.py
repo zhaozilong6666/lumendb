@@ -101,6 +101,7 @@ from .nodes import (
     WindowPass,
 )
 from .nodes import Values
+from .csvsource import load_csv
 
 #: 统计聚合：对齐 Stratum ``src/stratum/sql.clj`` 的 ``agg-functions``。
 #: ``PERCENTILE_CONT`` / ``PERCENTILE_DISC`` 取 (fraction, column) 两个参数。
@@ -3627,6 +3628,22 @@ class Binder:
                     hint="把 AS OF 移到派生表内部的 FROM 基表上",
                 )
             node, schema = self._bind_derived(ref)
+        elif getattr(ref, "csv_path", None) is not None:
+            if as_of_lsn is not None:
+                raise NotSupportedError(
+                    "AS OF SYSTEM TIME 只能直接作用于基表",
+                    detail="read_csv 是外部文件数据源，没有版本历史",
+                    hint="把 AS OF 移到查询内的基表上",
+                )
+            cols, rows = load_csv(ref.csv_path)
+            effective = (ref.alias or ref.name).lower()
+            schema = Schema(
+                [SchemaColumn(effective, name, typ) for name, typ in cols]
+            )
+            node = Values(
+                rows=rows,
+                columns=[OutputColumn(name, typ) for name, typ in cols],
+            )
         else:
             node, schema, _cols = self._source_for(
                 ref.name, ref.alias, as_of_lsn
