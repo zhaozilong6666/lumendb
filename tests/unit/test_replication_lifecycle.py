@@ -169,6 +169,34 @@ class TestMonitorStateMachine:
             server.stop()
             primary.close()
 
+    def test_higher_term_step_down_returns_to_following_with_watchdog(self, tmp_path):
+        """选举失利降级后要能重新竞选，不能永久停在 needs_attention。"""
+        primary, server, replica = _replica_ready(tmp_path)
+        node = _single_node(tmp_path)
+        monitor = ReplicationMonitor(
+            replica,
+            server.host,
+            server.port,
+            quorum=node,
+            election_timeout=0.3,
+            poll_interval=0.05,
+        )
+        try:
+            assert monitor.poll() in ("healthy", "rebuilt")
+            assert monitor._promote() is True
+            replica.step_down("观察到更高任期 2")
+            assert monitor.promoted is False
+            assert monitor.state is MonitorState.FOLLOWING
+            assert node._watchdog_thread is not None
+            assert node._watchdog_thread.is_alive()
+            assert monitor.poll() != "needs_attention"
+        finally:
+            monitor.stop()
+            replica.close()
+            node.stop()
+            server.stop()
+            primary.close()
+
     def test_promote_failure_marks_needs_attention(self, tmp_path):
         primary, server, replica = _replica_ready(tmp_path)
 

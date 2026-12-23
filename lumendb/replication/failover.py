@@ -354,8 +354,9 @@ class ReplicationMonitor:
     def _on_leader_lost(self) -> None:
         """leader 心跳超时：只有仍在跟随状态才发起竞选。
 
-        PROMOTING（竞选进行中）不重复触发；_promote 失败会落到
-        NEEDS_ATTENTION，也不再自动重试，留给人工介入。
+        PROMOTING（竞选进行中）不重复触发；选票类失败回到 FOLLOWING
+        后由看门狗在下一个选举周期重试，存储/围栏类失败才落到
+        NEEDS_ATTENTION 等待人工介入。
         """
         if self.state is MonitorState.FOLLOWING:
             self._promote()
@@ -396,11 +397,20 @@ class ReplicationMonitor:
         self.replica.step_down(f"观察到更高任期 {term}")
 
     def _handle_step_down(self, reason: str) -> None:
-        """Replica 被降级时把状态扣回 needs_attention，而不是继续报 promoted。"""
+        """Replica 被降级时同步状态机，而不是继续报 promoted。
+
+        因观察到更高任期/失去选票而降级属于选举失利：回到 FOLLOWING
+        并重启选举看门狗，让无人值守的双候选能继续收敛出唯一主库；
+        租约丢失或存储/围栏故障仍落到 NEEDS_ATTENTION 等人工介入。
+        """
         self.demotions += 1
         self.promoted = False
-        self.state = MonitorState.NEEDS_ATTENTION
         self.last_error = f"stepped down: {reason}"
+        if "更高任期" in reason or "higher term" in reason:
+            self.state = MonitorState.FOLLOWING
+            self._start_election_watchdog()
+        else:
+            self.state = MonitorState.NEEDS_ATTENTION
 
 
 __all__ = ["ReplicationMonitor"]
