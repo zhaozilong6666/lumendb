@@ -1414,14 +1414,18 @@ class Binder:
             )
         return fns, cols
 
-    def _valid_time_predicates(self, from_) -> list[Expr]:
-        """把 FROM 里的 ``FOR VALID_TIME AS OF`` 编译成半开区间谓词。
+    def _valid_time_predicates(self, from_, *, recurse: bool = True) -> list[Expr]:
+        """把 FROM 里的 ``FOR VALID_TIME`` 子句编译成半开区间相交谓词。
 
         有效时间是一组普通谓词（``valid_from <= t AND valid_to > t``，区间
         左闭右开），与事务时间 ``AS OF SYSTEM TIME`` 正交：后者走版本链决定
         "读哪个提交版本"，前者只是在选定版本上按行的有效区间再过滤一次，
         不改变版本可见性。谓词交给现有 compile / Filter 路径执行，执行器与
         页格式都不需要为新语法改动一行。
+
+        ``FOR VALID_TIME FROM t1 TO t2`` 把行的 ``[valid_from, valid_to)``
+        与查询窗口 ``[t1, t2)`` 求交，非空条件为
+        ``valid_from < t2 AND valid_to > t1``；与 ``AS OF`` 互斥。
 
         需要与 ``valid_from`` / ``valid_to`` 两个 BIGINT 列配合使用（存 epoch
         微秒）；列不存在时由 compile 抛 ColumnNotFoundError。
@@ -1430,6 +1434,13 @@ class Binder:
 
         def visit(ref) -> None:
             literal = getattr(ref, "valid_time_as_of", None)
+            start = getattr(ref, "valid_time_from", None)
+            end = getattr(ref, "valid_time_to", None)
+            if literal is not None and start is not None:
+                raise NotSupportedError(
+                    "同一个数据源不能同时给出 FOR VALID_TIME AS OF 与 FROM ... TO",
+                    hint="只保留一种有效时间读法",
+                )
             if literal is not None:
                 target = parse_time_literal(
                     str(literal), context="FOR VALID_TIME AS OF"
@@ -1449,28 +1460,157 @@ class Binder:
                         right=Literal(target),
                     )
                 )
-            for join in getattr(ref, "joins", ()) or ():
-                visit(join.table)
+            elif start is not None:
+                low = parse_time_literal(str(start), context="FOR VALID_TIME FROM")
+                high = parse_time_literal(str(end), context="FOR VALID_TIME TO")
+                if low >= high:
+                    raise NotSupportedError(
+                        "FOR VALID_TIME FROM 的起点必须早于 TO 的终点",
+                        detail=f"起点 {low} >= 终点 {high}",
+                        hint="有效时间窗口是左闭右开 [起点, 终点)，不能倒置或为空",
+                    )
+                qualifier = ref.effective_name
+                result.append(
+                    BinaryOp(
+                        op="<",
+                        left=ColumnRef(table=qualifier, name="valid_from"),
+                        right=Literal(high),
+                    )
+                )
+                result.append(
+                    BinaryOp(
+                        op=">",
+                        left=ColumnRef(table=qualifier, name="valid_to"),
+                        right=Literal(low),
+                    )
+                )
+            if recurse:
+                for join in getattr(ref, "joins", ()) or ():
+                    visit(join.table)
 
         for ref in from_:
             visit(ref)
         return result
 
-    def _with_valid_time(self, from_, where) -> Optional[Expr]:
-        """把有效时间谓词 AND 到 WHERE 上；没有该子句时原样返回。"""
-        preds = self._valid_time_predicates(from_)
-        if not preds:
+    @staticmethod
+    def _has_valid_time(ref) -> bool:
+        return (
+            getattr(ref, "valid_time_as_of", None) is not None
+            or getattr(ref, "valid_time_from", None) is not None
+        )
+
+    def _valid_time_alignment(
+        self, left_qualifier: str, right_qualifier: str
+    ) -> Expr:
+        """两表有效区间的重叠条件 ``a.valid_from < b.valid_to AND b.valid_from < a.valid_to``。
+
+        对左闭右开区间，一维区间族两两相交等价于公共交非空（Helly 性质），
+        所以「各表与查询窗口相交」+「相邻两表区间相交」等价于 sequenced
+        连接要求的三向交 ``[a.from, a.to) ∩ [b.from, b.to) ∩ [t1, t2) ≠ ∅``。
+        按普通合取谓词交给 compile / Filter，外连接放进 ON 而非 WHERE，
+        不改动执行器、索引识别器与页格式。
+        """
+        return BinaryOp(
+            op="AND",
+            left=BinaryOp(
+                op="<",
+                left=ColumnRef(table=left_qualifier, name="valid_from"),
+                right=ColumnRef(table=right_qualifier, name="valid_to"),
+            ),
+            right=BinaryOp(
+                op="<",
+                left=ColumnRef(table=right_qualifier, name="valid_from"),
+                right=ColumnRef(table=left_qualifier, name="valid_to"),
+            ),
+        )
+
+    def _align_valid_time_joins(self, from_, where) -> Optional[Expr]:
+        """给带有效时间子句的多表连接补 pairwise 区间对齐条件。
+
+        显式 JOIN 链写进 ``join.on``（LEFT/RIGHT/FULL 的 ON 语义与 WHERE 不同，
+        放在 WHERE 会把未匹配左行滤掉、把外连接变成内连接）；逗号连接都是
+        INNER，追加到 WHERE 即可，现有下推与 DP 顺序选择能直接消费。
+        """
+        paired: list[Expr] = []
+
+        def visit(ref) -> None:
+            left_vt = self._has_valid_time(ref)
+            left_qs = [ref.effective_name] if left_vt else []
+            for join in getattr(ref, "joins", ()) or ():
+                right_vt = self._has_valid_time(join.table)
+                if left_qs and right_vt and not getattr(join, "_vt_aligned", False):
+                    # 一维区间族的 Helly 性质要求整个链上的每一对都相交，
+                    # 仅靠相邻对无法排除 (a1, b1, c) 这类首尾不交的组合。
+                    align: Optional[Expr] = None
+                    for left_q in left_qs:
+                        pair = self._valid_time_alignment(
+                            left_q, join.table.effective_name
+                        )
+                        align = (
+                            pair if align is None
+                            else BinaryOp(op="AND", left=align, right=pair)
+                        )
+                    join.on = (
+                        align
+                        if join.on is None
+                        else BinaryOp(op="AND", left=join.on, right=align)
+                    )
+                    join._vt_aligned = True
+                if right_vt:
+                    left_qs.append(join.table.effective_name)
+
+        for ref in from_:
+            visit(ref)
+
+        for i, left in enumerate(from_):
+            if not self._has_valid_time(left):
+                continue
+            for right in from_[i + 1 :]:
+                if self._has_valid_time(right):
+                    paired.append(
+                        self._valid_time_alignment(
+                            left.effective_name, right.effective_name
+                        )
+                    )
+        if not paired:
             return where
-        combined: Optional[Expr] = None
-        for pred in preds:
+        combined = where
+        for expr in paired:
             combined = (
-                pred
-                if combined is None
-                else BinaryOp(op="AND", left=combined, right=pred)
+                expr if combined is None else BinaryOp(op="AND", left=combined, right=expr)
             )
-        if where is None:
-            return combined
-        return BinaryOp(op="AND", left=where, right=combined)
+        return combined
+
+    def _apply_valid_time(self, ref, node: PlanNode, schema: Schema) -> PlanNode:
+        """把该数据源的有效时间子句编译成紧贴扫描的 Filter。
+
+        ``FOR VALID_TIME`` 修饰单张表（等价于把它包成时间过滤后的派生表）。
+        若 AND 到全局 WHERE，LEFT JOIN 中右表全 NULL 的未匹配行会被滤掉，
+        悄悄把外连接变成内连接；紧贴扫描则先筛出有效行，再由 JOIN 的 ON
+        决定匹配，两种连接语义都正确。
+        """
+        preds = self._valid_time_predicates([ref], recurse=False)
+        if not preds:
+            return node
+        combined = preds[0]
+        for pred in preds[1:]:
+            combined = BinaryOp(op="AND", left=combined, right=pred)
+        fn, _ = self.compile(combined, schema, allow_agg=False)
+        result = Filter(
+            child=node,
+            predicate=fn,
+            columns=node.columns,
+            estimated=filter_estimate(
+                self._node_estimate(node),
+                self._predicate_selectivity(combined),
+            ),
+        )
+        # 单表查询的索引识别器要求直接看到 Scan；记下原始谓词，绑定
+        # SELECT 时把索引节点作为其下层、再把这层有效时间 Filter 覆回去。
+        result._vt_predicate = combined
+        if getattr(ref, "as_of_time", None) is not None:
+            result.as_of_time = str(ref.as_of_time)
+        return result
 
     def bind_select(self, select) -> tuple[PlanNode, list[OutputColumn]]:
         """绑定一个 SELECT，并为其 WINDOW 子句建立作用域。
@@ -1538,27 +1678,35 @@ class Binder:
             return self._bind_compound(select)
         self.reset_aggregates()
 
-        effective_where = self._with_valid_time(select.from_, select.where)
+        effective_where = self._align_valid_time_joins(select.from_, select.where)
         node, schema = self._bind_from(select.from_, effective_where)
+
+        vt_filter = (
+            node
+            if isinstance(node, Filter)
+            and getattr(node, "_vt_predicate", None) is not None
+            else None
+        )
+        base_node = vt_filter.child if vt_filter is not None else node
 
         if (
             select.where is not None
             and len(select.from_) == 1
             and not select.from_[0].joins
         ):
-            lookup = self._try_index_lookup(select.where, schema, node)
+            lookup = self._try_index_lookup(select.where, schema, base_node)
             if lookup is None:
-                lookup = self._try_index_in(select.where, schema, node)
+                lookup = self._try_index_in(select.where, schema, base_node)
             if lookup is None:
-                lookup = self._try_composite_lookup(select.where, schema, node)
+                lookup = self._try_composite_lookup(select.where, schema, base_node)
 
             range_node = None
             if lookup is None:
-                range_node = self._try_index_range(select.where, schema, node)
+                range_node = self._try_index_range(select.where, schema, base_node)
                 if range_node is None:
-                    range_node = self._try_composite_range(select.where, schema, node)
+                    range_node = self._try_composite_range(select.where, schema, base_node)
                 if range_node is None:
-                    range_node = self._try_index_like(select.where, schema, node)
+                    range_node = self._try_index_like(select.where, schema, base_node)
 
             # lookup / range 家族命中后都保留残余 Filter：索引节点只承诺
             # 「不漏行的超集」，残余谓词（类型强制、NULL 三值逻辑、索引未
@@ -1569,7 +1717,7 @@ class Binder:
             child = (
                 lookup
                 if lookup is not None
-                else range_node if range_node is not None else node
+                else range_node if range_node is not None else base_node
             )
             # 索引节点已应用 WHERE 里它能表达的谓词；Filter 只做复核，
             # 不能再把同一谓词的选择率乘一遍。
@@ -1592,18 +1740,32 @@ class Binder:
                     ),
                 ),
             )
+            if vt_filter is not None:
+                node = Filter(
+                    child=node,
+                    predicate=vt_filter.predicate,
+                    columns=node.columns,
+                    estimated=self._node_estimate(node),
+                )
         elif effective_where is not None:
             with self._windows_disallowed():
                 predicate, _ = self.compile(effective_where, schema, allow_agg=False)
             node = Filter(
-                child=node,
+                child=base_node,
                 predicate=predicate,
                 columns=node.columns,
                 estimated=filter_estimate(
-                    self._node_estimate(node),
+                    self._node_estimate(base_node),
                     self._predicate_selectivity(effective_where, schema),
                 ),
             )
+            if vt_filter is not None:
+                node = Filter(
+                    child=node,
+                    predicate=vt_filter.predicate,
+                    columns=node.columns,
+                    estimated=self._node_estimate(node),
+                )
 
         has_agg = (
             bool(select.group_by)
@@ -3304,9 +3466,12 @@ class Binder:
             node, schema, _cols = self._source_for(
                 ref.name, ref.alias, as_of_lsn
             )
+        node = self._apply_valid_time(ref, node, schema)
         # 目标时刻只是给人看的诊断信息，挂在计划节点上供 EXPLAIN 展示；
         # 执行用的是已经解析好的 LSN，二者不会分叉。
-        if getattr(ref, "as_of_time", None) is not None:
+        if getattr(ref, "as_of_time", None) is not None and not isinstance(
+            node, Filter
+        ):
             node.as_of_time = str(ref.as_of_time)
         return self._apply_column_aliases(ref, node, schema)
 

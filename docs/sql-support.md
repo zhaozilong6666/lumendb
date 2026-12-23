@@ -277,7 +277,8 @@ DELETE 在**旧行**上求值。绑定阶段就会检查列是否存在，因此
 SELECT [DISTINCT] expr [AS alias], ...
 FROM t [alias] [, t2 ...]
   [AS OF SYSTEM TIME LSN n]        -- 事务时间轴：只读历史快照；只允许基表
-  [FOR VALID_TIME AS OF '<时间>']  -- 有效时间轴：行级有效区间过滤；两轴可叠加
+  [FOR VALID_TIME AS OF '<时间>']  -- 有效时间轴：单点有效区间过滤；两轴可叠加
+  [FOR VALID_TIME FROM '<起>' TO '<止>']  -- 有效时间轴：窗口读（左闭右开），多表做 sequenced 对齐
   [INNER | LEFT | RIGHT | FULL | CROSS] JOIN t2 ON cond
 WHERE cond
 GROUP BY expr [, expr...]        -- 列引用或任意标量表达式，同形表达式可直接用于 SELECT
@@ -313,6 +314,18 @@ FETCH {FIRST|NEXT} {n | ROW} {ROW|ROWS} {ONLY | WITH TIES}
 字符串字面量。它本质是普通行过滤谓词（而非历史读），所以在 `INSERT ... SELECT` 和
 显式事务里也像等价的 `WHERE` 条件一样正常生效，不受事务时间那套"只读 / 单 LSN /
 显式事务禁用"的限制。
+
+`FOR VALID_TIME FROM '<起点>' TO '<终点>'` 把查询有效时间扩成左闭右开窗口
+`[起点, 终点)`：行的 `[valid_from, valid_to)` 与之相交（即
+`valid_from < 终点 AND valid_to > 起点`）才入选；起点必须早于终点，与
+`FOR VALID_TIME AS OF` 互斥。它紧贴数据源生成 `Filter`（语义等价于把该表包成
+时间过滤后的派生表），因此 `LEFT JOIN` 右表无匹配时左行仍会保留。
+当连接两侧都带有效时间子句时，绑定阶段追加 pairwise 重叠条件
+`a.valid_from < b.valid_to AND b.valid_from < a.valid_to`：显式 `JOIN` 放进 `ON`、
+逗号连接放进 `WHERE`。依据一维区间的 Helly 性质，各表与查询窗口相交加上
+链上每一对区间相交，等价于 sequenced 语义要求的公共交非空，避免"两行各自
+在窗口内有效、彼此却从未同时有效"的伪匹配；多表链要求整条链两两相交。
+这仍是普通谓词 + `Filter` 路径，不改动执行器、索引识别器与页格式。
 
 集合运算：
 

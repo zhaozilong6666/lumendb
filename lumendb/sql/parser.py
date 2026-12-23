@@ -1738,9 +1738,12 @@ class Parser:
             ):
                 self._advance()  # FOR
                 self._advance()  # VALID_TIME
-                self._expect_word("AS")
-                self._expect_word("OF")
-                self._parse_valid_time_target(ref)
+                if self._match_kw("FROM"):
+                    self._parse_valid_time_window(ref)
+                else:
+                    self._expect_word("AS")
+                    self._expect_word("OF")
+                    self._parse_valid_time_target(ref)
             else:
                 break
         # 允许 ``... AS OF SYSTEM TIME LSN 7 AS t1`` 这种后置别名；别名
@@ -1760,6 +1763,26 @@ class Parser:
                 detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
                 hint="写成 FOR VALID_TIME AS OF '2026-01-01 00:00:00'",
             )
+
+    def _parse_valid_time_window(self, ref: TableRef) -> None:
+        """``FOR VALID_TIME FROM '<起>' TO '<止>'``：有效时间窗口（左闭右开）。"""
+        if self._cur.kind != "string":
+            raise NotSupportedError(
+                "FOR VALID_TIME FROM 只支持时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
+            )
+        start = self._advance().value
+        self._expect_kw("TO")
+        if self._cur.kind != "string":
+            raise NotSupportedError(
+                "FOR VALID_TIME FROM ... TO 只支持时间字面量",
+                detail=f"当前记号为 {self._cur.kind} {self._cur.value!r}",
+                hint="写成 FOR VALID_TIME FROM '2026-01-01' TO '2026-02-01'",
+            )
+        end = self._advance().value
+        ref.valid_time_from = start
+        ref.valid_time_to = end
 
     def _parse_as_of_target(self, ref: TableRef) -> None:
         if self._match_word("LSN"):

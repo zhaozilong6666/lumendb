@@ -1451,6 +1451,21 @@ parser 把 SYSTEM TIME / VALID_TIME 两个子句收进同一次循环解析，�
 多窗口并存、聚合窗口、同趟合并、未定义/循环/间接循环/重复定义四种错误路径、
 子查询作用域隔离）。
 
+2026-12-23 对齐时态数据库文献，补上有效时间窗口读与 sequenced 连接对齐：
+`FOR VALID_TIME FROM '<起点>' TO '<终点>'`（左闭右开），并把此前只覆盖单表
+过滤的有效时间轴扩展到多表。文献锚点：Dignös / Böhlen / Gamper「Temporal
+alignment」(SIGMOD 2012) 的 snapshot reducibility 与 timestamp propagation、
+Hu et al.「Computing Complex Temporal Join Queries Efficiently」(SIGMOD 2022)
+的多表有效区间相交，以及 SQL:2011 的 PERIOD 区间语义。此前 `FOR VALID_TIME
+AS OF` 只能把每张表各自裁到同一时刻，连接时会把"各自在窗口内有效、彼此
+从未同时有效"的行配成一对（例如 `a[1,2)` 与 `b[4,5)` 同落在 `[0,10)` 窗内）。
+做法：窗口条件紧贴数据源生成 `Filter`（修复有效时间谓词写在 WHERE 时把
+`LEFT JOIN` 未匹配行滤掉的隐患），并在两侧都带有效时间子句时由绑定阶段
+补 pairwise 重叠谓词——显式 JOIN 进 `ON`、逗号连接进 `WHERE`，用一维区间
+的 Helly 性质保证整条连接链的有效区间公共交非空。新增
+`tests/unit/test_sequenced_valid_time.py`，其中含常量扰动差分用例，以朴素
+三向交参照逐行比对随机数据与随机窗口。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

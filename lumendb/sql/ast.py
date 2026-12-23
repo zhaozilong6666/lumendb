@@ -370,6 +370,11 @@ class TableRef:
     #: 一个普通谓词（按行的 valid_from/valid_to 过滤），不影响版本可见性。
     #: 绑定阶段解析成微秒并编译成 Filter。
     valid_time_as_of: Optional[str] = None
+    #: ``FOR VALID_TIME FROM '<起点>' TO '<终点>'`` 的有效时间窗口（左闭右开）。
+    #: 与 ``valid_time_as_of`` 互斥；绑定阶段编译成区间相交谓词，并在多表
+    #: 连接上追加 pairwise 重叠对齐，使结果满足 sequenced 语义。
+    valid_time_from: Optional[str] = None
+    valid_time_to: Optional[str] = None
     joins: list[Join] = field(default_factory=list)
     #: FROM 里的派生表 ``(SELECT ...) AS alias``；普通表为 None。
     query: Optional[Union[Select, CompoundSelect, Query]] = None
