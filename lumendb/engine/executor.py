@@ -6402,14 +6402,56 @@ def _window_values(
     if kind == "FIRST_VALUE":
         if not members:
             return []
+        if window_pass.frame is not None:
+            values = []
+            for i in range(count):
+                lo, hi = _frame_span(window_pass.frame, i, count)
+                values.append(
+                    call.arg_fn(EvalContext(rows[members[lo]])) if lo < hi else None
+                )
+            return values
         first = call.arg_fn(EvalContext(rows[members[0]]))
         return [first] * count
     if kind == "LAST_VALUE":
         if not members:
             return []
+        if window_pass.frame is not None:
+            values = []
+            for i in range(count):
+                lo, hi = _frame_span(window_pass.frame, i, count)
+                values.append(
+                    call.arg_fn(EvalContext(rows[members[hi - 1]])) if lo < hi else None
+                )
+            return values
         last = call.arg_fn(EvalContext(rows[members[-1]]))
         return [last] * count
     return _window_aggregate_values(rows, members, call, window_pass)
+
+
+def _frame_span(frame: tuple[str, int, str, int], position: int, count: int) -> tuple[int, int]:
+    """显式 ROWS 帧在 ``position`` 处的半开区间 [lo, hi)（相对 members）。"""
+    start_kind, start_n, end_kind, end_n = frame
+    if start_kind == "unbounded_preceding":
+        lo = 0
+    elif start_kind == "preceding":
+        lo = max(0, position - start_n)
+    elif start_kind == "current":
+        lo = position
+    elif start_kind == "following":
+        lo = position + start_n
+    else:
+        lo = position
+    if end_kind == "unbounded_following":
+        hi = count
+    elif end_kind == "preceding":
+        hi = max(0, position - end_n + 1)
+    elif end_kind == "current":
+        hi = position + 1
+    elif end_kind == "following":
+        hi = position + end_n + 1
+    else:
+        hi = position
+    return lo, max(lo, min(count, hi))
 
 
 def _ranking_values(rows, members, call, window_pass, *, dense: bool) -> list[Any]:
@@ -6469,6 +6511,19 @@ def _window_aggregate_values(rows, members, call, window_pass) -> list[Any]:
         AggSpec(call.kind, call.arg_fn, call.distinct, call.result_type)
     )
     values: list[Any] = []
+
+    if window_pass.frame is not None:
+        # 显式 ROWS 帧：每行按自己的帧切片重新累加，帧为空时给出空累加器结果。
+        frame = window_pass.frame
+        for position, row_index in enumerate(members):
+            lo, hi = _frame_span(frame, position, len(members))
+            row_acc = _Accumulator(
+                AggSpec(call.kind, call.arg_fn, call.distinct, call.result_type)
+            )
+            for member in members[lo:hi]:
+                row_acc.update(EvalContext(rows[member]))
+            values.append(row_acc.result())
+        return values
 
     if not window_pass.order_specs:
         # 无 ORDER BY：整个分区是一个并列组。

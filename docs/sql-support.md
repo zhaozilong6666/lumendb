@@ -480,7 +480,11 @@ FROM t
 子句的多个调用共享一趟计算。窗口调用只能出现在 SELECT 列表与最外层
 `ORDER BY`；`WHERE` / `GROUP BY` / `HAVING`、窗口自身的参数与 `PARTITION BY`
 /`ORDER BY` 内部、以及聚合的参数里都不允许（报"窗口函数不能出现在这里"）。
-帧子句（`ROWS` / `RANGE BETWEEN ...`）尚未实现，按 SQL 默认帧
+显式行帧 `ROWS <bound>` 或 `ROWS BETWEEN <bound> AND <bound>` 已支持，
+`<bound>` 为 `UNBOUNDED PRECEDING` / `UNBOUNDED FOLLOWING` / `CURRENT ROW` /
+`<n> PRECEDING` / `<n> FOLLOWING`；聚合窗口与 `FIRST_VALUE` / `LAST_VALUE`
+按帧切片求值，空帧返回 `NULL`（`COUNT` 为 0），排序与导航函数忽略帧。
+`RANGE` 显式帧尚未实现，按 SQL 默认帧
 `RANGE UNBOUNDED PRECEDING TO CURRENT ROW` 求值：没有 `ORDER BY` 时整段
 互为并列（`COUNT(*) OVER ()` 每行都是总行数），有 `ORDER BY` 时并列行看到
 同一个累计值。`RANK` 并列跳号、`DENSE_RANK` 不跳；`NTILE(n)` 把每段按尽可能

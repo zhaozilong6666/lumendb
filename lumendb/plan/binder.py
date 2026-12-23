@@ -990,7 +990,11 @@ class Binder:
                 fn, _ = self.compile(item.expr, schema, allow_agg=False)
                 order_specs.append((fn, item.descending, item.nulls_first))
         self._window_passes.append(
-            WindowPass(partition_fns=partition_fns, order_specs=order_specs)
+            WindowPass(
+                partition_fns=partition_fns,
+                order_specs=order_specs,
+                frame=_parse_window_frame(spec.frame),
+            )
         )
         index = len(self._window_passes) - 1
         self._window_pass_keys[key] = index
@@ -4446,6 +4450,29 @@ __all__ = [
     "AGGREGATE_FUNCTIONS",
     "WINDOW_FUNCTIONS",
 ]
+
+
+def _parse_window_frame(text: Optional[str]) -> Optional[tuple[str, int, str, int]]:
+    """把 parser 规范化的 ``ROWS BETWEEN <a> AND <b>`` 拆成边界元组。"""
+    if text is None:
+        return None
+    parts = text.removeprefix("ROWS BETWEEN ").split(" AND ")
+    if len(parts) != 2:
+        raise NotSupportedError(f"不支持的窗口帧: {text}")
+    bounds = []
+    for part in parts:
+        words = part.split()
+        if words[:2] == ["UNBOUNDED", "PRECEDING"]:
+            bounds.append(("unbounded_preceding", 0))
+        elif words[:2] == ["UNBOUNDED", "FOLLOWING"]:
+            bounds.append(("unbounded_following", 0))
+        elif words[:2] == ["CURRENT", "ROW"]:
+            bounds.append(("current", 0))
+        elif len(words) == 2 and words[0].isdigit() and words[1] in ("PRECEDING", "FOLLOWING"):
+            bounds.append((words[1].lower(), int(words[0])))
+        else:
+            raise NotSupportedError(f"不支持的窗口帧: {text}")
+    return (bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
 
 
 def _describe_window_call(call: WindowCall) -> str:

@@ -575,6 +575,8 @@ class WindowPass:
     order_specs: list[tuple[EvalFn, bool, Optional[bool]]] = field(
         default_factory=list
     )
+    #: 显式 ROWS 帧：(start_kind, start_n, end_kind, end_n)；None 表示默认帧。
+    frame: Optional[tuple[str, int, str, int]] = None
     calls: list[WindowCall] = field(default_factory=list)
 
 

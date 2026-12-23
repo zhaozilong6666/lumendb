@@ -2190,9 +2190,12 @@ class Parser:
         if tok.kind == "ident" or (
             tok.kind == "keyword"
             and tok.keyword not in RESERVED
-            and not tok.is_keyword("PARTITION", "ORDER", "ROWS", "RANGE")
+            and not tok.is_keyword("PARTITION", "ORDER", "ROWS")
         ):
-            ref = self._parse_ident("窗口名").lower()
+            if tok.kind == "ident" and tok.value.upper() in ("ROWS", "RANGE"):
+                pass  # 帧关键字，不是继承的窗口名
+            else:
+                ref = self._parse_ident("窗口名").lower()
         partition_by: list = []
         if self._match_kw("PARTITION"):
             if not self._match_kw("BY"):
@@ -2207,16 +2210,82 @@ class Parser:
             order_by.append(self._parse_order_item())
             while self._match_punct("comma"):
                 order_by.append(self._parse_order_item())
-        if self._cur.is_keyword("ROWS") or self._cur.is_keyword("RANGE"):
+        frame = self._parse_window_frame() if self._cur.value.upper() == "ROWS" else None
+        if self._match_word("RANGE"):
             raise NotSupportedError(
-                "窗口帧子句（ROWS/RANGE BETWEEN ...）尚未实现",
-                hint="默认帧是 RANGE UNBOUNDED PRECEDING TO CURRENT ROW",
+                "RANGE 窗口帧子句尚未实现",
+                hint="目前支持 ROWS BETWEEN ... 显式帧；默认帧为 RANGE UNBOUNDED PRECEDING TO CURRENT ROW",
             )
         return WindowSpec(
             partition_by=tuple(partition_by),
             order_by=tuple(order_by),
+            frame=frame,
             ref=ref,
         )
+
+    def _parse_window_frame(self) -> str:
+        """解析 ``ROWS <bound>`` 或 ``ROWS BETWEEN <bound> AND <bound>``。
+
+        返回规范化后的帧原文，绑定器再把它解析成执行期用的边界元组。
+        """
+        if not self._match_word("ROWS"):
+            raise self._error("期望 ROWS")
+        if self._match_word("BETWEEN"):
+            start = self._parse_frame_bound()
+            if not self._match_word("AND"):
+                raise self._error("ROWS BETWEEN <bound> 之后期望 AND")
+            end = self._parse_frame_bound()
+        else:
+            start = self._parse_frame_bound()
+            end = ("current", 0)
+        def frame_order(bound: tuple[str, int]) -> tuple[int, int]:
+            kind, n = bound
+            if kind == "unbounded_preceding":
+                return (0, 0)
+            if kind == "preceding":
+                return (1, -n)
+            if kind == "current":
+                return (2, 0)
+            if kind == "following":
+                return (3, n)
+            return (4, 0)
+
+        if frame_order(start) > frame_order(end):
+            raise self._error("窗口帧起点不能晚于终点")
+        return f"ROWS BETWEEN {self._frame_bound_sql(start)} AND {self._frame_bound_sql(end)}"
+
+    def _parse_frame_bound(self) -> tuple[str, int]:
+        if self._match_word("UNBOUNDED"):
+            if self._match_word("PRECEDING"):
+                return ("unbounded_preceding", 0)
+            if self._match_word("FOLLOWING"):
+                return ("unbounded_following", 0)
+            raise self._error("UNBOUNDED 之后期望 PRECEDING 或 FOLLOWING")
+        if self._match_word("CURRENT"):
+            if not self._match_word("ROW"):
+                raise self._error("CURRENT 之后期望 ROW")
+            return ("current", 0)
+        tok = self._cur
+        if tok.kind != "int":
+            raise self._error("窗口帧边界期望整数、CURRENT ROW 或 UNBOUNDED")
+        n = int(tok.value)
+        self._advance()
+        if self._match_word("PRECEDING"):
+            return ("preceding", n)
+        if self._match_word("FOLLOWING"):
+            return ("following", n)
+        raise self._error("帧边界整数之后期望 PRECEDING 或 FOLLOWING")
+
+    @staticmethod
+    def _frame_bound_sql(bound: tuple[str, int]) -> str:
+        kind, n = bound
+        if kind == "unbounded_preceding":
+            return "UNBOUNDED PRECEDING"
+        if kind == "unbounded_following":
+            return "UNBOUNDED FOLLOWING"
+        if kind == "current":
+            return "CURRENT ROW"
+        return f"{n} {kind.upper()}"
 
     def _parse_ident(self, what: str) -> str:
         tok = self._cur
