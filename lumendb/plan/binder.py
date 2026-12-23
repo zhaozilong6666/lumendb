@@ -107,6 +107,7 @@ STAT_AGGREGATES = frozenset({
     "STDDEV", "STDDEV_SAMP", "STDDEV_POP",
     "VARIANCE", "VAR_SAMP", "VAR_POP",
     "MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC",
+    "CORR", "APPROX_QUANTILE",
 })
 
 AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"}) | STAT_AGGREGATES
@@ -351,6 +352,7 @@ class _Accumulator:
     __slots__ = (
         "spec", "count", "total", "best", "seen",
         "mean", "m2", "values", "fraction",
+        "mean_y", "m2y", "cxy",
     )
 
     def __init__(self, spec: AggSpec) -> None:
@@ -363,6 +365,9 @@ class _Accumulator:
         self.m2 = 0.0
         self.values: list[float] = []
         self.fraction: Any = None
+        self.mean_y = 0.0
+        self.m2y = 0.0
+        self.cxy = 0.0
 
     def update(self, ctx: EvalContext) -> None:
         if self.spec.filter is not None and not self.spec.filter(ctx):
@@ -382,7 +387,19 @@ class _Accumulator:
             self.seen.add(value)
         if kind in STAT_AGGREGATES:
             v = float(value)
-            if kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC"):
+            if kind == "CORR":
+                # Welford 在线协方差：Pearson 相关系数 = cxy / sqrt(m2 * m2y)。
+                x = v
+                y = float(self.spec.extra(ctx))
+                self.count += 1
+                dx = x - self.mean
+                dy = y - self.mean_y
+                self.mean += dx / self.count
+                self.mean_y += dy / self.count
+                self.m2 += dx * (x - self.mean)
+                self.m2y += dy * (y - self.mean_y)
+                self.cxy += dx * (y - self.mean_y)
+            elif kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC", "APPROX_QUANTILE"):
                 self.values.append(v)
                 if self.spec.extra is not None:
                     self.fraction = self.spec.extra(ctx)
@@ -422,7 +439,12 @@ class _Accumulator:
                 return None
             var = self.m2 / (self.count - 1 if sample else self.count)
             return math.sqrt(var) if kind.startswith("STDDEV") else var
-        if kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC"):
+        if kind == "CORR":
+            if self.count < 2:
+                return None
+            denom = math.sqrt(self.m2 * self.m2y)
+            return None if denom == 0 else self.cxy / denom
+        if kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC", "APPROX_QUANTILE"):
             if not self.values:
                 return None
             p = 0.5 if kind == "MEDIAN" else self.fraction
@@ -889,7 +911,8 @@ class Binder:
             raise NotSupportedError(
                 f"函数 {name} 尚未实现",
                 hint="支持 COUNT/SUM/AVG/MIN/MAX/STDDEV/VARIANCE/MEDIAN/PERCENTILE_CONT/"
-                "PERCENTILE_DISC/LENGTH/UPPER/LOWER/ABS/COALESCE 及 Allen 区间谓词",
+                "PERCENTILE_DISC/CORR/APPROX_QUANTILE/LENGTH/UPPER/LOWER/ABS/COALESCE "
+                "及 Allen 区间谓词",
             )
         return build(args)
 
@@ -1101,26 +1124,48 @@ class Binder:
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
             return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT), filter=filter_fn)
         if kind in STAT_AGGREGATES:
-            nargs = 2 if kind in ("PERCENTILE_CONT", "PERCENTILE_DISC") else 1
+            nargs = 2 if kind in (
+                "PERCENTILE_CONT", "PERCENTILE_DISC", "CORR", "APPROX_QUANTILE"
+            ) else 1
             if len(expr.args) != nargs:
                 raise TypeMismatchError(f"{kind} 需要且只需要 {nargs} 个参数")
-            # Stratum 语法：PERCENTILE_CONT(fraction, column)——第 1 个参数是分位。
-            value_expr, p_expr = (expr.args[1], expr.args[0]) if nargs == 2 else (expr.args[0], None)
+            # Stratum 语法：PERCENTILE_CONT(fraction, column)（分位在前）；
+            # CORR(y, x)、APPROX_QUANTILE(column, fraction)（数值在前）。
+            if kind in ("PERCENTILE_CONT", "PERCENTILE_DISC"):
+                value_expr, second_expr = expr.args[1], expr.args[0]
+            elif nargs == 2:
+                value_expr, second_expr = expr.args[0], expr.args[1]
+            else:
+                value_expr, second_expr = expr.args[0], None
             with self._windows_disallowed():
                 arg_fn, arg_type = self.compile(value_expr, schema, allow_agg=False)
                 extra = None
-                if p_expr is not None:
-                    extra, p_type = self.compile(p_expr, schema, allow_agg=False)
-                    if not p_type.unknown and not p_type.is_numeric:
+                if second_expr is not None:
+                    extra, second_type = self.compile(second_expr, schema, allow_agg=False)
+                    if not second_type.unknown and not second_type.is_numeric:
                         raise TypeMismatchError(
-                            f"{kind} 的分位参数需要数值",
-                            detail=f"实际类型 {p_type.sql}",
+                            f"{kind} 的第二个参数需要数值",
+                            detail=f"实际类型 {second_type.sql}",
                         )
             if not arg_type.unknown and not arg_type.is_numeric:
                 raise TypeMismatchError(
                     f"{kind} 需要数值参数",
                     detail=f"实际类型 {arg_type.sql}",
                 )
+            if kind == "APPROX_QUANTILE" and extra is not None:
+                def _check_fraction(ctx, extra=extra):
+                    p = extra(ctx)
+                    if p is not None and (
+                        isinstance(p, bool)
+                        or not isinstance(p, (int, float))
+                        or not (0.0 <= float(p) <= 1.0)
+                    ):
+                        raise TypeMismatchError(
+                            "APPROX_QUANTILE 的分位参数必须是 0 到 1 之间的数值",
+                            detail=f"实际值 {p!r}",
+                        )
+                    return p
+                extra = _check_fraction
             return AggSpec(
                 kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra, filter=filter_fn
             )

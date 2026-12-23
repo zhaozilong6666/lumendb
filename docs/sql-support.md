@@ -398,6 +398,10 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 `NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
 `GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
 
+另有 `CORR(y, x)`（Welford 在线协方差计算的 Pearson 相关系数，样本不足或方差为 0 返回 `NULL`）
+与 `APPROX_QUANTILE(x, p)`（数值列在前、分位在后；当前用精确的 R-7 分位实现，误差为 0）。
+两者同样支持 `FILTER (WHERE ...)`、`GROUP BY` 与 `HAVING`。
+
 聚合过滤：`expr FILTER (WHERE cond)` 可用于任一聚合函数（标准 SQL，Stratum 亦支持），
 仅把满足 `cond` 的行交给该聚合；`cond` 必须是布尔表达式、不能包含聚合或窗口函数，
 三值逻辑下 `NULL` / `FALSE` 均视为未通过。同一查询里的多个聚合可各带不同 `FILTER`。
