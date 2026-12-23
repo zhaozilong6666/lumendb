@@ -390,6 +390,14 @@ CTE 按书写顺序绑定：后面的 CTE 和主查询都可以引用前面的 C
 
 聚合：`COUNT(*)`、`COUNT(expr)`、`SUM`、`AVG`、`MIN`、`MAX`，参数可以是任意表达式；支持 `COUNT(DISTINCT x)` / `SUM(DISTINCT x)` / `AVG(DISTINCT x)`。
 
+统计聚合（对齐 Stratum `src/stratum/sql.clj` 的 `agg-functions`）：
+`VARIANCE` / `VAR_SAMP`（样本方差，n−1，n<2 返回 `NULL`）、`VAR_POP`（总体方差，n，n=0 返回 `NULL`）、
+`STDDEV` / `STDDEV_SAMP` / `STDDEV_POP`（对应标准差，Welford 在线算法）、
+`MEDIAN`（连续插值中位数）、`PERCENTILE_CONT(p, x)`（R-7 线性插值分位）与
+`PERCENTILE_DISC(p, x)`（离散分位）。分位参数 `p` 在前、数值列在后，须为 0 到 1 的数值；
+`NULL` 值与空组按 SQL 惯例忽略 / 返回 `NULL`。所有统计聚合都支持 `DISTINCT`、
+`GROUP BY`、`HAVING` 与标量位置，与 `FOR VALID_TIME` 可叠加。
+
 表达式：`+ - * / %`、`||`（字符串拼接，`NULL` 传染）、`= <> < <= > >=`、`AND OR NOT`、`IS NULL`、`IS [NOT] TRUE / FALSE / UNKNOWN`、`IS [NOT] DISTINCT FROM`、`IN (...)`、`BETWEEN a AND b`、`LIKE`（`%` / `_`，支持 `ESCAPE 'c'` 指定单字符转义）、`CAST(x AS type)`、括号、函数 `LENGTH` / `UPPER` / `LOWER` / `ABS` / `COALESCE` 与 Allen 区间谓词。
 
 Allen 区间谓词统一取 4 个数值参数 `(a_from, a_to, b_from, b_to)`，表示两个半开区间

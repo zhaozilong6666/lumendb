@@ -1486,6 +1486,16 @@ BETWEEN '<起点>' AND '<终点>'`（闭区间窗口，`valid_from <= 终点 AND
 与 `valid_from`/`valid_to` 联用、参数数量/类型错误路径、120 组随机区间 ×
 10 谓词的朴素参照差分）。
 
+2026-12-23 按 Stratum `src/stratum/sql.clj` 的 `agg-functions` 与
+`doc/sql-interface.md`「Statistical Aggregates」补齐 9 个统计聚合：
+`STDDEV` / `STDDEV_SAMP` / `STDDEV_POP` / `VARIANCE` / `VAR_SAMP` /
+`VAR_POP`（Welford 在线方差，样本 n−1 / 总体 n）、`MEDIAN`、
+`PERCENTILE_CONT(p, x)`（R-7 线性插值）、`PERCENTILE_DISC(p, x)`（离散分位）。
+`AggSpec` 增加可选 `extra` 承载分位参数表达式，复用现有 `_Accumulator` 与
+`GROUP BY` / `HAVING` / 标量聚合路径；新增 `tests/unit/test_stat_aggregates.py`
+（精确数值、NULL/空组/单行、GROUP BY + HAVING + DISTINCT、错误路径、
+3 组随机数据 × 10 指标的朴素参照差分）。
+
 ## 明确不做
 
 - `MATCH PARTIAL` 外键匹配：PostgreSQL 本身不支持，不实现。

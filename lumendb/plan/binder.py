@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Optional
@@ -100,7 +101,15 @@ from .nodes import (
 )
 from .nodes import Values
 
-AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
+#: 统计聚合：对齐 Stratum ``src/stratum/sql.clj`` 的 ``agg-functions``。
+#: ``PERCENTILE_CONT`` / ``PERCENTILE_DISC`` 取 (fraction, column) 两个参数。
+STAT_AGGREGATES = frozenset({
+    "STDDEV", "STDDEV_SAMP", "STDDEV_POP",
+    "VARIANCE", "VAR_SAMP", "VAR_POP",
+    "MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC",
+})
+
+AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"}) | STAT_AGGREGATES
 
 #: 不看参数的窗口函数：行号与排名。
 WINDOW_RANKING = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK"})
@@ -334,10 +343,14 @@ class AggSpec:
     arg: Optional[Callable[[EvalContext], Any]]
     distinct: bool
     result_type: TypeSpec
+    extra: Optional[Callable[[EvalContext], Any]] = None
 
 
 class _Accumulator:
-    __slots__ = ("spec", "count", "total", "best", "seen")
+    __slots__ = (
+        "spec", "count", "total", "best", "seen",
+        "mean", "m2", "values", "fraction",
+    )
 
     def __init__(self, spec: AggSpec) -> None:
         self.spec = spec
@@ -345,6 +358,10 @@ class _Accumulator:
         self.total: Any = None
         self.best: Any = None
         self.seen: set[Any] = set()
+        self.mean = 0.0
+        self.m2 = 0.0
+        self.values: list[float] = []
+        self.fraction: Any = None
 
     def update(self, ctx: EvalContext) -> None:
         kind = self.spec.kind
@@ -360,6 +377,19 @@ class _Accumulator:
             if value in self.seen:
                 return
             self.seen.add(value)
+        if kind in STAT_AGGREGATES:
+            v = float(value)
+            if kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC"):
+                self.values.append(v)
+                if self.spec.extra is not None:
+                    self.fraction = self.spec.extra(ctx)
+            else:
+                # Welford 在线算法：避免 E[X²] - E[X]² 的灾难性抵消。
+                self.count += 1
+                delta = v - self.mean
+                self.mean += delta / self.count
+                self.m2 += delta * (v - self.mean)
+            return
         if kind == "COUNT":
             self.count += 1
         elif kind == "SUM":
@@ -383,6 +413,36 @@ class _Accumulator:
             return (self.total / self.count) if self.count else None
         if kind in ("MIN", "MAX"):
             return self.best
+        if kind in ("VARIANCE", "VAR_SAMP", "STDDEV", "STDDEV_SAMP", "VAR_POP", "STDDEV_POP"):
+            sample = kind not in ("VAR_POP", "STDDEV_POP")
+            if self.count < (2 if sample else 1):
+                return None
+            var = self.m2 / (self.count - 1 if sample else self.count)
+            return math.sqrt(var) if kind.startswith("STDDEV") else var
+        if kind in ("MEDIAN", "PERCENTILE_CONT", "PERCENTILE_DISC"):
+            if not self.values:
+                return None
+            p = 0.5 if kind == "MEDIAN" else self.fraction
+            if p is None:
+                return None
+            if not isinstance(p, (int, float)) or isinstance(p, bool) or not (0.0 <= float(p) <= 1.0):
+                raise TypeMismatchError(
+                    f"{kind} 的分位参数必须是 0 到 1 之间的数值",
+                    detail=f"实际值 {p!r}",
+                )
+            p = float(p)
+            ordered = sorted(self.values)
+            n = len(ordered)
+            if kind == "PERCENTILE_DISC":
+                # SQL 标准离散分位：累积分布首次 >= p 的那个值。
+                return ordered[max(0, math.ceil(p * n) - 1)]
+            # 连续线性插值（R-7），与 Stratum ColumnOps/percentile 一致。
+            pos = p * (n - 1)
+            lo = math.floor(pos)
+            hi = math.ceil(pos)
+            if lo == hi:
+                return ordered[lo]
+            return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
         raise NotSupportedError(f"未知聚合函数 {kind}")
 
 
@@ -822,7 +882,8 @@ class Binder:
         if build is None:
             raise NotSupportedError(
                 f"函数 {name} 尚未实现",
-                hint="支持 COUNT/SUM/AVG/MIN/MAX/LENGTH/UPPER/LOWER/ABS/COALESCE 及 Allen 区间谓词",
+                hint="支持 COUNT/SUM/AVG/MIN/MAX/STDDEV/VARIANCE/MEDIAN/PERCENTILE_CONT/"
+                "PERCENTILE_DISC/LENGTH/UPPER/LOWER/ABS/COALESCE 及 Allen 区间谓词",
             )
         return build(args)
 
@@ -1024,6 +1085,28 @@ class Binder:
         kind = expr.name.upper()
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
             return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT))
+        if kind in STAT_AGGREGATES:
+            nargs = 2 if kind in ("PERCENTILE_CONT", "PERCENTILE_DISC") else 1
+            if len(expr.args) != nargs:
+                raise TypeMismatchError(f"{kind} 需要且只需要 {nargs} 个参数")
+            # Stratum 语法：PERCENTILE_CONT(fraction, column)——第 1 个参数是分位。
+            value_expr, p_expr = (expr.args[1], expr.args[0]) if nargs == 2 else (expr.args[0], None)
+            with self._windows_disallowed():
+                arg_fn, arg_type = self.compile(value_expr, schema, allow_agg=False)
+                extra = None
+                if p_expr is not None:
+                    extra, p_type = self.compile(p_expr, schema, allow_agg=False)
+                    if not p_type.unknown and not p_type.is_numeric:
+                        raise TypeMismatchError(
+                            f"{kind} 的分位参数需要数值",
+                            detail=f"实际类型 {p_type.sql}",
+                        )
+            if not arg_type.unknown and not arg_type.is_numeric:
+                raise TypeMismatchError(
+                    f"{kind} 需要数值参数",
+                    detail=f"实际类型 {arg_type.sql}",
+                )
+            return AggSpec(kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra)
         if len(expr.args) != 1:
             raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
         # 聚合的参数里不能出现窗口调用（``SUM(SUM(v) OVER ())`` 非法）：
