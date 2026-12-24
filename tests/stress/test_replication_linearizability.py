@@ -8,10 +8,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import random
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from lumendb.engine.database import Database
+from lumendb.errors import NotSupportedError
+from lumendb.replication import WALServer
+from lumendb.replication.quorum import QuorumNode
 from lumendb.replication.replica import Replica
 
 
@@ -240,4 +247,118 @@ def test_concurrent_multi_writer_history_linearizable(tmp_path):
         assert not linearizable(tampered)
     finally:
         r1.close()
+        primary.close()
+
+
+def test_partition_concurrent_campaign_fenced_history_linearizable(tmp_path):
+    """网络分区 + 两候选并发换主：多数派只选出一位新主，旧主写入被围栏拒绝。
+
+    把旧主与仲裁节点 n0 一同隔离，剩下 n1/n2 构成两票多数派；r2 与 r3
+    同时发起竞选。两个候选若同步重试会互相抬高任期、持续撞票（分票活锁），
+    生产靠选举看门狗的随机超时（``base * uniform(1.0, 1.35)``）错开，这里
+    用随机退避模拟；高任期最终覆盖低任期，共享 fence 让可写主库恰好剩一个。
+    被接受的写/读历史送进实时偏序 checker，旧主和落选者的写入均不进历史。
+    """
+    primary = Database(tmp_path / "primary", checkpoint_wal_bytes=0)
+    primary.execute_one("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+    server = None
+    nodes = []
+    replicas = []
+    try:
+        server = WALServer(primary).start()
+        nodes = [
+            QuorumNode(f"n{i}", state_path=tmp_path / f"n{i}.vote.json", timeout=0.2).start()
+            for i in range(3)
+        ]
+        peers = {n.node_id: (n.host, n.port) for n in nodes}
+        for node in nodes:
+            node.peers = {p: a for p, a in peers.items() if p != node.node_id}
+
+        r1, r2, r3 = [
+            Replica.bootstrap_from_server(
+                server.host, server.port, tmp_path / f"r{i}"
+            )
+            for i in (1, 2, 3)
+        ]
+        replicas = [r1, r2, r3]
+        fence_path = tmp_path / "fence.json"
+        h = History()
+
+        # 初始主库 r1 由 n0 投票提升，并持有共享 fence。
+        r1.promote_with_quorum(
+            nodes[0],
+            fence_path=fence_path,
+            lease_keeper_auto=False,
+            heartbeat_interval=0.05,
+        )
+        h.record("write", 1, lambda: r1.execute_one(
+            "INSERT INTO kv VALUES (1, 10) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        ), value=10)
+        assert h.record("read", 1, lambda: _read(r1.db, 1)) == 10
+        for r, node in ((r2, nodes[1]), (r3, nodes[2])):
+            r.apply_from_primary(r1.db)
+            r.attach_quorum(node)
+            assert _read(r.db, 1) == 10
+
+        # 分区：旧主的心跳与 n0 一并失联，n1/n2 仍可形成多数派。
+        assert r1._heartbeat is not None
+        r1._heartbeat.stop()
+        nodes[0].stop()
+
+        def campaign(rep, node):
+            # 并发竞选会撞票（两边各自升任期、互相拒票）；生产里由
+            # 选举看门狗的随机超时错开，这里用随机退避重试模拟同一机制。
+            time.sleep(random.uniform(0.0, 0.3))
+            for attempt in range(12):
+                try:
+                    return rep.promote_with_quorum(
+                        node,
+                        fence_path=fence_path,
+                        lease_keeper_auto=False,
+                    )
+                except NotSupportedError:
+                    time.sleep(random.uniform(0.05, 0.35) * (attempt + 1))
+            return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda pair: campaign(*pair), ((r2, nodes[1]), (r3, nodes[2]))))
+        assert all(ok is not None for ok in results), "并发候选在退避重试后均未选出任期"
+
+        # 更高任期覆盖较低任期：最终只有一位候选的写入能通过共享 fence。
+        def try_write(rep, value):
+            try:
+                rep.execute_one(
+                    f"INSERT INTO kv VALUES (1, {value}) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                )
+                h.record("write", 1, lambda: None, value=value)
+                return True
+            except NotSupportedError:
+                return False
+
+        accepted = [r for r in (r2, r3) if try_write(r, 98 if r is r2 else 20)]
+        assert len(accepted) == 1, "围栏必须让并发换主后的可写主库恰好剩一个"
+        winner = accepted[0]
+        # 旧主（分区侧）与任期被覆盖的候选都被围栏拒绝，不能污染历史。
+        with pytest.raises(NotSupportedError, match="围栏|fence|只读"):
+            r1.execute_one("INSERT INTO kv VALUES (1, 99) ON CONFLICT(k) DO UPDATE SET v = excluded.v")
+        assert h.record("read", 1, lambda: _read(winner.db, 1)) == (
+            98 if winner is r2 else 20
+        )
+        assert linearizable(h.events)
+
+        # 负向对照：读到被围栏拒绝的旧主写入值，checker 必须拒绝。
+        t = max(h._clock, max(e.t for e in h.events)) + 1
+        op_id = max(e.op_id for e in h.events) + 1
+        tampered = list(h.events) + [
+            Event(t, "invoke", op_id, "read", 1),
+            Event(t + 1, "return", op_id, "read", 1, 99),
+        ]
+        assert not linearizable(tampered)
+    finally:
+        for r in reversed(replicas):
+            r.close()
+        for node in reversed(nodes):
+            node.stop()
+        if server is not None:
+            server.stop()
         primary.close()
