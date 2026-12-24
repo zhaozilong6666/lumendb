@@ -19,7 +19,7 @@
 ### 3. SQL 规范符合性参照模型
 - Liu, S., Tian, C., Sun, J., et al. (2024). *Conformance Testing of Relational DBMS Against SQL Specifications*. arXiv:2406.09469. `source_anchor`: `https://export.arxiv.org/api/query?id_list=2406.09469`
 - `evidence.quote`: "we have formally defined the semantics of SQL and implemented them in Prolog. Then, the Prolog implementation serves as the reference RDBMS, enabling differential testing on existing RDBMS."；"In total, our approach uncovered 19 bugs and 11 inconsistencies, which are all related to violating the SQL specification or missing/unclear specification"
-- LumenDB 映射：审查报告抓到的 lookup 家族静默错结果（NULL 三值逻辑、类型强制、未覆盖谓词）正是"测试用例枚举永远追不上 SQL 语义"的实证。已在 `eced52f` 用残余 Filter 从结构上收口；下一步可为三值逻辑与类型强制建立小型独立参照求值器。
+- LumenDB 映射：审查报告抓到的 lookup 家族静默错结果（NULL 三值逻辑、类型强制、未覆盖谓词）正是"测试用例枚举永远追不上 SQL 语义"的实证。已在 `eced52f` 用残余 Filter 从结构上收口；`tests/unit/test_three_valued_logic_oracle.py` 进一步用纯 Python 独立实现三值逻辑与类型强制参照求值器，并抓到 `(a=3) OR (a=3.0)` 走索引时 `coerce` 漏捕 `TypeMismatchError` 的分歧。
 
 ### 4. 生成覆盖与语言有效性
 - Zhong, R., Chen, Y., Hu, H., et al. (2020). *SQUIRREL: Testing Database Management Systems with Language Validity and Coverage Feedback*. CCS. doi:10.1145/3372297.3417260.
@@ -37,7 +37,7 @@
 - Zhou, Z., Liu, S., Wei, H., et al. (2026). *Distribution-Aware Distributed Database Testing (Extended Version)*. arXiv:2609.18501.
 - Raghav, K., Hassan, A., Kattikat, B. S., et al. (2026). *Generalizing and accelerating consistency checking for non-transactional distributed storage systems*. arXiv:2608.17388.
 - `evidence.quote`（arXiv:2609.18501 摘要）: "Existing testing approaches, largely designed for centralized DBMSs, often fail to explore diverse distributed execution behaviors and suffer from low executability of generated test queries"
-- LumenDB 映射：近期两次 Windows CI 偶发失败（热点行等锁超时、看门狗重启竞态）都发生在复制/心跳同步层；确定性重放已覆盖 200 seeds × 5 场景，缺的是对操作历史的线性一致性检查与同步故障注入，而非单纯调超时阈值。
+- LumenDB 映射：近期两次 Windows CI 偶发失败（热点行等锁超时、看门狗重启竞态）都发生在复制/心跳同步层；确定性重放已覆盖 200 seeds × 5 场景，并已补齐实时偏序线性一致性 checker（`test_replication_linearizability.py`）与看门狗同步故障注入（`test_watchdog_fault_injection.py`），而非单纯调超时阈值。
 
 ### 7. 确定性仿真与架构参照
 - Zhou, J., Xu, M. R., Shraer, A., et al. (2021). *FoundationDB: A Distributed Unbundled Transactional Key Value Store*. SIGMOD. doi:10.1145/3448016.3457559（cited 109；确定性仿真测试的代表系统）。
@@ -53,7 +53,7 @@
 | 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 + `test_replication_linearizability.py`（实时偏序 DFS checker，主库/双副本/换主/多写者并发历史/网络分区 + 两候选并发换主与围栏拒绝，附负向对照）+ `test_watchdog_fault_injection.py`（心跳中断/抖动/回调异常/自停/重启竞态，纳入 `oracles` 门禁） | 更多故障场景组合（异步复制乱序 + 多分区） |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性；`test_plan_differential_oracle.py` 覆盖 57 条 SQL 形状 + 6 个索引识别器单开关差分；`test_join_rewrite_toggle_oracle.py` 覆盖谓词下推/连接重排/顺序消除 3 项非索引改写单开关差分 | 覆盖更多改写开关（集合运算/窗口/CTE 归约） |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），11 个语义 oracle 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）与并发多写者线性一致性历史（重叠写区间 + 主库/副本并发读）均已落地，文献地图四项计划全部交付。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），13 个语义 oracle 文件已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）与并发多写者线性一致性历史（重叠写区间 + 主库/副本并发读）均已落地，文献地图四项计划全部交付。剩余方向：SQUIRREL 式覆盖反馈驱动的查询生成、B3 等价类有界崩溃切点、异步复制乱序 + 多分区故障组合。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。
