@@ -37,6 +37,14 @@ QUERIES = [
     "SELECT DISTINCT a FROM t WHERE a > 1 ORDER BY a",
     "SELECT a, COUNT(*) FROM t WHERE a > 1 GROUP BY a ORDER BY a",
     "SELECT a FROM t WHERE a > 1 ORDER BY a LIMIT 5 OFFSET 1",
+    # 三表连接 + NULL 与析取谓词组合，覆盖下推与连接顺序交互
+    "SELECT t.id, u.id, v.id FROM t LEFT JOIN u ON t.id = u.t_id "
+    "LEFT JOIN v ON u.k = v.k WHERE t.a IS NULL OR v.k = 3 ORDER BY t.id, u.id, v.id",
+    "SELECT t.a, COUNT(*) FROM t JOIN u ON t.id = u.t_id "
+    "LEFT JOIN v ON u.k = v.k WHERE t.b IS NOT NULL "
+    "GROUP BY t.a HAVING COUNT(*) > 1 ORDER BY t.a",
+    "SELECT DISTINCT t.a FROM t JOIN u ON t.id = u.t_id "
+    "WHERE u.s LIKE 'x%' OR u.k IS NULL ORDER BY t.a DESC",
 ]
 
 
