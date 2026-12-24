@@ -113,6 +113,7 @@ jobs:
             tests/unit/test_query_fuzz_oracle.py \
             tests/unit/test_numeric_oracle.py \
             tests/unit/test_plan_differential_oracle.py \
+            tests/unit/test_join_rewrite_toggle_oracle.py \
             tests/unit/test_three_valued_logic_oracle.py \
             tests/stress/test_bounded_crash_equivalence.py \
             tests/stress/test_replication_linearizability.py \
