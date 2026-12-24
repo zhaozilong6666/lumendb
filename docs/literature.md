@@ -24,7 +24,8 @@
 ### 4. 生成覆盖与语言有效性
 - Zhong, R., Chen, Y., Hu, H., et al. (2020). *SQUIRREL: Testing Database Management Systems with Language Validity and Coverage Feedback*. CCS. doi:10.1145/3372297.3417260.
 - `evidence.quote`: "current mutation-based fuzzers cannot effectively test database management systems (DBMSs), which strictly check inputs for valid syntax and semantic"
-- LumenDB 映射：现有 `tests/unit/test_query_fuzz_oracle.py` 的 600 组随机查询是"固定模板 + 固定种子"，覆盖反馈缺失；可引入覆盖率反馈驱动的新形状生成，把 600 组的边界继续外推。
+- Liang, Y., & Hu, H. (2025). *Parser Knows Best: Testing DBMS with Coverage-Guided Grammar-Rule Traversal*. arXiv:2503.03893. `source_anchor`: `https://arxiv.org/abs/2503.03893`（题录见 `domain_search` scholar/OpenAlex；arXiv 正文抓取被本机 SSRF 策略拦截，仅取题录）。
+- LumenDB 映射：`tests/unit/test_query_fuzz_oracle.py` 的 600 组随机查询是"固定模板 + 固定种子"，覆盖反馈缺失；已新增 `tests/unit/test_coverage_guided_fuzz_oracle.py`：把查询拆成可变异的语法规则（WHERE 原子/连接词/SELECT 形状/ORDER BY/LIMIT），用 `sys.settrace` 采集 `lumendb/plan/binder.py` 真实行覆盖作为灰盒反馈，优先变异带来新行的种子并保留稀有覆盖个体；每条生成查询同时过索引全开/全关计划差分，并对照同预算无反馈随机生成验证覆盖增益。该方向已闭环落地并纳入 `oracles` 门禁。
 
 ### 5. 崩溃一致性与有界崩溃点搜索
 - Mohan, J., Martinez, A., Ponnapalli, S., et al. (2018). *Finding Crash-Consistency Bugs with Bounded Black-Box Crash Testing*. arXiv:1810.02904. `source_anchor`: OpenAlex/Crossref 题录（OSDI'18）。
@@ -48,12 +49,12 @@
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
 |---|---|---|---|
-| 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | Python 参照 fuzz + 条件感知数值 oracle + 计划差分 oracle（`test_plan_differential_oracle.py`）+ NULL 3VL/类型强制独立参照求值器（`test_three_valued_logic_oracle.py`） | 覆盖率扩展到更多 SQL 形状与更多改写开关 |
+| 结果正确性 | 规范参照 / 计划差分 / 覆盖反馈语法规则遍历 / 条件感知数值 oracle | Python 参照 fuzz + 覆盖反馈语法规则模糊（`test_coverage_guided_fuzz_oracle.py`）+ 条件感知数值 oracle + 计划差分 oracle（`test_plan_differential_oracle.py`）+ NULL 3VL/类型强制独立参照求值器（`test_three_valued_logic_oracle.py`） | 把覆盖反馈扩展到连接/窗口/子查询语法规则 |
 | 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` + `test_bounded_crash_equivalence.py`（85 次 fsync × 完整/撕裂 = 170 个断电点穷举 + 版本单调性） | 组提交因果检查扩展到并发多写者 |
 | 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 + `test_replication_linearizability.py`（实时偏序 DFS checker，主库/双副本/换主/多写者并发历史/网络分区 + 两候选并发换主与围栏拒绝，附负向对照）+ `test_watchdog_fault_injection.py`（心跳中断/抖动/回调异常/自停/重启竞态，纳入 `oracles` 门禁） | 更多故障场景组合（异步复制乱序 + 多分区） |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性；`test_plan_differential_oracle.py` 覆盖 57 条 SQL 形状 + 6 个索引识别器单开关差分；`test_join_rewrite_toggle_oracle.py` 覆盖谓词下推/连接重排/顺序消除 3 项非索引改写单开关差分 | 覆盖更多改写开关（集合运算/窗口/CTE 归约） |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），13 个语义 oracle 文件已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）与并发多写者线性一致性历史（重叠写区间 + 主库/副本并发读）均已落地，文献地图四项计划全部交付。剩余方向：SQUIRREL 式覆盖反馈驱动的查询生成、B3 等价类有界崩溃切点、异步复制乱序 + 多分区故障组合。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），14 个语义 oracle 文件已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）与并发多写者线性一致性历史（重叠写区间 + 主库/副本并发读）均已落地。SQUIRREL / Parser Knows Best 式覆盖反馈驱动语法规则生成亦已落地。剩余方向：B3 等价类有界崩溃切点、异步复制乱序 + 多分区故障组合、覆盖反馈扩展到连接/窗口/子查询语法规则。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。
