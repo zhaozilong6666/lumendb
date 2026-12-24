@@ -1,0 +1,59 @@
+# LumenDB 文献地图：论文驱动的可信执行与测试创新
+
+检索日期：2026-12-24。检索契约：围绕 LumenDB 当前四个发力点（规划器语义、差分/一致性测试、崩溃恢复、复制与时间维度）做定向检索，不追求穷尽。数据源：OpenAlex / Crossref / arXiv Atom API（通过 `domain_search` 与 `export.arxiv.org`）；Semantic Scholar 返回 HTTP 429、部分 arXiv 查询超时，缺口如实记录。以下每篇附 `evidence.quote`（来自检索返回的摘要/题录，非全文精读）与 `source_anchor`。
+
+## 逐篇证据卡片
+
+### 1. 条件感知数值 oracle（已落地）
+- Mandarapu, M., & Kunkunuru, S. (2026). *Bounded, Indeterminate, or a Bug: A Condition-Aware Oracle for Differential Testing of SQL Aggregates*. arXiv:2609.00381. `source_anchor`: `https://export.arxiv.org/api/query?id_list=2609.00381`（摘要）
+- `evidence.quote`: "Ground truth is the exact rational value of the stored doubles -- arithmetic, not another engine -- and each discrepancy is classified exact, bounded, or indeterminate."；"SUM and AVG are the linear case p=1; variance is p=2 for the one-pass algorithm and p=1 for Welford."
+- LumenDB 映射：`lumendb/plan/binder.py:409-413` 的方差走 Welford；`tests/unit/test_numeric_oracle.py` 用 `fractions.Fraction` 精确有理数作 ground truth，按 `C_A(n,u)·κ^p` 分类，并验证单遍 `E[X²]−E[X]²` 在高偏移窄方差区落入 indeterminate。这消除了差分 fuzz 对浮点聚合只能用 epsilon 拍脑袋的缺口。
+
+### 2. 计划差分 oracle（规划器改革的直接依据）
+- Ba, J., & Rigger, M. (2024). *Keep It Simple: Testing Databases via Differential Query Plans*. PACMMOD. doi:10.1145/3654991. `source_anchor`: OpenAlex/Crossref 题录。
+- `evidence.quote`: "Query optimizers perform various optimizations, many of which have been proposed to optimize joins. It is pivotal that these optimizations are correct, meaning that they should be extensively tested."
+- Ba, J., & Rigger, M. (2023). *Testing Database Engines via Query Plan Guidance*. ICSE. doi:10.1109/icse48619.2023.00174.
+- LumenDB 映射：ORDER BY 消除排序长期靠加形状分支（升序→IN→降序→DISTINCT→GROUP BY），本质是缺少"计划节点能交付什么顺序"的通用属性。计划差分 oracle 的启示：不只比对最终行集，还要比对"打开/关闭单项改写"后的计划输出，逐项定位哪条优化引入了语义差异。
+
+### 3. SQL 规范符合性参照模型
+- Liu, S., Tian, C., Sun, J., et al. (2024). *Conformance Testing of Relational DBMS Against SQL Specifications*. arXiv:2406.09469. `source_anchor`: `https://export.arxiv.org/api/query?id_list=2406.09469`
+- `evidence.quote`: "we have formally defined the semantics of SQL and implemented them in Prolog. Then, the Prolog implementation serves as the reference RDBMS, enabling differential testing on existing RDBMS."；"In total, our approach uncovered 19 bugs and 11 inconsistencies, which are all related to violating the SQL specification or missing/unclear specification"
+- LumenDB 映射：审查报告抓到的 lookup 家族静默错结果（NULL 三值逻辑、类型强制、未覆盖谓词）正是"测试用例枚举永远追不上 SQL 语义"的实证。已在 `eced52f` 用残余 Filter 从结构上收口；下一步可为三值逻辑与类型强制建立小型独立参照求值器。
+
+### 4. 生成覆盖与语言有效性
+- Zhong, R., Chen, Y., Hu, H., et al. (2020). *SQUIRREL: Testing Database Management Systems with Language Validity and Coverage Feedback*. CCS. doi:10.1145/3372297.3417260.
+- `evidence.quote`: "current mutation-based fuzzers cannot effectively test database management systems (DBMSs), which strictly check inputs for valid syntax and semantic"
+- LumenDB 映射：现有 `tests/unit/test_query_fuzz_oracle.py` 的 600 组随机查询是"固定模板 + 固定种子"，覆盖反馈缺失；可引入覆盖率反馈驱动的新形状生成，把 600 组的边界继续外推。
+
+### 5. 崩溃一致性与有界崩溃点搜索
+- Mohan, J., Martinez, A., Ponnapalli, S., et al. (2018). *Finding Crash-Consistency Bugs with Bounded Black-Box Crash Testing*. arXiv:1810.02904. `source_anchor`: OpenAlex/Crossref 题录（OSDI'18）。
+- `evidence.quote`: "We present a new approach to testing file-system crash consistency: bounded black-box crash testing (B3). B3 tests the file system in a black-box manner using workloads of file-system operations."
+- LumenDB 映射：`tests/stress/test_power_cut_fuzz.py` 已在做掉电模糊测试；`a68e991` 的 `WAL.atomic_group` 正是从"切在多条 UPDATE 中间"的崩溃点里抓出来的半页问题。B3 的启发是把 adhoc 切点换成按等价类有界枚举（事务边界、组提交边界、checkpoint 边界）。
+- Nguyen, L.-D., Alhomssi, A., Ziegler, T., et al. (2026). *Autonomous Commit and Commit Causality Clocks*. TODS. doi:10.1145/3859374（去中心化日志与提交因果，作为 WAL 组提交长期演进参照）。
+
+### 6. 分布式/复制同步故障与线性历史
+- Fang, C., Liang, J., Wu, Z., et al. (2025). *DepState: Detecting Synchronization Failure Bugs in Distributed Database Management Systems*. PACMSE. doi:10.1145/3728965.
+- Zhou, Z., Liu, S., Wei, H., et al. (2026). *Distribution-Aware Distributed Database Testing (Extended Version)*. arXiv:2609.18501.
+- Raghav, K., Hassan, A., Kattikat, B. S., et al. (2026). *Generalizing and accelerating consistency checking for non-transactional distributed storage systems*. arXiv:2608.17388.
+- `evidence.quote`（arXiv:2609.18501 摘要）: "Existing testing approaches, largely designed for centralized DBMSs, often fail to explore diverse distributed execution behaviors and suffer from low executability of generated test queries"
+- LumenDB 映射：近期两次 Windows CI 偶发失败（热点行等锁超时、看门狗重启竞态）都发生在复制/心跳同步层；确定性重放已覆盖 200 seeds × 5 场景，缺的是对操作历史的线性一致性检查与同步故障注入，而非单纯调超时阈值。
+
+### 7. 确定性仿真与架构参照
+- Zhou, J., Xu, M. R., Shraer, A., et al. (2021). *FoundationDB: A Distributed Unbundled Transactional Key Value Store*. SIGMOD. doi:10.1145/3448016.3457559（cited 109；确定性仿真测试的代表系统）。
+- Kaufmann, M., Fischer, P. M., May, N., et al. (2014). *Benchmarking Bitemporal Database Systems: Ready for the Future or Stuck in the Past?* EDBT/ICDT. doi:10.5441/002/edbt.2014.80；Neelamegam, G., Bhogal, J., Samimi, P., et al. (2026). *Comprehensive insights into bitemporal databases: a PRISMA-guided systematic literature review*. doi:10.1007/s42488-026-00162-x。
+- LumenDB 映射：双时间轴（AS OF SYSTEM TIME / FOR VALID_TIME）与 Allen 区间谓词已落地，可对照 SQL:2011 与双时态基准补语义一致性用例。
+
+## 跨论文归纳：两类缺口与 LumenDB 创新坐标
+
+| 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
+|---|---|---|---|
+| 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | 600 组 Python 参照 fuzz + 3 例条件感知数值 oracle（本次落地） | 单项改写开关的计划差分；NULL 3VL 独立参照求值器 |
+| 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` | 崩溃点等价类枚举 + 组提交因果检查 |
+| 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 | 历史线性一致性 checker、看门狗故障注入 |
+| 规划器结构 | 通用物理属性（序/分布/基数）驱动改写 | 按形状分支消除排序 | 引入"节点交付顺序"属性，取代分支堆叠 |
+
+**优先级结论**：P0 计划差分 + 通用顺序属性（对应审查报告最值钱的索引/ORDER BY 结构问题）；P1 数值 oracle 推广到 CORR 与差分 fuzz 门禁；P2 有界崩溃点与历史线性一致性检查。本次已交付 P1 的第一块：`tests/unit/test_numeric_oracle.py`。
+
+## 检索局限
+- Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。
+- 未做引用图穷尽遍历（>50 次调用），论文清单为定向种子集，不代表该领域完整综述。
