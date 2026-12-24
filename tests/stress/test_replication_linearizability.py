@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from lumendb.engine.database import Database
-from lumendb.errors import NotSupportedError
+from lumendb.errors import NotSupportedError, QuorumUnavailableError
 from lumendb.replication import WALServer
 from lumendb.replication.quorum import QuorumNode
 from lumendb.replication.replica import Replica
@@ -305,24 +305,35 @@ def test_partition_concurrent_campaign_fenced_history_linearizable(tmp_path):
         r1._heartbeat.stop()
         nodes[0].stop()
 
-        def campaign(rep, node):
+        def campaign(rep, node, jitter):
             # 并发竞选会撞票（两边各自升任期、互相拒票）；生产里由
-            # 选举看门狗的随机超时错开，这里用随机退避重试模拟同一机制。
-            time.sleep(random.uniform(0.0, 0.3))
-            for attempt in range(12):
+            # 选举看门狗的随机超时错开，这里用不同量级的抖动模拟两位候选
+            # 定时器不同步。胜者产生更高任期后，败者的预投票会被更高任期
+            # 拒绝，因此允许落选，只要求多数派最终选出一位主库。
+            rng = random.Random(int(jitter))
+            time.sleep(rng.uniform(0.0, 0.1) * jitter)
+            errors = []
+            for attempt in range(20):
                 try:
-                    return rep.promote_with_quorum(
+                    rep.promote_with_quorum(
                         node,
                         fence_path=fence_path,
                         lease_keeper_auto=False,
                     )
-                except NotSupportedError:
-                    time.sleep(random.uniform(0.05, 0.35) * (attempt + 1))
-            return None
+                    return True
+                except (NotSupportedError, QuorumUnavailableError) as exc:
+                    errors.append(str(exc))
+                    time.sleep(rng.uniform(0.05, 0.20) * jitter * (attempt + 1))
+            return errors[-1] if errors else "未发起竞选"
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda pair: campaign(*pair), ((r2, nodes[1]), (r3, nodes[2]))))
-        assert all(ok is not None for ok in results), "并发候选在退避重试后均未选出任期"
+            results = list(pool.map(
+                lambda pair: campaign(*pair),
+                ((r2, nodes[1], 1.0), (r3, nodes[2], 2.0)),
+            ))
+        assert any(result is True for result in results), (
+            f"并发候选在退避重试后均未选出任期：{results}"
+        )
 
         # 更高任期覆盖较低任期：最终只有一位候选的写入能通过共享 fence。
         def try_write(rep, value):
