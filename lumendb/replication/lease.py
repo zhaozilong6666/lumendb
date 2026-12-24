@@ -313,7 +313,9 @@ class LeaseKeeper:
             thread.join(timeout=max(1.0, self.interval + 0.5))
 
     def _run(self) -> None:
-        while not self._stop.wait(self.interval):
+        # 启动后立即续一次租，避免第一个 interval 内调度抖动吃掉短 TTL；
+        # 之后按 interval 周期续租。
+        while not self._stop.is_set():
             try:
                 self._renew()
                 self.last_error = None
@@ -322,6 +324,8 @@ class LeaseKeeper:
                 return
             except BaseException as exc:  # noqa: BLE001 - keep keeper alive-ish
                 self._notify_failure(str(exc))
+                return
+            if self._stop.wait(self.interval):
                 return
 
     def _notify_failure(self, message: str) -> None:
