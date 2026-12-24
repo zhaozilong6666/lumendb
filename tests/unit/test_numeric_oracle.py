@@ -136,3 +136,63 @@ def test_oracle_is_scale_invariant_on_random_wide_spread():
             "exact",
             "bounded",
         )
+
+
+def _exact_corr(xs: list[float], ys: list[float]) -> float:
+    """存储 double 的精确有理数 Pearson 相关系数（Ground truth = arithmetic）。"""
+    fx = [Fraction(v) for v in xs]
+    fy = [Fraction(v) for v in ys]
+    n = len(fx)
+    mx, my = sum(fx) / n, sum(fy) / n
+    cxy = sum((x - mx) * (y - my) for x, y in zip(fx, fy)) / (n - 1)
+    vx = sum((x - mx) ** 2 for x in fx) / (n - 1)
+    vy = sum((y - my) ** 2 for y in fy) / (n - 1)
+    return float(cxy / (vx * vy) ** Fraction(1, 2)) if vx and vy else float("nan")
+
+
+def _corr_condition_number(xs: list[float], ys: list[float]) -> float:
+    """双变量协方差的条件数 κ ≈ sqrt(E[X²]/VarX) · sqrt(E[Y²]/VarY)。"""
+    def _single(vs: list[float]) -> float:
+        fs = [Fraction(v) for v in vs]
+        mu = sum(fs) / len(fs)
+        var = sum((v - mu) ** 2 for v in fs) / (len(fs) - 1)
+        return math.sqrt(float((sum(v * v for v in fs) / len(fs)) / var)) if var else math.inf
+    return _single(xs) * _single(ys)
+
+
+def _naive_one_pass_corr(xs: list[float], ys: list[float]) -> float:
+    """单遍 E[XY]−E[X]E[Y] 相关系数，用来证明 oracle 能分辨协方差算法。"""
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    cxy = sum(x * y for x, y in zip(xs, ys)) / n - mx * my
+    vx = sum(x * x for x in xs) / n - mx * mx
+    vy = sum(y * y for y in ys) / n - my * my
+    return cxy / math.sqrt(vx * vy)
+
+
+@pytest.fixture(scope="module")
+def corr_db(tmp_path_factory):
+    root = tmp_path_factory.mktemp("corr_oracle")
+    db = Database(root / "corr")
+    try:
+        db.execute_one("CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE, y DOUBLE)")
+        # x、y 都在 1e9 附近但步长不同，协方差落在灾难性抵消区。
+        for i in range(1, 31):
+            db.execute_one(f"INSERT INTO t VALUES ({i}, {1e9 + i * 0.001}, {1e9 + i * 0.002 + (i % 3) * 0.0005})")
+        yield db
+    finally:
+        db.close()
+
+
+def test_corr_welford_matches_exact_rational_ground_truth(corr_db: Database):
+    rows = corr_db.execute_one("SELECT x, y FROM t ORDER BY id").rows
+    xs, ys = [r[0] for r in rows], [r[1] for r in rows]
+    exact = _exact_corr(xs, ys)
+    kappa = _corr_condition_number(xs, ys)
+    assert kappa > 1e15, "测试数据必须落在协方差的灾难性抵消区"
+
+    got = corr_db.execute_one("SELECT CORR(y, x) FROM t").rows[0][0]
+    # 相关系数本身无量纲，抵消后残余绝对误差应远小于 1e-3。
+    assert abs(got - exact) < 1e-3
+    naive = _naive_one_pass_corr(xs, ys)
+    assert abs(naive - exact) > abs(got - exact), "单遍协方差在同量级抵消下应更差"

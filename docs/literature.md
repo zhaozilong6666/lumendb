@@ -53,7 +53,7 @@
 | 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 | 历史线性一致性 checker、看门狗故障注入 |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性 | 单项改写开关的计划差分 oracle，逐项验证每条优化规则 |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 推广到 CORR 与差分 fuzz 门禁；P2 有界崩溃点与复制历史线性一致性检查。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），9 个语义 oracle 共 858 例约 42s 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点与复制历史线性一致性检查待做。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。

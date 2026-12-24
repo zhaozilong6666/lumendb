@@ -72,8 +72,9 @@ jobs:
           python -m lumendb exec --path ./ci_data "SELECT * FROM t ORDER BY a"
 
   oracles:
-    # 语义 oracle 独立成 job：TLP（三分区求和）、三值参照求值（谓词在 Python 里
-    # 重算）、差分（索引路径 vs 全表扫描）。三者互相正交，合起来约 15 秒。
+    # 语义 oracle 独立成 job：TLP（三分区求和）、三值参照求值、随机差分 fuzz、
+    # 条件感知数值 oracle、计划差分 oracle（索引路径 vs 纯顺序扫描）与 NoREC/CODD。
+    # 互相正交，全组约 20 秒；每个新 oracle 都进这里，不让回归淹没在四矩阵里。
     #
     # 为什么单独列出来，而不是「混在 pytest tests 里反正也会跑到」：混在里面时，
     # 它们失败和「某个集群用例超时」在日志里长得一样，看不出是判据本身红了；
@@ -98,7 +99,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + model + differential + NoREC/CODD)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + numeric + plan diff + NoREC/CODD)
         shell: bash
         run: |
           set -o pipefail
@@ -108,6 +109,10 @@ jobs:
             tests/unit/test_order_correctness_diff.py \
             tests/unit/test_index_correctness_diff.py \
             tests/unit/test_norec_codd_oracle.py \
+            tests/unit/test_query_fuzz_oracle.py \
+            tests/unit/test_numeric_oracle.py \
+            tests/unit/test_plan_differential_oracle.py \
+            tests/unit/test_three_valued_logic_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
