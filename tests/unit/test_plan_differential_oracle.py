@@ -75,6 +75,17 @@ QUERIES = [
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = t.a AND u.id <> t.id) ORDER BY id",
     "WITH c AS (SELECT id, a FROM t WHERE a > 3) SELECT id FROM c WHERE a < 13 ORDER BY id",
     "SELECT id FROM t WHERE a = 3 UNION ALL SELECT id FROM t WHERE a = 5 ORDER BY id",
+    # 优化改写与索引岔路的组合（单开关差分重点覆盖）
+    "SELECT DISTINCT a FROM t WHERE a IN (1, 3, 5) ORDER BY a DESC LIMIT 2",
+    "SELECT a, COUNT(*) FROM t WHERE a IN (1, 3, 5) AND b IS NOT NULL GROUP BY a ORDER BY a DESC LIMIT 2",
+    "SELECT a, COUNT(*) FROM t WHERE s LIKE 'abc%' GROUP BY a HAVING COUNT(*) > 1 ORDER BY a DESC LIMIT 1",
+    "SELECT id, a, SUM(b) OVER (PARTITION BY a ORDER BY id) FROM t WHERE a > 2 ORDER BY id",
+    "SELECT id FROM t WHERE a = 3 AND (b IS NULL OR b > 2) ORDER BY id",
+    "SELECT id FROM t WHERE a = 3 OR a IS NULL ORDER BY id",
+    "SELECT id FROM t WHERE NOT (a IN (1, 3) OR s = 'abc1') ORDER BY id",
+    "SELECT id FROM t WHERE a BETWEEN 1 AND 5 AND s LIKE 'abc%' ORDER BY a DESC, id",
+    "SELECT id FROM t WHERE a = 3.0 AND a = 3 ORDER BY id",
+    "SELECT id FROM t WHERE (a, b) IN ((3, 2), (1, 2)) ORDER BY id",
 ]
 
 
@@ -125,8 +136,8 @@ def _run(db: Database, sql: str):
         return ("err", type(exc).__name__, str(exc))
 
 
-def _disable_index_paths(binder: Binder) -> None:
-    for name in INDEX_PATHS:
+def _disable_index_paths(binder: Binder, names=INDEX_PATHS) -> None:
+    for name in names:
         setattr(binder, name, lambda *args, **kwargs: None)
 
 
@@ -158,3 +169,39 @@ def test_index_paths_match_seq_scan(dbs, monkeypatch):
     assert not failures, "索引路径与顺序扫描结果不一致：\n" + "\n".join(
         f"{sql}\n  indexed={left}\n  seq={right}" for sql, left, right in failures
     )
+
+
+def test_single_rewrite_toggle_matches_full_index_plan(dbs, monkeypatch):
+    """逐项关闭 6 个索引识别器：每次只关一个，结果仍须与全开计划一致。
+
+    全关/全开差分无法发现两个识别器互相掩护的错误（例如 A 修好了语义，
+    B 却在同一形状下偷偷走了不同路径）。单开关差分把每条优化规则单独
+    作为实验组，对应文献中的单项改写开关计划差分 oracle。
+    """
+    db_index, db_seq = dbs
+    disabled = set(INDEX_PATHS)
+    original_new_binder = db_seq.executor._new_binder
+
+    def _new_seq_binder():
+        binder = original_new_binder()
+        _disable_index_paths(binder, disabled)
+        return binder
+
+    monkeypatch.setattr(db_seq.executor, "_new_binder", _new_seq_binder)
+    _disable_index_paths(db_seq.executor.binder, disabled)
+
+    for name in INDEX_PATHS:
+        disabled = {name}
+        _disable_index_paths(db_seq.executor.binder, disabled)
+        failures = []
+        plan_diffs = 0
+        for sql in QUERIES:
+            if _run(db_index, "EXPLAIN " + sql) != _run(db_seq, "EXPLAIN " + sql):
+                plan_diffs += 1
+            left, right = _run(db_index, sql), _run(db_seq, sql)
+            if left != right:
+                failures.append((sql, left, right))
+        assert plan_diffs >= 1, f"单开关 {name} 未改变任何计划，失去区分度"
+        assert not failures, f"单开关 {name} 与全开计划不一致：\n" + "\n".join(
+            f"{sql}\n  full={left}\n  toggled={right}" for sql, left, right in failures
+        )
