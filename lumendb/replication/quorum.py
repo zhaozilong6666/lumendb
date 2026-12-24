@@ -858,9 +858,10 @@ class QuorumNode:
             ):
                 return
             self._watchdog_stop.clear()
-            if self._last_heartbeat_at is None:
-                # 重启看门狗时从“现在”起算，避免沿用上一轮的 None 立即误触发。
-                self._last_heartbeat_at = time.time()
+            # 每次启动/重启都从“现在”起算：沿用上一轮残留的旧时间戳会让
+            # 重启后的首个等待周期结束时立即误判心跳超时（Windows 慢调度下
+            # 主线程还没来得及发出首次心跳）。
+            self._last_heartbeat_at = time.time()
             self._watchdog_thread = threading.Thread(
                 target=self._watchdog_loop,
                 name="lumendb-election-watchdog",
