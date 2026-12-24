@@ -48,12 +48,12 @@
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
 |---|---|---|---|
-| 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | 600 组 Python 参照 fuzz + 3 例条件感知数值 oracle（本次落地） | 单项改写开关的计划差分；NULL 3VL 独立参照求值器 |
+| 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | Python 参照 fuzz + 条件感知数值 oracle + 计划差分 oracle（`test_plan_differential_oracle.py`）+ NULL 3VL/类型强制独立参照求值器（`test_three_valued_logic_oracle.py`） | 覆盖率扩展到更多 SQL 形状与更多改写开关 |
 | 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` | 崩溃点等价类枚举 + 组提交因果检查 |
 | 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 | 历史线性一致性 checker、看门狗故障注入 |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性 | 单项改写开关的计划差分 oracle，逐项验证每条优化规则 |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）；P1 数值 oracle 推广到 CORR 与差分 fuzz 门禁；P2 有界崩溃点与复制历史线性一致性检查。本次已交付 P1 的第一块 `tests/unit/test_numeric_oracle.py` 与本文档。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 推广到 CORR 与差分 fuzz 门禁；P2 有界崩溃点与复制历史线性一致性检查。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。

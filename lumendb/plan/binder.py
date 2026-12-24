@@ -2462,7 +2462,7 @@ class Binder:
             return None
         try:
             keys_raw = [column.type.coerce(v) for v in raw_values]
-        except ValueError:
+        except (ValueError, TypeError, TypeMismatchError, NotSupportedError):
             return None
         # 去重同时保持书写顺序，避免重复值多付一次树下降。
         keys: list[tuple] = []
