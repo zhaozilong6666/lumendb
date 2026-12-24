@@ -73,8 +73,9 @@ jobs:
 
   oracles:
     # 语义 oracle 独立成 job：TLP（三分区求和）、三值参照求值、随机差分 fuzz、
-    # 条件感知数值 oracle、计划差分 oracle（索引路径 vs 纯顺序扫描）与 NoREC/CODD。
-    # 互相正交，全组约 20 秒；每个新 oracle 都进这里，不让回归淹没在四矩阵里。
+    # 条件感知数值 oracle、计划差分 oracle（索引路径 vs 纯顺序扫描）、NoREC/CODD
+    # 与有界崩溃点穷举等价类（每次 fsync × 撕裂）。
+    # 互相正交，全组约 1 分钟；每个新 oracle 都进这里，不让回归淹没在四矩阵里。
     #
     # 为什么单独列出来，而不是「混在 pytest tests 里反正也会跑到」：混在里面时，
     # 它们失败和「某个集群用例超时」在日志里长得一样，看不出是判据本身红了；
@@ -99,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + numeric + plan diff + NoREC/CODD)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + numeric + plan diff + crash points + NoREC/CODD)
         shell: bash
         run: |
           set -o pipefail
@@ -113,6 +114,7 @@ jobs:
             tests/unit/test_numeric_oracle.py \
             tests/unit/test_plan_differential_oracle.py \
             tests/unit/test_three_valued_logic_oracle.py \
+            tests/stress/test_bounded_crash_equivalence.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures

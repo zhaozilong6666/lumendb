@@ -49,11 +49,11 @@
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
 |---|---|---|---|
 | 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | Python 参照 fuzz + 条件感知数值 oracle + 计划差分 oracle（`test_plan_differential_oracle.py`）+ NULL 3VL/类型强制独立参照求值器（`test_three_valued_logic_oracle.py`） | 覆盖率扩展到更多 SQL 形状与更多改写开关 |
-| 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` | 崩溃点等价类枚举 + 组提交因果检查 |
+| 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` + `test_bounded_crash_equivalence.py`（85 次 fsync × 完整/撕裂 = 170 个断电点穷举 + 版本单调性） | 组提交因果检查扩展到并发多写者 |
 | 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 | 历史线性一致性 checker、看门狗故障注入 |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性 | 单项改写开关的计划差分 oracle，逐项验证每条优化规则 |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），9 个语义 oracle 共 858 例约 42s 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点与复制历史线性一致性检查待做。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），9 个语义 oracle 共 858 例约 42s 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举已落地（170 个断电点 + 版本单调性，14s 并行，纳入 `oracles` 门禁），复制历史线性一致性检查待做。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。
