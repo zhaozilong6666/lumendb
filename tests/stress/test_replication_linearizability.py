@@ -1,0 +1,176 @@
+"""复制操作历史的线性一致性检查（Wing & Gong 风格的实时偏序 DFS）。
+
+历史由带单调时钟的 invoke/return 事件组成；写入是单键寄存器写，读取返回
+观察到的值。checker 枚举所有与实时偏序兼容的线性化顺序，确认存在一种顺序
+使每次读取都读到当前模型值。另在真实主库/副本/提升后的副本上生成历史并验证。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from lumendb.engine.database import Database
+from lumendb.replication.replica import Replica
+
+
+@dataclass(frozen=True)
+class Event:
+    t: int
+    kind: str  # "invoke" | "return"
+    op_id: int
+    op: str  # "write" | "read"
+    key: int
+    value: int | None = None
+
+
+@dataclass
+class History:
+    events: list[Event] = field(default_factory=list)
+    _clock: int = 0
+
+    def record(self, op: str, key: int, fn, *, value: int | None = None):
+        """记录一次操作的调用/返回区间，返回 fn() 的结果；读的返回值取结果。"""
+        self._clock += 1
+        op_id = len(self.events) // 2 + 1
+        self.events.append(Event(self._clock, "invoke", op_id, op, key, value))
+        result = fn()
+        self._clock += 1
+        self.events.append(
+            Event(self._clock, "return", op_id, op, key, result if op == "read" else value)
+        )
+        return result
+
+
+def linearizable(events: list[Event], initial: dict[int, int] | None = None) -> bool:
+    """检查历史是否存在满足实时偏序的线性化。"""
+    invoked: dict[int, Event] = {}
+    returned: dict[int, Event] = {}
+    ops: dict[int, Event] = {}
+    for ev in events:
+        if ev.kind == "invoke":
+            assert ev.op_id not in invoked, f"重复调用 op={ev.op_id}"
+            invoked[ev.op_id] = ev
+            ops[ev.op_id] = ev
+        else:
+            assert ev.op_id in invoked and ev.op_id not in returned
+            returned[ev.op_id] = ev
+    assert set(invoked) == set(returned), "只允许完整历史（无悬挂操作）"
+
+    ids = sorted(ops)
+    # 实时偏序：A 的返回早于 B 的调用 ⇒ A 必须先于 B 线性化。
+    preds: dict[int, frozenset[int]] = {
+        b: frozenset(a for a in ids if a != b and returned[a].t < invoked[b].t)
+        for b in ids
+    }
+    keys = sorted({ev.key for ev in ops.values()} | set(initial or {}))
+    start = tuple((initial or {}).get(k, 0) for k in keys)
+    idx = {k: i for i, k in enumerate(keys)}
+
+    def dfs(done: frozenset[int], state: tuple[int, ...], memo: set) -> bool:
+        key = (done, state)
+        if key in memo:
+            return False
+        memo.add(key)
+        if len(done) == len(ids):
+            return True
+        for op_id in ids:
+            if op_id in done or not preds[op_id] <= done:
+                continue
+            ev = ops[op_id]
+            ret = returned[op_id]
+            i = idx[ev.key]
+            if ev.op == "write":
+                nxt = list(state)
+                nxt[i] = ev.value
+                if dfs(done | {op_id}, tuple(nxt), memo):
+                    return True
+            elif ev.op == "read":
+                if state[i] == ret.value and dfs(done | {op_id}, state, memo):
+                    return True
+            else:
+                raise ValueError(f"未知操作类型 {ev.op}")
+        return False
+
+    return dfs(frozenset(), start, set())
+
+
+def test_checker_accepts_linearizable_history():
+    h = History()
+    h.record("write", 1, lambda: None, value=10)
+    assert h.record("read", 1, lambda: 10) == 10
+    h.record("write", 1, lambda: None, value=20)
+    assert h.record("read", 1, lambda: 20) == 20
+    assert linearizable(h.events)
+
+
+def test_checker_rejects_stale_read_after_acknowledged_write():
+    h = History()
+    h.record("write", 1, lambda: None, value=10)
+    # 写已返回之后才开始读，却读到旧值 ⇒ 不可能线性化
+    h.events.append(Event(h._clock + 1, "invoke", 2, "read", 1))
+    h.events.append(Event(h._clock + 2, "return", 2, "read", 1, 0))
+    assert not linearizable(h.events)
+
+
+def test_checker_rejects_read_of_future_concurrent_write():
+    h = History()
+    h.events.append(Event(1, "invoke", 1, "read", 1))
+    h.events.append(Event(2, "invoke", 2, "write", 1, 99))
+    h.events.append(Event(3, "return", 1, "read", 1, 42))
+    h.events.append(Event(4, "return", 2, "write", 1, 99))
+    # 读与写并发，但初值 0 且并发写只写 99 ⇒ 读到 42 不可能线性化
+    assert not linearizable(h.events)
+
+
+class _NoopQuorum:
+    node_id = "r1"
+
+    def campaign(self, last_lsn, *, fence_path=None, lease_path=None, lease_ttl=10.0):
+        return 1
+
+
+def _read(db: Database, key: int) -> int:
+    rows = db.execute_one(f"SELECT v FROM kv WHERE k = {key}").rows
+    return rows[0][0] if rows else 0
+
+
+def test_primary_replica_failover_history_linearizable(tmp_path):
+    """主库写 → 双副本读 → 换主后继续写/读，整段历史线性一致。"""
+    primary = Database(tmp_path / "primary", checkpoint_wal_bytes=0)
+    primary.execute_one("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+    r1 = Replica.bootstrap(primary, tmp_path / "r1")
+    r2 = Replica.bootstrap(primary, tmp_path / "r2")
+    h = History()
+    try:
+        for v in (1, 2, 3):
+            h.record("write", 1, lambda value=v: primary.execute_one(
+                f"INSERT INTO kv VALUES (1, {value}) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+            ), value=v)
+            for r in (r1, r2):
+                assert r.apply_from_primary(primary) >= 0
+                got = h.record("read", 1, lambda rep=r: _read(rep.db, 1))
+                assert got == v
+
+        # 模拟换主：旧主停止写入，r1 提升后继续接受写入
+        r1.promote_with_quorum(
+            _NoopQuorum(),
+            lease_path=tmp_path / "lease.json",
+            lease_ttl=30,
+        )
+        for v in (4, 5):
+            h.record("write", 1, lambda value=v: r1.execute_one(
+                f"INSERT INTO kv VALUES (1, {value}) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+            ), value=v)
+            got = h.record("read", 1, lambda: _read(r1.db, 1))
+            assert got == v
+
+        assert linearizable(h.events)
+        # 负向对照：把最后一读篡改成换主前的旧值，checker 必须拒绝
+        tampered = list(h.events)
+        last_read = max(i for i, e in enumerate(tampered) if e.op == "read")
+        tampered[last_read] = Event(tampered[last_read].t, "return", tampered[last_read].op_id, "read", 1, 1)
+        assert not linearizable(tampered)
+    finally:
+        r1.close()
+        r2.close()
+        primary.close()

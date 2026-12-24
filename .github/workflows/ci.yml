@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + numeric + plan diff + crash points + NoREC/CODD)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + numeric + plan diff + crash points + linearizability + NoREC/CODD)
         shell: bash
         run: |
           set -o pipefail
@@ -115,6 +115,7 @@ jobs:
             tests/unit/test_plan_differential_oracle.py \
             tests/unit/test_three_valued_logic_oracle.py \
             tests/stress/test_bounded_crash_equivalence.py \
+            tests/stress/test_replication_linearizability.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
