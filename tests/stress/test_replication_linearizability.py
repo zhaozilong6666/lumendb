@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from lumendb.engine.database import Database
 from lumendb.replication.replica import Replica
@@ -27,17 +29,25 @@ class Event:
 class History:
     events: list[Event] = field(default_factory=list)
     _clock: int = 0
+    _next_id: int = 1
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def record(self, op: str, key: int, fn, *, value: int | None = None):
-        """记录一次操作的调用/返回区间，返回 fn() 的结果；读的返回值取结果。"""
-        self._clock += 1
-        op_id = len(self.events) // 2 + 1
-        self.events.append(Event(self._clock, "invoke", op_id, op, key, value))
+        """记录一次操作的调用/返回区间，返回 fn() 的结果；读的返回值取结果。
+
+        锁只保护时钟与事件追加，fn() 在锁外执行，允许多线程产生重叠区间。
+        """
+        with self._lock:
+            self._clock += 1
+            op_id = self._next_id
+            self._next_id += 1
+            self.events.append(Event(self._clock, "invoke", op_id, op, key, value))
         result = fn()
-        self._clock += 1
-        self.events.append(
-            Event(self._clock, "return", op_id, op, key, result if op == "read" else value)
-        )
+        with self._lock:
+            self._clock += 1
+            self.events.append(
+                Event(self._clock, "return", op_id, op, key, result if op == "read" else value)
+            )
         return result
 
 
@@ -173,4 +183,61 @@ def test_primary_replica_failover_history_linearizable(tmp_path):
     finally:
         r1.close()
         r2.close()
+        primary.close()
+
+
+def test_concurrent_multi_writer_history_linearizable(tmp_path):
+    """多写者并发写主库、多读者并发读主库与副本，整段历史线性一致。"""
+    primary = Database(tmp_path / "primary", checkpoint_wal_bytes=0)
+    primary.execute_one("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+    r1 = Replica.bootstrap(primary, tmp_path / "r1")
+    h = History()
+    try:
+        def write(key, value):
+            h.record("write", key, lambda: primary.execute_one(
+                f"INSERT INTO kv VALUES ({key}, {value}) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+            ), value=value)
+
+        def read_primary(key):
+            h.record("read", key, lambda: _read(primary, key))
+
+        def read_replica(key):
+            # apply 放在被测读区间内：保证调用前已确认的写都进入副本。
+            h.record("read", key, lambda: (
+                r1.apply_from_primary(primary), _read(r1.db, key)
+            )[1])
+
+        jobs = [
+            *(lambda w=w: (write(1, w * 2 + 1), write(1, w * 2 + 2)) for w in range(3)),
+            lambda: (write(2, 101), write(2, 102)),
+            lambda: (read_primary(1), read_primary(2)),
+            lambda: (read_primary(2), read_primary(1)),
+            lambda: (read_replica(1), read_replica(2)),
+        ]
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            for fut in [pool.submit(job) for job in jobs]:
+                fut.result()
+
+        invokes = [e.t for e in h.events if e.kind == "invoke"]
+        returns = [e.t for e in h.events if e.kind == "return"]
+        assert max(invokes) > min(returns), "测试必须产生重叠的并发操作区间"
+        by_id: dict[int, list[Event]] = {}
+        for ev in h.events:
+            by_id.setdefault(ev.op_id, []).append(ev)
+        writes = [v for v in by_id.values() if v[0].op == "write"]
+        assert any(
+            a[0].t < b[0].t < a[1].t for a in writes for b in writes
+        ), "测试必须产生至少一对重叠的并发写"
+        assert linearizable(h.events)
+
+        # 负向对照：全历史结束后读到从未写入的值，checker 必须拒绝
+        t = max(h._clock, max(returns)) + 1
+        op_id = max(e.op_id for e in h.events) + 1
+        tampered = list(h.events) + [
+            Event(t, "invoke", op_id, "read", 1),
+            Event(t + 1, "return", op_id, "read", 1, 9999),
+        ]
+        assert not linearizable(tampered)
+    finally:
+        r1.close()
         primary.close()

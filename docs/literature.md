@@ -50,10 +50,10 @@
 |---|---|---|---|
 | 结果正确性 | 规范参照 / 计划差分 / 条件感知数值 oracle | Python 参照 fuzz + 条件感知数值 oracle + 计划差分 oracle（`test_plan_differential_oracle.py`）+ NULL 3VL/类型强制独立参照求值器（`test_three_valued_logic_oracle.py`） | 覆盖率扩展到更多 SQL 形状与更多改写开关 |
 | 崩溃一致性 | B3 有界崩溃点等价类、原子日志组 | 掉电 fuzz + `WAL.atomic_group` + `test_bounded_crash_equivalence.py`（85 次 fsync × 完整/撕裂 = 170 个断电点穷举 + 版本单调性） | 组提交因果检查扩展到并发多写者 |
-| 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 + `test_replication_linearizability.py`（实时偏序 DFS checker，主库/双副本/换主历史与负向对照）+ `test_watchdog_fault_injection.py`（心跳中断/抖动/回调异常/自停/重启竞态，纳入 `oracles` 门禁） | 并发多写者线性一致性历史 |
+| 复制可靠性 | 同步故障注入 + 历史线性一致性检查 | 200 seeds × 5 场景确定性重放 + quorum 单测 + `test_replication_linearizability.py`（实时偏序 DFS checker，主库/双副本/换主/多写者并发历史与负向对照）+ `test_watchdog_fault_injection.py`（心跳中断/抖动/回调异常/自停/重启竞态，纳入 `oracles` 门禁） | 更多故障场景组合（网络分区 + 并发换主） |
 | 规划器结构 | 通用物理属性（序/数据依赖/基数）驱动改写 | `29a4f3a` 已落地 `delivered_ordering`/`request_ordering` 通用顺序属性；`test_plan_differential_oracle.py` 覆盖 57 条 SQL 形状 + 6 个索引识别器单开关差分 | 覆盖更多改写开关（归约/连接重排） |
 
-**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），11 个语义 oracle 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）与看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）均已落地，剩余并发多写者线性一致性历史。
+**优先级结论**：P0 计划差分 oracle + NULL 3VL/类型强制独立参照求值器（对应审查报告最值钱的索引路径语义问题）已落地，两者共抓到 4 处索引识别器 `coerce` 未捕获 `TypeMismatchError` 的语义分歧并已修复；P1 数值 oracle 已推广到双变量 CORR（精确有理数参照 + 单遍协方差对照），11 个语义 oracle 已全部纳入 `.github/workflows/ci.yml` 的 `oracles` 门禁；P2 有界崩溃点穷举（170 个断电点 + 版本单调性）、复制历史线性一致性 checker（实时偏序 DFS + 主库/双副本/换主历史）看门狗故障注入（心跳中断/抖动/回调异常/自停/重启竞态）与并发多写者线性一致性历史（重叠写区间 + 主库/副本并发读）均已落地，文献地图四项计划全部交付。
 
 ## 检索局限
 - Semantic Scholar 在多次查询中 HTTP 429；arXiv 检索接口偶发 12–25s 超时，故部分论文只取题录与摘要，未做全文精读。
