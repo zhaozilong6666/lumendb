@@ -2544,7 +2544,7 @@ class Binder:
             return None
         try:
             value = column.type.coerce(right.value)
-        except ValueError:
+        except (ValueError, TypeError, TypeMismatchError, NotSupportedError):
             return None
 
         base = scan.estimated or unknown_estimate()
@@ -2712,7 +2712,7 @@ class Binder:
         try:
             low_key = (column.type.coerce(low),) if low is not None else None
             high_key = (column.type.coerce(high),) if high is not None else None
-        except ValueError:
+        except (ValueError, TypeError, TypeMismatchError, NotSupportedError):
             return None
 
         base = scan.estimated or unknown_estimate()
@@ -2966,7 +2966,7 @@ class Binder:
         try:
             low_value = column.type.coerce(low) if low is not None else None
             high_value = column.type.coerce(high) if high is not None else None
-        except ValueError:
+        except (ValueError, TypeError, TypeMismatchError, NotSupportedError):
             return None
         prefix = tuple(equalities[c] for c in cols[:-1])
         low_key = prefix + ((low_value,) if low_value is not None else ())
