@@ -116,6 +116,7 @@ jobs:
             tests/unit/test_three_valued_logic_oracle.py \
             tests/stress/test_bounded_crash_equivalence.py \
             tests/stress/test_replication_linearizability.py \
+            tests/stress/test_watchdog_fault_injection.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
