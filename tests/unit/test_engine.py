@@ -190,13 +190,14 @@ class TestTruncate:
         result = db.execute_one("TRUNCATE TABLE users")
         assert result.affected == 3
         assert rows(db, "SELECT id FROM users") == []
+        assert rows(db, "SELECT name FROM users WHERE id = 1") == []
+        # 唯一索引已清空，同一个主键可以重新插入
+        db.execute_one("INSERT INTO users VALUES (1, 'new', 1)")
+        db.execute_one("INSERT INTO users VALUES (2, 'two', 2), (3, 'three', 3)")
         plan = "\n".join(
             r[0] for r in rows(db, "EXPLAIN SELECT name FROM users WHERE id = 1")
         )
         assert "IndexScan" in plan
-        assert rows(db, "SELECT name FROM users WHERE id = 1") == []
-        # 唯一索引已清空，同一个主键可以重新插入
-        db.execute_one("INSERT INTO users VALUES (1, 'new', 1)")
         assert rows(db, "SELECT name FROM users WHERE id = 1") == [("new",)]
 
     def test_truncate_without_table_keyword(self, db):

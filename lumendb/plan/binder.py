@@ -2284,6 +2284,19 @@ class Binder:
             raise TypeMismatchError(f"{clause} 需要整数")
         return value
 
+    @staticmethod
+    def _index_subtree_total(estimate: CostEstimate) -> float:
+        """索引路径连同残余 Filter 的总代价。
+
+        索引识别器命中后仍挂一层 ``Filter(compile(where))`` 做语义复核
+        （见 ``_bind_base_table``），该 Filter 选择率为 1.0、代价为
+        ``filter_estimate(estimate, 1.0).total = estimate.total + estimate.rows``。
+        代价比较必须计入这层复核，否则高选择率范围查询会误选索引路径：
+        IndexRange(cpu=64) + Filter(+40) = 144 输给 SeqScan(40) + Filter(+40) = 120，
+        而只看 index≈104 < seq≈120 会得出相反结论。
+        """
+        return estimate.total + estimate.rows
+
     def _note_index_rejected(
         self,
         scan: PlanNode,
@@ -2298,7 +2311,7 @@ class Binder:
             scan.estimated,
             reason=(
                 scan.estimated.reason
-                + f"；{kind}索引命中但代价 index≈{index_estimate.total:.0f} "
+                + f"；{kind}索引命中但代价 index≈{self._index_subtree_total(index_estimate):.0f} "
                 f"≥ seq≈{seq_estimate.total:.0f}，选顺序扫描"
             ),
         )
@@ -2368,7 +2381,7 @@ class Binder:
         selectivity = self._predicate_selectivity(where, schema)
         seq_estimate = filter_estimate(base, selectivity)
         estimate = index_access_estimate(base, selectivity, algorithm="index_lookup")
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "复合等值", estimate, seq_estimate)
             return None
         return IndexLookup(
@@ -2388,7 +2401,7 @@ class Binder:
                 reason=(
                     f"复合等值谓词命中索引 {index.name}；SeqScan≈{base.rows:.0f} → "
                     f"IndexScan≈{estimate.rows:.0f}"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -2501,7 +2514,7 @@ class Binder:
         estimate = index_access_estimate(
             base, selectivity, algorithm="index_in", probes=len(keys)
         )
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "IN 列表", estimate, seq_estimate)
             return None
         values_text = " | ".join(
@@ -2524,7 +2537,7 @@ class Binder:
                 reason=(
                     f"IN 列表命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexScan≈{estimate.rows:.0f}（{len(keys)} 次点查）"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -2572,7 +2585,7 @@ class Binder:
         estimate = index_access_estimate(
             base, selectivity, algorithm="index_lookup"
         )
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "等值", estimate, seq_estimate)
             return None
         return IndexLookup(
@@ -2592,7 +2605,7 @@ class Binder:
                 reason=(
                     f"等值谓词命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexScan≈{estimate.rows:.0f}"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -2740,7 +2753,7 @@ class Binder:
         )
         seq_estimate = filter_estimate(base, selectivity)
         estimate = index_access_estimate(base, selectivity, algorithm="index_range")
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "范围", estimate, seq_estimate)
             return None
         return IndexRange(
@@ -2764,7 +2777,7 @@ class Binder:
                     f"{'同列多范围取交集' if merged else '范围谓词'}命中索引；"
                     f"SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -2841,7 +2854,7 @@ class Binder:
         )
         seq_estimate = filter_estimate(base, selectivity)
         estimate = index_access_estimate(base, selectivity, algorithm="index_range")
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "LIKE 前缀", estimate, seq_estimate)
             return None
         return IndexRange(
@@ -2865,7 +2878,7 @@ class Binder:
                 reason=(
                     f"LIKE 前缀谓词命中索引；SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )
@@ -2992,7 +3005,7 @@ class Binder:
         selectivity = self._predicate_selectivity(where, schema)
         seq_estimate = filter_estimate(base, selectivity)
         estimate = index_access_estimate(base, selectivity, algorithm="index_range")
-        if estimate.total >= seq_estimate.total:
+        if self._index_subtree_total(estimate) >= seq_estimate.total:
             self._note_index_rejected(scan, "复合范围", estimate, seq_estimate)
             return None
         return IndexRange(
@@ -3016,7 +3029,7 @@ class Binder:
                 reason=(
                     f"复合范围谓词命中索引 {index.name}；SeqScan≈{base.rows:.0f} → "
                     f"IndexRange≈{estimate.rows:.0f}"
-                    f"；代价 index≈{estimate.total:.0f} < seq≈{seq_estimate.total:.0f}"
+                    f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
                 ),
             ),
         )

@@ -66,7 +66,8 @@ def test_as_of_index_lookup_reads_target_version(tmp_path):
     try:
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
         db.execute("CREATE UNIQUE INDEX t_v ON t(v)")
-        db.execute("INSERT INTO t VALUES (1, 'old')")
+        # 多行数据让等值索引在计入残余 Filter 代价后仍优于顺序扫描。
+        db.execute("INSERT INTO t VALUES (1, 'old'), (2, 'x'), (3, 'y')")
         old_lsn = _last_commit(db)
         db.execute("UPDATE t SET v = 'new' WHERE id = 1")
 

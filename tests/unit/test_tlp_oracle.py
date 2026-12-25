@@ -220,17 +220,17 @@ def test_tlp_predicates_really_exercise_null_branch(tables):
 #: 这些谓词必须真的被索引接管。TLP 只在"求值路径"上做断言，若某个谓词其实
 #: 全走 SeqScan，那这一格测的仍是全表扫描，索引路径上的 NULL/三值错误就漏掉了。
 #: 逐个钉住比"至少 N 个"更强：优化器口径一旦退化，这里立刻红。
+#: 只钉住高选择率谓词：残余 Filter 计入索引子树代价后，a > 5 / s > 'abc' /
+#: s LIKE 'ab%' 这类命中 40% 以上行的范围本就该选 SeqScan（见
+#: test_index_residual_filter_cost.py）。
 INDEX_BACKED: list[str] = [
     "a = 5",
-    "a > 5",
     "a >= 13",
     "a < 3",
     "a <= 2",
     "a IN (1, 5, 13)",
     "a = 5 OR a = 8",
     "s = 'ab'",
-    "s LIKE 'ab%'",
-    "s > 'abc'",
 ]
 
 
@@ -262,5 +262,5 @@ def test_tlp_covers_both_scan_kinds(tables):
         )
         if "Index" in plan:
             backed += 1
-    assert backed >= 8, backed
+    assert backed >= 7, backed
     assert backed < len(PREDICATES), "所有谓词都走索引，SeqScan 这一维没测到"

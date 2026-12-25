@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency + limited-plan cost + setop/CTE/TopN toggles)
         shell: bash
         run: |
           set -o pipefail
@@ -119,7 +119,10 @@ jobs:
             tests/unit/test_intermediate_repr_oracle.py \
             tests/unit/test_sql_rewrite_equivalence_oracle.py \
             tests/unit/test_cardinality_consistency_oracle.py \
+            tests/unit/test_index_residual_filter_cost.py \
+            tests/unit/test_limited_plan_cost_oracle.py \
             tests/unit/test_join_rewrite_toggle_oracle.py \
+            tests/unit/test_setop_cte_topn_toggle_oracle.py \
             tests/unit/test_three_valued_logic_oracle.py \
             tests/stress/test_bounded_crash_equivalence.py \
             tests/stress/test_b3_equivalence_class_crash_oracle.py \

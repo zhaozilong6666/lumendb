@@ -25,7 +25,7 @@ def db(tmp_path):
 
 
 def test_groupby_orderby_drops_sort(db):
-    sql = "SELECT a, COUNT(*) FROM t WHERE a > 0 GROUP BY a ORDER BY a"
+    sql = "SELECT a, COUNT(*) FROM t WHERE a IN (1, 2) GROUP BY a ORDER BY a"
     plan = _plan(db, sql)
     assert "[order=1]" in plan, plan
     assert "\n  Sort" not in plan and not plan.startswith("Sort"), plan
@@ -43,7 +43,7 @@ def test_groupby_in_lookup_drops_sort(db):
 
 def test_groupby_sort_column_not_projected(db):
     # 排序列不在 SELECT 投影里（只投影 COUNT），仍靠 GROUP BY 键识别。
-    sql = "SELECT COUNT(*) FROM t WHERE a > 0 GROUP BY a ORDER BY a"
+    sql = "SELECT COUNT(*) FROM t WHERE a IN (1, 2) GROUP BY a ORDER BY a"
     plan = _plan(db, sql)
     assert "[order=1]" in plan, plan
     assert not plan.startswith("Sort"), plan
@@ -52,7 +52,7 @@ def test_groupby_sort_column_not_projected(db):
 
 def test_having_keeps_elimination(db):
     # HAVING 在 Aggregate 与 Project 之间插了 Filter，仍保序可消除。
-    sql = "SELECT a, COUNT(*) FROM t WHERE a > 0 GROUP BY a HAVING COUNT(*) > 2 ORDER BY a"
+    sql = "SELECT a, COUNT(*) FROM t WHERE a IN (1, 2) GROUP BY a HAVING COUNT(*) > 2 ORDER BY a"
     plan = _plan(db, sql)
     assert "[order=1]" in plan, plan
     assert not plan.startswith("Sort"), plan
