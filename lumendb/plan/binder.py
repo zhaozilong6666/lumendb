@@ -1044,7 +1044,10 @@ class Binder:
 
         return Window(
             child=child,
-            specs=self._window_passes,
+            # 外层 bind_select 会 reset_aggregates() 清空 _window_passes；
+            # CTE/派生表里的 Window 节点必须与 binder 状态解耦，否则其
+            # specs 会被清空、窗口列不再追加，导致引用窗口列的投影越界。
+            specs=list(self._window_passes),
             describe_parts=describe_parts,
             columns=columns,
             estimated=CostEstimate(
