@@ -531,6 +531,20 @@ class Replica:
         # 已经应用过的记录也过滤掉：重取批次里的 COMMIT 会被当成"新边界"，
         # 把后面真正的半个事务误判成可以应用。
         todo = [r for r in todo if r.lsn > self._applied_lsn]
+        # 异步传输可能乱序交付同一批 WAL（重传、多路径、换连接重取）。
+        # 先按 LSN 排序再找事务边界：否则一条晚到的 COMMIT 会被当成批尾
+        # 边界应用，把 applied_lsn 推到批尾，早于它的记录从此永远追不上。
+        todo.sort(key=lambda r: r.lsn)
+        # 排序不能凭空补齐缺口：在归入暂存区前就拒绝不连续批次，避免
+        # _pending_end_lsn 越过缺失记录、让 _fetch_cursor 跳过它们。
+        if todo and self._expected_end_lsn and todo[0].lsn != self._expected_end_lsn:
+            raise StorageError(
+                "复制记录不连续，拒绝跳过缺失的 WAL",
+                detail=(
+                    f"expected_lsn={self._expected_end_lsn} "
+                    f"got_lsn={todo[0].lsn}"
+                ),
+            )
         total = len(todo)
         if not total:
             return 0
