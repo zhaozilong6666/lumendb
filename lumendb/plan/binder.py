@@ -241,6 +241,19 @@ def _column_range_pair(expr, schema=None):
     return None
 
 
+def _predicate_column(expr) -> Optional[tuple]:
+    """返回单列谓词作用的 ``(table, name)``，无法识别时返回 None。"""
+    if isinstance(expr, BinaryOp) and expr.op in ("=", ">", ">=", "<", "<="):
+        pair = _column_literal_pair(expr)
+        if pair[0] is None:
+            pair = _column_range_pair(expr)
+        if pair is not None:
+            return pair[0].table, pair[0].name
+    if isinstance(expr, Between) and not expr.negated and isinstance(expr.operand, ColumnRef):
+        return expr.operand.table, expr.operand.name
+    return None
+
+
 def _stats_range_selectivity(catalog, ref: ColumnRef, schema: Schema, low, high) -> Optional[float]:
     try:
         index = schema.resolve(ref.table, ref.name)
@@ -3044,9 +3057,15 @@ class Binder:
         """给常见谓词选择率；有 ANALYZE 统计时优先用列级 n_distinct。"""
         if isinstance(expr, BinaryOp):
             if expr.op == "AND":
-                return self._predicate_selectivity(
-                    expr.left, schema
-                ) * self._predicate_selectivity(expr.right, schema)
+                left = self._predicate_selectivity(expr.left, schema)
+                right = self._predicate_selectivity(expr.right, schema)
+                # 同列上的多个范围/等值条件相互关联（如 id>=10 AND id<=40），
+                # 按独立事件相乘会低估选择率，与索引范围路径的估算不一致，
+                # 甚至让 OR 分支的估算低于其中一支。取较窄选择率与索引路径对齐。
+                lc, rc = _predicate_column(expr.left), _predicate_column(expr.right)
+                if lc is not None and lc == rc:
+                    return min(left, right)
+                return left * right
             if expr.op == "OR":
                 left = self._predicate_selectivity(expr.left, schema)
                 right = self._predicate_selectivity(expr.right, schema)
