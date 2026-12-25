@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff)
         shell: bash
         run: |
           set -o pipefail
@@ -113,6 +113,7 @@ jobs:
             tests/unit/test_query_fuzz_oracle.py \
             tests/unit/test_coverage_guided_fuzz_oracle.py \
             tests/unit/test_complex_grammar_fuzz_oracle.py \
+            tests/unit/test_cascaded_join_rewrite_oracle.py \
             tests/unit/test_numeric_oracle.py \
             tests/unit/test_plan_differential_oracle.py \
             tests/unit/test_join_rewrite_toggle_oracle.py \
