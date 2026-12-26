@@ -320,7 +320,7 @@ class Schema:
         if not matches:
             hint = ""
             if qualifier:
-                tables = {c.qualifier for c in self.columns}
+                tables = {c.qualifier for c in self.columns if c.qualifier}
                 if qualifier not in tables:
                     hint = f"可用表：{', '.join(sorted(tables))}"
                 else:
@@ -333,7 +333,9 @@ class Schema:
                 hint=hint,
             )
         if len(matches) > 1:
-            owners = ", ".join(self.columns[i].qualifier for i in matches)
+            owners = ", ".join(
+                self.columns[i].qualifier or "<anonymous>" for i in matches
+            )
             raise AmbiguousColumnError(
                 f"列名 {name!r} 有歧义",
                 detail=f"多张表都有该列：{owners}",

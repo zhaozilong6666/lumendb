@@ -43,7 +43,9 @@ from pathlib import Path
 from typing import Optional
 
 
-class PowerCut(Exception):
+class PowerCut(BaseException):
+    # 真实掉电不会被引擎的 except Exception 捕获后继续跑 abort/cleanup；
+    # 继承 BaseException 让崩溃立即穿透所有提示性失败处理路径。
     """在断电点从引擎内部抛出来，让工作负载立刻停手。"""
 
 
