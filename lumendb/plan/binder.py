@@ -556,6 +556,9 @@ class Binder:
         #: 当前是否允许出现窗口调用。WHERE / GROUP BY / HAVING 以及窗口自己
         #: 的参数、PARTITION BY、ORDER BY 里都不允许（SQL 标准如此）。
         self._window_allowed: bool = True
+        #: 聚合第一遍只为登记聚合槽位而 compile；此时不能按基表 schema 注册
+        #: 窗口趟，否则 OVER 的列下标会在聚合输出行上错位。
+        self._suppress_window_passes: bool = False
         #: 当前 SELECT 的 WINDOW 子句：name -> 原始 WindowSpec（可能带 ref）。
         #: 由 bind_select 的作用域包装设置/恢复；命名引用在窗口调用处展开。
         self._named_windows: dict[str, Any] = {}
@@ -961,6 +964,8 @@ class Binder:
         """
         spec = expr.over
         assert spec is not None
+        if self._suppress_window_passes:
+            return (lambda ctx: None, self._window_result_type(expr, schema))
         # 命名窗口（OVER w / OVER (w ...)）先展开成完整定义：pass 的
         # PARTITION BY / ORDER BY 必须按展开后的 spec 编译，否则继承的
         # 排序/分区会丢失。
@@ -3860,20 +3865,24 @@ class Binder:
         # ORDER BY 里如果是 SELECT 的输出别名，在这里解析会失败（输入 schema
         # 里没有这一列），留给输出层处理即可。
         aliases = {item.alias.lower() for item in select.items if item.alias}
-        for item in select.items:
-            if not isinstance(item.expr, Star):
-                self.compile(item.expr, schema, allow_agg=True)
-        if select.having is not None:
-            self.compile(select.having, schema, allow_agg=True)
-        for item in select.order_by:
-            expr = item.expr
-            if (
-                isinstance(expr, ColumnRef)
-                and expr.table is None
-                and expr.name.lower() in aliases
-            ):
-                continue
-            self.compile(expr, schema, allow_agg=True)
+        self._suppress_window_passes = True
+        try:
+            for item in select.items:
+                if not isinstance(item.expr, Star):
+                    self.compile(item.expr, schema, allow_agg=True)
+            if select.having is not None:
+                self.compile(select.having, schema, allow_agg=True)
+            for item in select.order_by:
+                expr = item.expr
+                if (
+                    isinstance(expr, ColumnRef)
+                    and expr.table is None
+                    and expr.name.lower() in aliases
+                ):
+                    continue
+                self.compile(expr, schema, allow_agg=True)
+        finally:
+            self._suppress_window_passes = False
 
         agg_schema = Schema(
             group_cols
@@ -3911,16 +3920,27 @@ class Binder:
         没有发生替换的子树原样返回，保证聚合函数对象还是同一个（聚合槽位
         是按对象身份登记的）。
         """
-        if isinstance(expr, ColumnRef):
-            try:
-                index = base_schema.resolve(expr.table, expr.name)
-            except (ColumnNotFoundError, AmbiguousColumnError):
-                index = None
-            if index is not None and index in column_group:
-                return ColumnRef(None, column_group[index])
-        key = render_expr(expr).lower()
-        if key in expr_group:
-            return ColumnRef(None, expr_group[key])
+        # 聚合函数的参数作用在分组前的基表行上（如 SUM(a) 里的 a 是原表列，
+        # 不是分组输出行里的 $g0）；而且改写会生成新的 FunctionCall 对象，
+        # 破坏"按对象身份复用聚合槽位"的约定，导致第二遍又登记一个新槽位、
+        # 读越界的聚合输出列。整棵聚合调用保持原样。
+        if (
+            isinstance(expr, FunctionCall)
+            and expr.over is None
+            and expr.name.upper() in AGGREGATE_FUNCTIONS
+        ):
+            return expr
+        if isinstance(expr, Expr):
+            if isinstance(expr, ColumnRef):
+                try:
+                    index = base_schema.resolve(expr.table, expr.name)
+                except (ColumnNotFoundError, AmbiguousColumnError):
+                    index = None
+                if index is not None and index in column_group:
+                    return ColumnRef(None, column_group[index])
+            key = render_expr(expr).lower()
+            if key in expr_group:
+                return ColumnRef(None, expr_group[key])
         if not dataclasses.is_dataclass(expr):
             return expr
 
@@ -3928,17 +3948,17 @@ class Binder:
         updates: dict[str, Any] = {}
         for field in dataclasses.fields(expr):
             value = getattr(expr, field.name)
-            if isinstance(value, Expr):
+            if isinstance(value, Expr) or dataclasses.is_dataclass(value):
                 new = self._rewrite_group_refs(
                     value, base_schema, column_group, expr_group
                 )
                 if new is not value:
                     updates[field.name] = new
                     changed = True
-            elif isinstance(value, list):
+            elif isinstance(value, (list, tuple)):
                 items = []
                 for item in value:
-                    if isinstance(item, Expr):
+                    if isinstance(item, Expr) or dataclasses.is_dataclass(item):
                         new_item = self._rewrite_group_refs(
                             item, base_schema, column_group, expr_group
                         )
@@ -3948,7 +3968,9 @@ class Binder:
                     else:
                         items.append(item)
                 if changed:
-                    updates[field.name] = items
+                    updates[field.name] = (
+                        tuple(items) if isinstance(value, tuple) else items
+                    )
         if not changed:
             return expr
         return dataclasses.replace(expr, **updates)
