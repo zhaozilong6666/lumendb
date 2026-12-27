@@ -21,7 +21,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4"]
+dev = ["pytest>=7.4", "duckdb>=1.1"]
 
 [project.scripts]
 lumendb = "lumendb.cli:main"
