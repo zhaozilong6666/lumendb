@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tempfile
+import random
 from collections import Counter
 from pathlib import Path
 
@@ -103,6 +104,9 @@ QUERIES = [
     "WITH iv AS (SELECT id, a, b FROM t WHERE b IS NOT NULL) SELECT a, SUM(b) FROM iv GROUP BY a ORDER BY a",
     "SELECT a FROM t WHERE a > 2 AND b IS NOT NULL UNION SELECT a FROM u WHERE a < 6 ORDER BY a",
     "SELECT a, b FROM t WHERE a IS NULL OR b IS NULL OR a > 8 ORDER BY id",
+    "SELECT a, b FROM t ORDER BY 1, 2 NULLS LAST LIMIT 5",
+    "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY 2 DESC, 1 NULLS LAST",
+    "SELECT id, a, SUM(b) OVER (PARTITION BY a ORDER BY id) FROM t ORDER BY 1, 2, 3 NULLS LAST",
 ]
 
 
@@ -123,3 +127,119 @@ def test_negative_control_detects_row_mutation(pair_db):
     r1 = _lum(lum, "SELECT id, a FROM t WHERE a > 50 ORDER BY id")
     r2 = _duck(duck, "SELECT id, a FROM t WHERE a > 50 ORDER BY id")
     assert r1 != r2
+
+
+def _lit(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, str):
+        return "'" + v.replace("'", "''") + "'"
+    return str(v)
+
+
+def _rows_for(rng, n, with_str):
+    rows = []
+    for i in range(n):
+        a = rng.choice([None, 0, 1, 2, 3, 4, 5, 8])
+        b = rng.choice([None, 0, 1, 2, 3, 4, 7])
+        if with_str:
+            rows.append((i + 1, a, b, rng.choice([None, "abc1", "abc2", "ABD", "xyz"])))
+        else:
+            rows.append((i + 1, a, b))
+    return rows
+
+
+T_ATOMS = [
+    "t.a > 3", "t.a <= 2", "t.a = t.b", "t.a IS NULL", "t.b IS NOT NULL",
+    "t.a IN (1, 3, 5)", "t.a NOT IN (2, 4)", "t.b BETWEEN 1 AND 4",
+    "t.s LIKE 'a%'", "t.s = 'abc1'",
+]
+U_ATOMS = [
+    "u.a > 2", "u.b IS NULL", "t.a > u.a", "t.a = u.a", "t.b < u.b",
+]
+FROM_CLAUSES = [
+    "FROM t",
+    "FROM t JOIN u ON t.a = u.a",
+    "FROM t LEFT JOIN u ON t.a = u.a",
+]
+PLAIN_ITEMS = [
+    ["t.id", "t.a", "t.b", "t.s"],
+    ["t.id", "COALESCE(t.b, t.a)", "t.a"],
+    ["t.id", "CASE WHEN t.b IS NULL THEN -1 ELSE t.b END"],
+    ["t.a", "t.b"],
+]
+JOIN_PLAIN_ITEMS = [["t.id", "COALESCE(t.b, t.a)", "COALESCE(u.b, -1)"]]
+GROUP_ITEMS = [
+    (["t.a", "COUNT(*)", "SUM(t.b)", "AVG(t.b)"], "GROUP BY t.a"),
+    (["t.a", "t.b", "COUNT(*)"], "GROUP BY t.a, t.b"),
+    (["t.a", "COUNT(DISTINCT t.b)", "MIN(t.b)", "MAX(t.b)"], "GROUP BY t.a"),
+]
+AGG_ITEMS = [["COUNT(*)", "SUM(t.a)", "AVG(t.a)"]]
+LIMITS = ["", "LIMIT 3", "LIMIT 0"]
+
+
+def _make_query(rng):
+    frm = rng.choice(FROM_CLAUSES)
+    choice = rng.randrange(6)
+    if choice < 3:
+        pool = PLAIN_ITEMS + (JOIN_PLAIN_ITEMS if "JOIN u" in frm else [])
+        src, grp, hav = rng.choice(pool), "", ""
+    elif choice < 5:
+        src, grp = rng.choice(GROUP_ITEMS)
+        hav = rng.choice(["", "HAVING COUNT(*) > 1", "HAVING SUM(t.b) IS NOT NULL"])
+    else:
+        src, grp, hav = rng.choice(AGG_ITEMS), "", ""
+    where = ""
+    if rng.random() < 0.6:
+        pool = T_ATOMS + (U_ATOMS if "JOIN u" in frm else [])
+        parts = [rng.choice(pool) for _ in range(rng.choice([1, 2, 3]))]
+        where = "WHERE " + rng.choice([" AND ", " OR "]).join(parts)
+    # 输出序号 + NULLS LAST 消除 NULL 排序方向差异；同时覆盖 ORDER BY 列序号路径。
+    order = "ORDER BY " + ", ".join(str(i) for i in range(1, len(src) + 1)) + " NULLS LAST"
+    limit = rng.choice(LIMITS)
+    return f"SELECT {', '.join(src)} {frm} {where} {grp} {hav} {order} {limit}".replace("  ", " ").strip()
+
+
+@pytest.mark.parametrize("seed", list(range(40)))
+def test_random_duckdb_diff(seed):
+    """随机共同 SQL 子集差分：40 seeds × 8 查询 × 有/无索引。"""
+    rng = random.Random(seed)
+    root = Path(tempfile.mkdtemp())
+    lum = Database(root / "lumendb")
+    duck = duckdb.connect(str(root / "duckdb"))
+    lum.execute_one("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, s TEXT)")
+    lum.execute_one("CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT)")
+    duck.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, s TEXT)")
+    duck.execute("CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT)")
+    for row in _rows_for(rng, 12, True):
+        lit = ", ".join(_lit(v) for v in row)
+        lum.execute_one(f"INSERT INTO t VALUES ({lit})")
+        duck.execute(f"INSERT INTO t VALUES ({lit})")
+    for row in _rows_for(rng, 6, False):
+        lit = ", ".join(_lit(v) for v in row)
+        lum.execute_one(f"INSERT INTO u VALUES ({lit})")
+        duck.execute(f"INSERT INTO u VALUES ({lit})")
+    if seed % 2 == 0:
+        lum.execute_one("CREATE INDEX ix_t_a ON t (a)")
+        lum.execute_one("ANALYZE t")
+        lum.execute_one("ANALYZE u")
+    try:
+        for q in range(8):
+            sql = _make_query(rng)
+            r1, r2 = _lum(lum, sql), _duck(duck, sql)
+            assert r1[0] == r2[0] == "ok", (seed, q, sql, r1, r2)
+            assert r1[1] == r2[1], (seed, q, sql, r1, r2)
+    finally:
+        lum.close()
+        duck.close()
+
+
+def test_order_by_ordinal_never_sorts_constant(pair_db):
+    """ORDER BY 列序号必须指向输出列；越界序号必须显式报错，不能静默不排序。"""
+    lum, duck = pair_db
+    sql = "SELECT a, b FROM t ORDER BY 1, 2 NULLS LAST LIMIT 5"
+    assert _lum(lum, sql) == _duck(duck, sql)
+    sql_desc = "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY 2 DESC, 1 NULLS LAST"
+    assert _lum(lum, sql_desc) == _duck(duck, sql_desc)
+    with pytest.raises(LumenError):
+        lum.execute_one("SELECT a, b FROM t ORDER BY 3 NULLS LAST")

@@ -2051,6 +2051,20 @@ class Binder:
                     src_col = (
                         proj_src_cols[index] if index < len(proj_src_cols) else None
                     )
+            elif isinstance(item.expr, Literal) and isinstance(
+                item.expr.value, int
+            ) and not isinstance(item.expr.value, bool):
+                ordinal = item.expr.value
+                if 1 <= ordinal <= len(proj_cols):
+                    index = ordinal - 1
+                    src_col = (
+                        proj_src_cols[index] if index < len(proj_src_cols) else None
+                    )
+                else:
+                    raise NotSupportedError(
+                        f"ORDER BY 列序号 {ordinal} 超出输出列范围 1..{len(proj_cols)}",
+                        hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
+                    )
             if index is None:
                 if isinstance(item.expr, ColumnRef):
                     src_col = item.expr.name.lower()
