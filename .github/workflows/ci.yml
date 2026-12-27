@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency + limited-plan cost + setop/CTE/TopN/window toggles + replica causality clocks + async group-commit crash + group-refs rewrite + inner join set-theoretic + bitemporal orthogonality)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency + limited-plan cost + setop/CTE/TopN/window toggles + replica causality clocks + async group-commit crash + group-refs rewrite + inner join set-theoretic + bitemporal orthogonality + ValScope approximation)
         shell: bash
         run: |
           set -o pipefail
@@ -137,6 +137,7 @@ jobs:
             tests/stress/test_group_refs_rewrite_oracle.py \
             tests/stress/test_inner_join_set_oracle.py \
             tests/stress/test_bitemporal_orthogonality_oracle.py \
+            tests/unit/test_valscope_approximation_oracle.py \
             tests/stress/test_snapshot_isolation_graph_oracle.py \
             tests/stress/test_watchdog_fault_injection.py \
             -q 2>&1 | tee oracles.log
