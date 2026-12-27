@@ -95,9 +95,10 @@ CASES: list[tuple[str, str, str]] = [
         "GROUP BY k ORDER BY k",
     ),
     (
-        "列分组 + 投影中同形列",
-        "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a",
-        "SELECT a, COUNT(*) FROM (SELECT a FROM t) AS g GROUP BY a ORDER BY a",
+        "列分组 + 投影中同形列 + 聚合参数同形列",
+        "SELECT a, COUNT(*), SUM(a), MIN(a), MAX(a) FROM t GROUP BY a ORDER BY a",
+        "SELECT a, COUNT(*), SUM(a), MIN(a), MAX(a) "
+        "FROM (SELECT a FROM t) AS g GROUP BY a ORDER BY a",
     ),
     (
         "双列分组 + 窗口 PARTITION BY 两列",

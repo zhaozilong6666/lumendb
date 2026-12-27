@@ -3865,6 +3865,7 @@ class Binder:
         # ORDER BY 里如果是 SELECT 的输出别名，在这里解析会失败（输入 schema
         # 里没有这一列），留给输出层处理即可。
         aliases = {item.alias.lower() for item in select.items if item.alias}
+        suppress_prev = self._suppress_window_passes
         self._suppress_window_passes = True
         try:
             for item in select.items:
@@ -3882,7 +3883,7 @@ class Binder:
                     continue
                 self.compile(expr, schema, allow_agg=True)
         finally:
-            self._suppress_window_passes = False
+            self._suppress_window_passes = suppress_prev
 
         agg_schema = Schema(
             group_cols
@@ -3931,6 +3932,14 @@ class Binder:
         ):
             return expr
         if isinstance(expr, Expr):
+            # 聚合函数的参数在基表行上求值，不能换成聚合输出行的合成分组列；
+            # 否则 SUM(a % 2) 在 GROUP BY a % 2 时会读不存在的 $g0。
+            if (
+                isinstance(expr, FunctionCall)
+                and expr.over is None
+                and expr.name.upper() in AGGREGATE_FUNCTIONS
+            ):
+                return expr
             if isinstance(expr, ColumnRef):
                 try:
                     index = base_schema.resolve(expr.table, expr.name)
