@@ -770,7 +770,11 @@ class Binder:
                     return a / b
                 if b == 0:
                     raise TypeMismatchError("取模的除数为 0")
-                return a % b
+                # SQL 取模符号跟随被除数（向零截断），不是 Python 的向下取整余数。
+                if isinstance(a, int) and isinstance(b, int):
+                    r = abs(a) % abs(b)
+                    return -r if a < 0 else r
+                return math.fmod(a, b)
 
             return _arith, result_type
 

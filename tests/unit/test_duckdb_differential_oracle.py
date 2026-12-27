@@ -107,6 +107,9 @@ QUERIES = [
     "SELECT a, b FROM t ORDER BY 1, 2 NULLS LAST LIMIT 5",
     "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY 2 DESC, 1 NULLS LAST",
     "SELECT id, a, SUM(b) OVER (PARTITION BY a ORDER BY id) FROM t ORDER BY 1, 2, 3 NULLS LAST",
+    "SELECT id, a % 2, (a + b) % 3 FROM t ORDER BY 1, 2, 3 NULLS LAST",
+    "SELECT a % 2, COUNT(*), SUM(b) FROM t GROUP BY a % 2 ORDER BY 1, 2, 3 NULLS LAST",
+    "SELECT id, a FROM t WHERE a % 2 = 1 OR (a + b) % 3 = -1 ORDER BY 1, 2 NULLS LAST",
 ]
 
 
@@ -140,8 +143,8 @@ def _lit(v):
 def _rows_for(rng, n, with_str):
     rows = []
     for i in range(n):
-        a = rng.choice([None, 0, 1, 2, 3, 4, 5, 8])
-        b = rng.choice([None, 0, 1, 2, 3, 4, 7])
+        a = rng.choice([None, -3, 0, 1, 2, 3, 4, 5, 8])
+        b = rng.choice([None, -2, 0, 1, 2, 3, 4, 7])
         if with_str:
             rows.append((i + 1, a, b, rng.choice([None, "abc1", "abc2", "ABD", "xyz"])))
         else:
@@ -153,6 +156,7 @@ T_ATOMS = [
     "t.a > 3", "t.a <= 2", "t.a = t.b", "t.a IS NULL", "t.b IS NOT NULL",
     "t.a IN (1, 3, 5)", "t.a NOT IN (2, 4)", "t.b BETWEEN 1 AND 4",
     "t.s LIKE 'a%'", "t.s = 'abc1'",
+    "t.a % 2 = 1", "(t.a + t.b) % 3 = -1",
 ]
 U_ATOMS = [
     "u.a > 2", "u.b IS NULL", "t.a > u.a", "t.a = u.a", "t.b < u.b",
@@ -167,12 +171,14 @@ PLAIN_ITEMS = [
     ["t.id", "COALESCE(t.b, t.a)", "t.a"],
     ["t.id", "CASE WHEN t.b IS NULL THEN -1 ELSE t.b END"],
     ["t.a", "t.b"],
+    ["t.id", "t.a % 2", "(t.a + t.b) % 3"],
 ]
 JOIN_PLAIN_ITEMS = [["t.id", "COALESCE(t.b, t.a)", "COALESCE(u.b, -1)"]]
 GROUP_ITEMS = [
     (["t.a", "COUNT(*)", "SUM(t.b)", "AVG(t.b)"], "GROUP BY t.a"),
     (["t.a", "t.b", "COUNT(*)"], "GROUP BY t.a, t.b"),
     (["t.a", "COUNT(DISTINCT t.b)", "MIN(t.b)", "MAX(t.b)"], "GROUP BY t.a"),
+    (["t.a % 2", "COUNT(*)", "SUM(t.b)"], "GROUP BY t.a % 2"),
 ]
 AGG_ITEMS = [["COUNT(*)", "SUM(t.a)", "AVG(t.a)"]]
 LIMITS = ["", "LIMIT 3", "LIMIT 0"]
@@ -243,3 +249,14 @@ def test_order_by_ordinal_never_sorts_constant(pair_db):
     assert _lum(lum, sql_desc) == _duck(duck, sql_desc)
     with pytest.raises(LumenError):
         lum.execute_one("SELECT a, b FROM t ORDER BY 3 NULLS LAST")
+
+
+@pytest.mark.parametrize(
+    "expr",
+    ["(-7) % 3", "7 % (-3)", "(-7) % (-3)", "0 % (-3)", "(-3.5) % 2", "3.5 % (-2)"],
+)
+def test_modulo_sign_follows_dividend(pair_db, expr):
+    """SQL 取模符号跟随被除数（向零截断），不能用 Python 的 floor 余数。"""
+    lum, duck = pair_db
+    sql = f"SELECT {expr}"
+    assert _lum(lum, sql) == _duck(duck, sql), (expr, _lum(lum, sql), _duck(duck, sql))
