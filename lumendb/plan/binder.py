@@ -298,6 +298,8 @@ class Schema:
         columns: Iterable[SchemaColumn],
         *,
         default_qualifier: Optional[str] = None,
+        hidden_unqualified: frozenset[int] = frozenset(),
+        star_order: Optional[tuple[int, ...]] = None,
     ) -> None:
         self.columns = list(columns)
         # 冲突更新时 schema 同时含旧行和 excluded 行；未限定的列名
@@ -305,6 +307,11 @@ class Schema:
         self.default_qualifier = (
             default_qualifier.lower() if default_qualifier else None
         )
+        #: USING / NATURAL JOIN 合并列的原始左右列下标；未限定列名应落到
+        #: 追加的 COALESCE 列，但仍允许用 l.id / r.id 读取原始值。
+        self.hidden_unqualified = hidden_unqualified
+        #: 未限定 ``*`` 的输出列下标顺序（合并列替换左列、跳过右列）。
+        self.star_order = star_order
 
     def __len__(self) -> int:
         return len(self.columns)
@@ -312,10 +319,13 @@ class Schema:
     def resolve(self, table: Optional[str], name: str) -> int:
         lowered = name.lower()
         qualifier = table.lower() if table else self.default_qualifier
+        hidden = self.hidden_unqualified if qualifier is None else frozenset()
         matches = [
             i
             for i, col in enumerate(self.columns)
-            if col.name == lowered and (qualifier is None or col.qualifier == qualifier)
+            if col.name == lowered
+            and (qualifier is None or col.qualifier == qualifier)
+            and i not in hidden
         ]
         if not matches:
             hint = ""
@@ -347,7 +357,15 @@ class Schema:
         return self.columns[index].type
 
     def concat(self, other: "Schema") -> "Schema":
-        return Schema(self.columns + other.columns)
+        offset = len(self.columns)
+        left_star = self.star_order or tuple(range(offset))
+        right_star = other.star_order or tuple(range(len(other.columns)))
+        return Schema(
+            self.columns + other.columns,
+            hidden_unqualified=self.hidden_unqualified
+            | frozenset(offset + i for i in other.hidden_unqualified),
+            star_order=left_star + tuple(offset + i for i in right_star),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1604,15 +1622,23 @@ class Binder:
             if isinstance(item.expr, Star):
                 if item.expr.table:
                     wanted = item.expr.table.lower()
-                    picked = [c for c in schema.columns if c.qualifier == wanted]
-                    if not picked:
+                    indices = [
+                        i
+                        for i, c in enumerate(schema.columns)
+                        if c.qualifier == wanted
+                    ]
+                    if not indices:
                         raise TableNotFoundError(
                             f"没有名为 {item.expr.table} 的表"
                         )
                 else:
-                    picked = list(schema.columns)
-                for col in picked:
-                    index = schema.resolve(col.qualifier, col.name)
+                    indices = list(
+                        schema.star_order
+                        if schema.star_order is not None
+                        else range(len(schema.columns))
+                    )
+                for index in indices:
+                    col = schema.columns[index]
                     fns.append(lambda ctx, i=index: ctx.row[i])
                     cols.append(OutputColumn(col.name, col.type))
                 continue
@@ -2043,13 +2069,21 @@ class Binder:
             if isinstance(item.expr, Star):
                 if item.expr.table:
                     wanted = item.expr.table.lower()
-                    picked = [c for c in out_schema.columns if c.qualifier == wanted]
-                    if not picked:
+                    indices = [
+                        i
+                        for i, c in enumerate(out_schema.columns)
+                        if c.qualifier == wanted
+                    ]
+                    if not indices:
                         raise TableNotFoundError(f"没有名为 {item.expr.table} 的表")
                 else:
-                    picked = list(out_schema.columns)
-                for col in picked:
-                    index = out_schema.resolve(col.qualifier, col.name)
+                    indices = list(
+                        out_schema.star_order
+                        if out_schema.star_order is not None
+                        else range(len(out_schema.columns))
+                    )
+                for index in indices:
+                    col = out_schema.columns[index]
                     self._record_column_dependency(col)
                     proj_fns.append(lambda ctx, i=index: ctx.row[i])
                     proj_cols.append(OutputColumn(col.name, col.type))
@@ -3852,13 +3886,53 @@ class Binder:
         for join in ref.joins:
             right_node, right_schema = self._bind_relation(join.table)
             merged = schema.concat(right_schema)
+            merged_on = merged
+            on_ast = join.on
+            coalesce_cols: list[tuple[int, int, str]] = []
+            if join.using_cols is not None or join.natural:
+                left_names = {c.name: i for i, c in enumerate(schema.columns)}
+                right_names = {c.name: i for i, c in enumerate(right_schema.columns)}
+                if join.natural:
+                    join_cols = [n for n in left_names if n in right_names]
+                else:
+                    join_cols = []
+                    for raw in join.using_cols or ():
+                        n = raw.lower()
+                        if n not in left_names or n not in right_names:
+                            raise BinderError(f"USING 列 '{raw}' 在两侧都存在才能连接")
+                        if n not in join_cols:
+                            join_cols.append(n)
+                conds = []
+                for n in join_cols:
+                    li, ri = left_names[n], right_names[n]
+                    lq, rq = schema.columns[li].qualifier, right_schema.columns[ri].qualifier
+                    conds.append(
+                        BinaryOp("=", ColumnRef(lq or None, n), ColumnRef(rq or None, n))
+                    )
+                    coalesce_cols.append(
+                        (li, len(schema.columns) + ri, merged.columns[li].type)
+                    )
+                # 串联 USING 时左表未限定名指向其 COALESCE 列；右表连接列
+                # 在编译 ON 时不能与之歧义，但限定名 l2.id 仍需可解析。
+                merged_on = Schema(
+                    merged.columns,
+                    hidden_unqualified=merged.hidden_unqualified
+                    | frozenset(
+                        len(schema.columns) + right_names[n] for n in join_cols
+                    ),
+                    star_order=merged.star_order,
+                )
+                if conds:
+                    on_ast = conds[0]
+                    for cond in conds[1:]:
+                        on_ast = BinaryOp("AND", on_ast, cond)
             on_fn = None
-            if join.on is not None:
-                on_fn, _ = self.compile(join.on, merged, allow_agg=False)
+            if on_ast is not None:
+                on_fn, _ = self.compile(on_ast, merged_on if coalesce_cols else merged, allow_agg=False)
             hash_keys, hash_labels = ((), ())
             if join.kind in ("INNER", "LEFT"):
                 hash_keys, hash_labels = self._equi_keys(
-                    join.on, merged, len(schema)
+                    on_ast, merged_on if coalesce_cols else merged, len(schema)
                 )
             left_est = self._node_estimate(node)
             right_est = self._node_estimate(right_node)
@@ -3883,7 +3957,46 @@ class Binder:
                     build_side="left" if build_left else "right",
                 ),
             )
-            schema = merged
+            if coalesce_cols:
+                exprs: list[Callable[[EvalContext], Any]] = [
+                    (lambda ctx, i=i: ctx.row[i]) for i in range(len(merged.columns))
+                ]
+                proj_cols = list(merged.columns)
+                coalesce_at: dict[int, int] = {}
+                skip = {ri for _, ri, _ in coalesce_cols}
+                base_star = list(
+                    merged.star_order
+                    if merged.star_order is not None
+                    else range(len(merged.columns))
+                )
+                hidden = set()
+                for li, ri, typ in coalesce_cols:
+                    ci = len(proj_cols)
+                    proj_cols.append(SchemaColumn("", merged.columns[li].name, typ))
+                    exprs.append(
+                        lambda ctx, li=li, ri=ri: (
+                            ctx.row[ri] if ctx.row[li] is None else ctx.row[li]
+                        )
+                    )
+                    coalesce_at[li] = ci
+                    hidden.add(li)
+                    hidden.add(ri)
+                star_order = tuple(
+                    coalesce_at.get(i, i) for i in base_star if i not in skip
+                )
+                node = Project(
+                    child=node,
+                    exprs=exprs,
+                    columns=[OutputColumn(c.name, c.type) for c in proj_cols],
+                    estimated=self._node_estimate(node),
+                )
+                schema = Schema(
+                    proj_cols,
+                    hidden_unqualified=merged.hidden_unqualified | frozenset(hidden),
+                    star_order=star_order,
+                )
+            else:
+                schema = merged
         return node, schema
 
     def _bind_aggregate(
@@ -3900,6 +4013,12 @@ class Binder:
         expr_group: dict[str, str] = {}
         # SQL 标准的 GROUP BY 列序号指向 SELECT 输出项（从 1 开始）。
         group_exprs: list[Expr] = []
+        # DuckDB / PostgreSQL 允许 GROUP BY 引用 SELECT 输出别名。
+        select_aliases = {
+            item.alias.lower(): item.expr
+            for item in select.items
+            if item.alias
+        }
         for gexpr in select.group_by:
             if (
                 isinstance(gexpr, Literal)
@@ -3913,6 +4032,12 @@ class Binder:
                         hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
                     )
                 gexpr = select.items[ordinal - 1].expr
+            elif (
+                isinstance(gexpr, ColumnRef)
+                and gexpr.table is None
+                and gexpr.name.lower() in select_aliases
+            ):
+                gexpr = select_aliases[gexpr.name.lower()]
             group_exprs.append(gexpr)
         for i, gexpr in enumerate(group_exprs):
             synthetic = f"$g{i}"

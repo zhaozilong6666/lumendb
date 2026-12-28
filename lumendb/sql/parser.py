@@ -1670,7 +1670,7 @@ class Parser:
             alias = None
             if self._match_kw("AS"):
                 alias = self._parse_ident("别名")
-            elif self._cur.kind == "ident":
+            elif self._cur.kind == "ident" and not self._join_clause_ahead():
                 alias = self._advance().value
             if alias is None:
                 raise self._error("FROM 里的子查询必须提供别名")
@@ -1693,7 +1693,7 @@ class Parser:
             if self._cur.is_keyword("AS") and not self._peek_word("OF"):
                 self._advance()
                 alias = self._parse_ident("别名")
-            elif self._cur.kind == "ident" and not (
+            elif self._cur.kind == "ident" and not self._join_clause_ahead() and not (
                 self._cur.value.upper() == "FOR"
                 and (
                     self._peek_word("SYSTEM_TIME")
@@ -1712,7 +1712,7 @@ class Parser:
         if self._cur.is_keyword("AS") and not self._peek_word("OF"):
             self._advance()
             alias = self._parse_ident("别名")
-        elif self._cur.kind == "ident" and not (
+        elif self._cur.kind == "ident" and not self._join_clause_ahead() and not (
             # ``FOR SYSTEM_TIME AS OF`` / ``FOR VALID_TIME AS OF`` 的 FOR 都
             # 不是别名；``FOR ALL VALID_TIME`` 同理（这里只关心时间子句）。
             self._cur.value.upper() == "FOR"
@@ -1734,6 +1734,13 @@ class Parser:
             names.append(self._parse_ident("列别名"))
         self._expect_punct("rparen", ")")
         return names
+
+    def _join_clause_ahead(self) -> bool:
+        """别名位置遇到 JOIN 子句关键字时不能把关键字当表别名吃掉。"""
+        return (
+            self._cur.value.upper() in ("USING", "NATURAL")
+            or self._cur.is_keyword("ON")
+        )
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
         """解析历史读子句：``AS OF SYSTEM TIME <目标>`` 或 ``FOR SYSTEM_TIME AS OF <目标>``。
@@ -1804,7 +1811,7 @@ class Parser:
         # 必须放在历史子句之后，避免和 AS OF 的 AS 混淆。
         if self._match_kw("AS"):
             ref.alias = self._parse_ident("别名")
-        elif self._cur.kind == "ident":
+        elif self._cur.kind == "ident" and not self._join_clause_ahead():
             ref.alias = self._advance().value
 
     def _parse_valid_time_target(self, ref: TableRef) -> None:
@@ -1884,6 +1891,7 @@ class Parser:
         while True:
             kind: Optional[str] = None
             cross = False
+            natural = self._match_word("NATURAL") is not None
             if self._match_kw("JOIN"):
                 kind = "INNER"
             elif self._match_kw("INNER"):
@@ -1905,8 +1913,12 @@ class Parser:
                 self._expect_kw("JOIN")
                 kind = "INNER"
                 cross = True
-            if kind is None:
+            if kind is None and not natural:
                 return ref
+            if natural and cross:
+                raise self._error("NATURAL 不能与 CROSS JOIN 连用")
+            if kind is None:
+                kind = "INNER"
             right_name, right_alias, right_query, right_aliases, right_csv = (
                 self._parse_relation()
             )
@@ -1919,13 +1931,31 @@ class Parser:
             )
             self._parse_as_of_clause(right)
             on = None
+            using_cols: Optional[tuple[str, ...]] = None
             if cross:
                 pass
+            elif self._match_word("USING"):
+                self._expect_punct("lparen", "(")
+                cols = [self._parse_ident("USING 列名").lower()]
+                while self._match_punct("comma"):
+                    cols.append(self._parse_ident("USING 列名").lower())
+                self._expect_punct("rparen", ")")
+                using_cols = tuple(cols)
             elif self._match_kw("ON"):
                 on = self._parse_expr()
-            elif kind in ("LEFT", "RIGHT", "FULL"):
+            elif kind in ("LEFT", "RIGHT", "FULL") and not natural:
                 raise self._error(f"{kind} JOIN 必须带 ON 条件")
-            ref.joins.append(Join(kind=kind, table=right, on=on))
+            if natural and using_cols is not None:
+                raise self._error("NATURAL JOIN 不能同时使用 USING")
+            ref.joins.append(
+                Join(
+                    kind=kind,
+                    table=right,
+                    on=on,
+                    using_cols=using_cols,
+                    natural=natural,
+                )
+            )
 
     # ------------------------------------------------------------------
     # 表达式

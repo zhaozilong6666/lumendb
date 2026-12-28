@@ -360,6 +360,9 @@ class Join:
     kind: str  # "INNER" / "LEFT"
     table: "TableRef"
     on: Optional[Expr] = None
+    #: USING (...) 的连接列名；NATURAL JOIN 时为空元组且 natural=True。
+    using_cols: Optional[tuple[str, ...]] = None
+    natural: bool = False
 
 
 @dataclass
