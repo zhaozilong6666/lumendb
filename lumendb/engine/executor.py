@@ -836,7 +836,10 @@ class Executor:
             width = node.limit_columns or len(node.columns)
             seen: set = set()
             for row in self._execute(node.child, txn):
-                key = tuple(row[:width])
+                if node.on_indices:
+                    key = tuple(row[i] for i in node.on_indices)
+                else:
+                    key = tuple(row[:width])
                 if key in seen:
                     continue
                 seen.add(key)

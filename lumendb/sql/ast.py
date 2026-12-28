@@ -411,6 +411,8 @@ class Select:
     limit: Optional[Union[int, ParamRef]] = None
     offset: Optional[Union[int, ParamRef]] = None
     distinct: bool = False
+    #: ``SELECT DISTINCT ON (expr, ...)``  retaining the first row per key.
+    distinct_on: list[Expr] = field(default_factory=list)
     with_ties: bool = False
     #: ``WINDOW w AS (...)`` 子句里的命名窗口定义；绑定阶段展开到 OVER 引用。
     windows: list[NamedWindow] = field(default_factory=list)

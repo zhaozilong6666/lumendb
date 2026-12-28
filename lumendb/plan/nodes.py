@@ -602,12 +602,14 @@ class Distinct(PlanNode):
     child: Optional[PlanNode] = None
     #: 参与去重的列数（Project 可能附加了 ORDER BY 用的隐藏列）
     limit_columns: int = 0
+    #: DISTINCT ON 的键列下标；非空时按这些列去重并保留整行
+    on_indices: list[int] = field(default_factory=list)
 
     def children(self):
         return [self.child] if self.child else []
 
     def describe(self) -> str:
-        return "Distinct"
+        return "Distinct ON" if self.on_indices else "Distinct"
 
     def delivered_ordering(self) -> OrderKey:
         # 流式去重保留每个键的首行：有序序列的子序列仍然有序。

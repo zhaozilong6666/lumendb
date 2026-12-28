@@ -2113,6 +2113,19 @@ class Binder:
 
         # ORDER BY：先尝试按输出别名解析，否则编译成隐藏列
         extra_fns: list[Callable[[EvalContext], Any]] = []
+        distinct_on_fns: list[Callable[[EvalContext], Any]] = []
+        on_indices: list[int] = []
+        for expr in select.distinct_on:
+            fn, _ = self.compile(
+                self._rewrite_group_refs(expr, schema, column_group, expr_group)
+                if has_agg
+                else expr,
+                out_schema,
+                allow_agg=has_agg,
+            )
+            on_indices.append(len(proj_fns) + len(distinct_on_fns))
+            distinct_on_fns.append(fn)
+        hidden_base = len(proj_fns) + len(distinct_on_fns)
         sort_keys: list[
             tuple[Callable[[EvalContext], Any], bool, Optional[bool]]
         ] = []
@@ -2155,7 +2168,7 @@ class Binder:
                 )
                 fn, _ = self.compile(sort_expr, out_schema, allow_agg=has_agg)
                 extra_fns.append(fn)
-                index = len(proj_fns) + len(extra_fns) - 1
+                index = hidden_base + len(extra_fns) - 1
             sort_keys.append(
                 (
                     lambda ctx, i=index: ctx.row[i],
@@ -2174,16 +2187,44 @@ class Binder:
 
         project = Project(
             child=node,
-            exprs=proj_fns + extra_fns,
+            exprs=proj_fns + distinct_on_fns + extra_fns,
             columns=proj_cols
+            + [OutputColumn(f"$on{i}", TypeSpec(DataType.TEXT)) for i in range(len(distinct_on_fns))]
             + [OutputColumn(f"$sort{i}", TypeSpec(DataType.TEXT)) for i in range(len(extra_fns))],
             estimated=project_estimate(
-                self._node_estimate(node), width=len(proj_cols) + len(extra_fns)
+                self._node_estimate(node),
+                width=len(proj_cols) + len(distinct_on_fns) + len(extra_fns),
             ),
         )
         node = project
 
-        if select.distinct:
+        if select.distinct_on:
+            # DISTINCT ON 必须先按 ORDER BY 排序，再按 ON 键流式保留首行，
+            # 最后剥掉隐藏的 ORDER BY / ON 列。
+            if sort_keys:
+                node = Sort(
+                    child=node,
+                    keys=sort_keys,
+                    columns=node.columns,
+                    estimated=sort_estimate(
+                        self._node_estimate(node), keys=len(sort_keys)
+                    ),
+                )
+            node = Distinct(
+                child=node,
+                columns=proj_cols,
+                on_indices=on_indices,
+                estimated=distinct_estimate(self._node_estimate(node)),
+            )
+            node = Project(
+                child=node,
+                exprs=[lambda ctx, i=i: ctx.row[i] for i in range(len(proj_cols))],
+                columns=proj_cols,
+                estimated=project_estimate(
+                    self._node_estimate(node), width=len(proj_cols)
+                ),
+            )
+        elif select.distinct:
             node = Distinct(
                 child=node,
                 columns=proj_cols,
@@ -2199,7 +2240,9 @@ class Binder:
         # 堆分支：索引节点知道自己的键序方向，Aggregate 知道组序来自子节点
         # 行序，Project/Distinct/Filter/Window 知道它们只做逐行映射。
         ordered_prefix = 0
-        if sort_keys and all(c is not None for c in order_src_cols):
+        if select.distinct_on:
+            ordered_prefix = len(sort_keys)
+        elif sort_keys and all(c is not None for c in order_src_cols):
             wanted = tuple(
                 (name, descending)
                 for name, (_, descending, _nulls_first) in zip(

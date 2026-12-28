@@ -1521,6 +1521,13 @@ class Parser:
     def _parse_select_core(self) -> Select:
         self._expect_kw("SELECT")
         distinct = self._match_kw("DISTINCT") is not None
+        distinct_on: list = []
+        if distinct and self._match_kw("ON"):
+            self._expect_punct("lparen", "(")
+            distinct_on.append(self._parse_expr())
+            while self._match_punct("comma"):
+                distinct_on.append(self._parse_expr())
+            self._expect_punct("rparen", ")")
 
         items = [self._parse_select_item()]
         while self._match_punct("comma"):
@@ -1566,6 +1573,7 @@ class Parser:
             group_by=group_by,
             having=having,
             distinct=distinct,
+            distinct_on=distinct_on,
             windows=windows,
         )
 
