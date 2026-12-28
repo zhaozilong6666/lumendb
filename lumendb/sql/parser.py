@@ -1582,41 +1582,53 @@ class Parser:
         with_ties = False
         limit_seen = False
         offset_seen = False
-        if self._match_kw("LIMIT"):
-            limit_seen = True
-            limit = self._parse_limit_value("LIMIT", allow_all=True)
+        # SQL 标准允许 LIMIT/FETCH 与 OFFSET 以任意顺序出现，各最多一次。
+        while True:
+            if self._match_kw("LIMIT"):
+                if limit_seen:
+                    raise self._error("LIMIT 重复指定")
+                limit_seen = True
+                limit = self._parse_limit_value("LIMIT", allow_all=True)
+                continue
             if self._match_kw("OFFSET"):
+                if offset_seen:
+                    raise self._error("OFFSET 重复指定")
                 offset_seen = True
                 offset = self._parse_limit_value("OFFSET")
                 self._match_kw("ROW") or self._match_kw("ROWS")
-        if self._match_kw("OFFSET"):
-            if offset_seen:
-                raise self._error("OFFSET 重复指定")
-            offset_seen = True
-            offset = self._parse_limit_value("OFFSET")
-            self._match_kw("ROW") or self._match_kw("ROWS")
-        if self._match_kw("FETCH"):
-            if limit_seen:
-                raise self._error("LIMIT 和 FETCH 不能同时使用")
-            if self._match_kw("FIRST"):
-                pass
-            elif self._match_kw("NEXT"):
-                pass
-            else:
-                raise self._error("FETCH 之后期望 FIRST 或 NEXT")
-            if self._cur.is_keyword("ROW", "ROWS"):
-                limit = 1
-            else:
-                limit = self._parse_limit_value("FETCH")
-            if not (self._match_kw("ROW") or self._match_kw("ROWS")):
-                raise self._error("FETCH 之后期望 ROW 或 ROWS")
-            if self._match_kw("ONLY"):
-                pass
-            elif self._match_kw("WITH"):
-                self._expect_kw("TIES")
-                with_ties = True
-            else:
-                raise self._error("FETCH 之后期望 ONLY 或 WITH TIES")
+                continue
+            if self._match_kw("FETCH"):
+                if limit_seen:
+                    raise self._error("LIMIT 和 FETCH 不能同时使用")
+                limit_seen = True
+                if self._match_kw("FIRST"):
+                    pass
+                elif self._match_kw("NEXT"):
+                    pass
+                else:
+                    raise self._error("FETCH 之后期望 FIRST 或 NEXT")
+                if self._cur.is_keyword("ROW", "ROWS"):
+                    limit = 1
+                else:
+                    limit = self._parse_limit_value("FETCH")
+                if not (self._match_kw("ROW") or self._match_kw("ROWS")):
+                    raise self._error("FETCH 之后期望 ROW 或 ROWS")
+                if self._match_kw("ONLY"):
+                    pass
+                elif self._match_kw("WITH"):
+                    self._expect_kw("TIES")
+                    with_ties = True
+                else:
+                    raise self._error("FETCH 之后期望 ONLY 或 WITH TIES")
+                # DuckDB 也接受 FETCH ... ONLY OFFSET n（OFFSET 出现在 FETCH 之后）。
+                if self._match_kw("OFFSET"):
+                    if offset_seen:
+                        raise self._error("OFFSET 重复指定")
+                    offset_seen = True
+                    offset = self._parse_limit_value("OFFSET")
+                    self._match_kw("ROW") or self._match_kw("ROWS")
+                continue
+            break
         return order_by, limit, offset, with_ties
 
     def _parse_select_item(self) -> SelectItem:
@@ -2399,23 +2411,19 @@ class Parser:
         raise self._error("期望一个非负整数")
 
     def _parse_limit_value(self, clause: str, *, allow_all: bool = False):
-        """``LIMIT n`` / ``LIMIT $1``：参数在绑定阶段解析成整数。
+        """``LIMIT n`` / ``LIMIT $1`` / ``LIMIT <expr>``：值在绑定阶段解析成整数。
 
         ``LIMIT ALL`` 只在 allow_all=True 时接受，返回 None 表示不限制行数。
+        常量表达式（如 ``LIMIT 1 + 2``、``LIMIT NULL``、``LIMIT (SELECT ...)``）
+        交给绑定器求值；NULL 与 ``LIMIT ALL`` 一样表示不限制行数。
         """
         if allow_all and self._match_kw("ALL"):
             return None
-        tok = self._cur
-        if tok.kind == "int":
-            self._advance()
-            return int(tok.value)
-        if tok.kind == "param":
-            self._advance()
-            index = int(tok.value)
-            if index < 1:
-                raise self._error("参数占位符从 $1 开始，$0 不合法")
-            return ParamRef(index)
-        raise self._error(f"{clause} 期望一个非负整数或参数占位符 $n")
+        expr = self._parse_expr()
+        # 常见形态保留原有 AST 值（int / ParamRef），兼容既有解析结果断言。
+        if isinstance(expr, Literal) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return expr.value
+        return expr
 
 
 _MAX_PARSE_CACHE = 512

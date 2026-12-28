@@ -2355,7 +2355,10 @@ class Binder:
         return node, out_cols
 
     def _limit_value(self, value, clause: str) -> Optional[int]:
-        """把 ``LIMIT`` / ``OFFSET`` 的整数或 ``$n`` 统一成 int（None 表示不限）。"""
+        """把 ``LIMIT`` / ``OFFSET`` 的整数、``$n`` 或常量表达式统一成 int。
+
+        ``None`` 表示不限行数（``LIMIT ALL`` / ``LIMIT NULL`` / 绑定参数为 NULL）。
+        """
         if value is None:
             return None
         if isinstance(value, ParamRef):
@@ -2379,9 +2382,28 @@ class Binder:
                     detail=f"实际是 {bound}",
                 )
             return bound
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeMismatchError(f"{clause} 需要整数")
-        return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 0:
+                raise TypeMismatchError(
+                    f"{clause} 不能为负数",
+                    detail=f"实际是 {value}",
+                )
+            return value
+        fn, _type = self.compile(value, Schema([]), allow_agg=False)
+        bound = fn(EvalContext(()))
+        if bound is None:
+            return None
+        if isinstance(bound, bool) or not isinstance(bound, int):
+            raise TypeMismatchError(
+                f"{clause} 需要整数",
+                detail=f"实际是 {type(bound).__name__}",
+            )
+        if bound < 0:
+            raise TypeMismatchError(
+                f"{clause} 不能为负数",
+                detail=f"实际是 {bound}",
+            )
+        return bound
 
     @staticmethod
     def _index_subtree_total(estimate: CostEstimate) -> float:
