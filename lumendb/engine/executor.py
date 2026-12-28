@@ -35,6 +35,7 @@ from ..datatypes import DataType, TypeSpec
 from ..errors import (
     BinderError,
     CheckViolationError,
+    ConstraintViolationError,
     DuplicateKeyError,
     ForeignKeyViolationError,
     IndexAlreadyExistsError,
@@ -4754,6 +4755,7 @@ class Executor:
             )
         returned: list[tuple] = []
         count = 0
+        updated_rids: set[RID] = set()
 
         if stmt.default_values:
             prepared = self._prepare_values(
@@ -4770,6 +4772,7 @@ class Executor:
                 assignment_fns=assignment_fns,
                 conflict_where_fn=conflict_where_fn,
                 ret_fns=ret_fns,
+                updated_rids=updated_rids,
             )
             count += delta
             if returning_row is not None:
@@ -4793,6 +4796,7 @@ class Executor:
                     assignment_fns=assignment_fns,
                     conflict_where_fn=conflict_where_fn,
                     ret_fns=ret_fns,
+                    updated_rids=updated_rids,
                 )
                 count += delta
                 if returning_row is not None:
@@ -5150,6 +5154,7 @@ class Executor:
             )
         returned: list[tuple] = []
         count = 0
+        updated_rids: set[RID] = set()
         for values in source_rows:
             prepared = self._prepare_values(table, stmt.columns, list(values))
             delta, returning_row = self._insert_row(
@@ -5163,6 +5168,7 @@ class Executor:
                 assignment_fns=assignment_fns,
                 conflict_where_fn=conflict_where_fn,
                 ret_fns=ret_fns,
+                updated_rids=updated_rids,
             )
             count += delta
             if returning_row is not None:
@@ -5191,6 +5197,7 @@ class Executor:
         assignment_fns: list[tuple[int, Any]],
         conflict_where_fn: Optional[Any],
         ret_fns: list[Any],
+        updated_rids: Optional[set[RID]] = None,
     ) -> tuple[int, Optional[tuple]]:
         """统一写入一条 INSERT 候选行。
 
@@ -5223,6 +5230,13 @@ class Executor:
                     )
                 ):
                     return 0, None
+                if updated_rids is not None:
+                    if rid in updated_rids:
+                        raise ConstraintViolationError(
+                            "ON CONFLICT DO UPDATE 不能在一条语句中重复影响同一行",
+                            hint="同一条 INSERT 的候选行不能重复命中同一个冲突键",
+                        )
+                    updated_rids.add(rid)
                 prepared = self._apply_conflict_update(
                     table, heap, txn, rid, old_values, prepared, assignment_fns
                 )
@@ -5241,6 +5255,8 @@ class Executor:
         self._check_foreign_keys(table, prepared, txn)
         txn.touched_tables.add(table.name)
         rid = heap.insert(txn, prepared)
+        if updated_rids is not None:
+            updated_rids.add(rid)
         for idx in table.indexes.values():
             tree = self._tree_for(table, idx)
             key = self._key_for(table, idx, prepared)
