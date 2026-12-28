@@ -1990,7 +1990,7 @@ class Parser:
                 self._advance()
                 self._expect_punct("lparen", "(")
                 if self._cur.is_keyword("SELECT"):
-                    query = self._parse_select()
+                    query = self._parse_query_expression()
                     self._expect_punct("rparen", ")")
                     left = InSubquery(left, query, negated=negated)
                 else:
@@ -2092,7 +2092,7 @@ class Parser:
         if tok.is_keyword("EXISTS"):
             self._advance()
             self._expect_punct("lparen", "(")
-            query = self._parse_select()
+            query = self._parse_query_expression()
             self._expect_punct("rparen", ")")
             return Exists(query)
 
@@ -2102,7 +2102,7 @@ class Parser:
         if tok.is_punct("lparen"):
             self._advance()
             if self._cur.is_keyword("SELECT"):
-                query = self._parse_select()
+                query = self._parse_query_expression()
                 self._expect_punct("rparen", ")")
                 return ScalarSubquery(query)
             expr = self._parse_expr()
@@ -2176,6 +2176,8 @@ class Parser:
     def _parse_function_call(self, name: str) -> FunctionCall:
         self._expect_punct("lparen", "(")
         distinct = self._match_kw("DISTINCT") is not None
+        if not distinct:
+            self._match_kw("ALL")  # SQL 标准：COUNT(ALL x) 等价于 COUNT(x)
         args: list = []
         if not self._cur.is_punct("rparen"):
             if self._cur.is_op("*"):
