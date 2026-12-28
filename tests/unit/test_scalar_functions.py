@@ -87,13 +87,15 @@ def test_nullif_and_extremum_with_null(tmp_path):
     # CONCAT 忽略 NULL 参数；与之相对，|| 遵循标准 NULL 传播。
     assert db.execute_one("SELECT CONCAT(s, 'x') FROM t WHERE id = 3").rows[0][0] == "x"
     assert db.execute_one("SELECT s || 'x' FROM t WHERE id = 3").rows[0][0] is None
-    assert db.execute_one("SELECT SUBSTR(s, 0) FROM t WHERE id = 1").rows[0][0] == ""
+    # 对齐 DuckDB / PostgreSQL：start=0 按 1-based 起点 0 计算，负 length 收缩终点。
+    assert db.execute_one("SELECT SUBSTR(s, 0) FROM t WHERE id = 1").rows[0][0] == "  Hello, World!  "
+    assert db.execute_one("SELECT SUBSTR(s, 1, -1) FROM t WHERE id = 1").rows[0][0] == ""
 
 
 @pytest.mark.parametrize("expr", [
     "SQRT(-1)", "LOG(0)", "LOG(-1)", "LOG10(0)", "EXP(1000)",
     "MOD(x, 0)", "POWER(-2, 0.5)",
-    "SUBSTR(s, 1, -1)", "SUBSTR(s, 1.5)", "SUBSTR(x, 1)",
+    "SUBSTR(s, 1.5)", "SUBSTR(x, 1)",
     "REPLACE(s, 'a', 1)", "TRIM(x)", "CONCAT(s)",
     "NULLIF(x)", "GREATEST(x)", "LEAST(x)", "GREATEST(x, s)",
     "ROUND(y, 1.5)", "ABS(s)",

@@ -2185,8 +2185,14 @@ class Parser:
                 args.append(Star())
             else:
                 args.append(self._parse_expr())
-                while self._match_punct("comma"):
+                if name.upper() == "SUBSTRING" and self._match_kw("FROM") is not None:
+                    # SQL 标准：SUBSTRING(s FROM start [FOR length]) 等价于 SUBSTR(s, start[, length])
                     args.append(self._parse_expr())
+                    if self._match_word("FOR") is not None:
+                        args.append(self._parse_expr())
+                else:
+                    while self._match_punct("comma"):
+                        args.append(self._parse_expr())
         self._expect_punct("rparen", ")")
         filter_expr = None
         if self._cur.is_keyword("FILTER"):

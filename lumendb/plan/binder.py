@@ -4383,15 +4383,23 @@ def _substr(args):
         length = len_fn(ctx) if len_fn is not None else None
         if s is None or start is None or (len_fn is not None and length is None):
             return None
-        if length is not None and length < 0:
-            raise TypeMismatchError("SUBSTR 的 length 不能为负数", detail=f"实际 {length}")
-        if start == 0:
-            return ""
-        if start > 0:
+        # 对齐 DuckDB / PostgreSQL：负 start 从末尾计数，start=0 视为 1-based 起点 0；
+        # 负 length 等价于把终点向前收缩，起点/终点都允许落在字符串首尾之外。
+        if start < 0:
+            begin = len(s) + start
+        elif start > 0:
             begin = start - 1
         else:
-            begin = max(0, len(s) + start)
-        return s[begin:] if length is None else s[begin:begin + length]
+            begin = -1
+        if length is None:
+            return s[max(0, begin):]
+        if length >= 0:
+            lo = max(0, begin)
+            hi = max(lo, begin + length)
+        else:
+            lo = max(0, begin + length)
+            hi = max(0, begin)
+        return s[lo:hi]
 
     return _call, _TEXT_TYPE
 
@@ -4409,6 +4417,9 @@ def _replace(args):
         values = [f(ctx) for f in fns]
         if any(v is None for v in values):
             return None
+        # SQL 标准：空模式串不插入，直接返回原串（避免 Python str.replace 的逐字符插入）。
+        if values[1] == "":
+            return values[0]
         return values[0].replace(values[1], values[2])
 
     return _call, _TEXT_TYPE
