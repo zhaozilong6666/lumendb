@@ -2116,13 +2116,28 @@ class Binder:
         distinct_on_fns: list[Callable[[EvalContext], Any]] = []
         on_indices: list[int] = []
         for expr in select.distinct_on:
-            fn, _ = self.compile(
-                self._rewrite_group_refs(expr, schema, column_group, expr_group)
-                if has_agg
-                else expr,
-                out_schema,
-                allow_agg=has_agg,
+            ordinal = (
+                expr.value
+                if isinstance(expr, Literal)
+                and isinstance(expr.value, int)
+                and not isinstance(expr.value, bool)
+                else None
             )
+            if ordinal is not None:
+                if not 1 <= ordinal <= len(proj_cols):
+                    raise NotSupportedError(
+                        f"DISTINCT ON 列序号 {ordinal} 超出输出列范围 1..{len(proj_cols)}",
+                        hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
+                    )
+                fn = proj_fns[ordinal - 1]
+            else:
+                fn, _ = self.compile(
+                    self._rewrite_group_refs(expr, schema, column_group, expr_group)
+                    if has_agg
+                    else expr,
+                    out_schema,
+                    allow_agg=has_agg,
+                )
             on_indices.append(len(proj_fns) + len(distinct_on_fns))
             distinct_on_fns.append(fn)
         hidden_base = len(proj_fns) + len(distinct_on_fns)
