@@ -105,6 +105,16 @@ def _to_micros_from_dt(dt: datetime) -> int:
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
+def _safe(call, fname: str):
+    """把 Python datetime 越界异常转成 SQL 类型错误，而非裸 ValueError/OverflowError。"""
+    try:
+        return call()
+    except (ValueError, OverflowError) as exc:
+        raise TypeMismatchError(
+            f"{fname} 的时间参数超出可表示范围", detail=str(exc)
+        ) from exc
+
+
 def _trunc(unit: str, us: int) -> int:
     if unit in ("week", "weeks"):
         dt = _from_micros(us)
@@ -190,7 +200,9 @@ def _date_trunc(args):
         ts = ts_fn(ctx)
         if unit is None or ts is None:
             return None
-        return _trunc(_unit_name(unit, "DATE_TRUNC"), _to_micros(ts, "DATE_TRUNC"))
+        u = _unit_name(unit, "DATE_TRUNC")
+        us = _to_micros(ts, "DATE_TRUNC")
+        return _safe(lambda: _trunc(u, us), "DATE_TRUNC")
 
     return _call, _INT_TYPE
 
@@ -212,7 +224,8 @@ def _extract_fn(args):
                 hint="支持 year/month/day/hour/minute/second/millisecond/microsecond/"
                 "dow/isodow/week/quarter/decade/century/millennium/epoch",
             )
-        return _extract(name, _to_micros(ts, "EXTRACT"))
+        us = _to_micros(ts, "EXTRACT")
+        return _safe(lambda: _extract(name, us), "EXTRACT")
 
     return _call, _INT_TYPE
 
@@ -235,7 +248,8 @@ def _date_add(args):
         if name in _FIXED_UNITS:
             return us + int(n) * _FIXED_UNITS[name]
         if name in _CALENDAR_UNITS:
-            return _add_months(us, int(n) * _CALENDAR_UNITS[name])
+            months = int(n) * _CALENDAR_UNITS[name]
+            return _safe(lambda: _add_months(us, months), "DATE_ADD")
         raise TypeMismatchError(
             f"DATE_ADD 不支持单位 {name!r}",
             hint="支持 microsecond/millisecond/second/minute/hour/day/week/"
@@ -262,7 +276,8 @@ def _date_diff(args):
         if name in _FIXED_UNITS:
             return (us_a - us_b) / _FIXED_UNITS[name]
         if name in _CALENDAR_UNITS:
-            dt_a, dt_b = _from_micros(us_a), _from_micros(us_b)
+            dt_a = _safe(lambda: _from_micros(us_a), "DATE_DIFF")
+            dt_b = _safe(lambda: _from_micros(us_b), "DATE_DIFF")
             months = (dt_a.year - dt_b.year) * 12 + (dt_a.month - dt_b.month)
             if (dt_a.day, dt_a.hour, dt_a.minute, dt_a.second, dt_a.microsecond) < (
                 dt_b.day, dt_b.hour, dt_b.minute, dt_b.second, dt_b.microsecond

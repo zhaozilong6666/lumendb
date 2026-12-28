@@ -861,7 +861,14 @@ class Binder:
             lo, hi = low(ctx), high(ctx)
             if v is None or lo is None or hi is None:
                 return None
-            inside = lo <= v <= hi
+            try:
+                inside = lo <= v <= hi
+            except TypeError as exc:
+                raise TypeMismatchError(
+                    "BETWEEN 两端的类型与比较值不兼容",
+                    detail=str(exc),
+                    hint="用 CAST 显式转换后再比较",
+                ) from exc
             return (not inside) if negated else inside
 
         return _between, TypeSpec(DataType.BOOLEAN)
