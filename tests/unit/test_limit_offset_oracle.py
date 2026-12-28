@@ -8,6 +8,7 @@ LIMIT ALL / NULL、常量表达式与标量子查询作为行数、DISTINCT 与 
 * LIMIT 与 OFFSET 此前只能按固定顺序出现，OFFSET n LIMIT m / FETCH ... OFFSET n 报错；
 * LIMIT ALL / LIMIT NULL / OFFSET NULL 此前不支持或按 0 行处理；
 * LIMIT / OFFSET 只接受整数字面量或参数，表达式与标量子查询此前报错；
+* LIMIT / OFFSET 的浮点/数字字符串此前直接拒绝，现按 DuckDB 四舍五入（half-up）后取整；
 * WITH TIES 另行用 SQL 标准期望值验证（DuckDB 不支持该语法）。
 """
 from __future__ import annotations
@@ -50,6 +51,10 @@ QUERIES = [
     "SELECT a FROM (SELECT a FROM t ORDER BY a NULLS LAST LIMIT 2) x UNION ALL SELECT a FROM (SELECT a FROM t ORDER BY a NULLS LAST LIMIT 2) y",
     "SELECT id, a FROM (SELECT id, a FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT 6) x ORDER BY a NULLS LAST, id NULLS LAST LIMIT 3",
     "SELECT id, a, s FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT 3 OFFSET 100",
+    "SELECT id, a, s FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT 2.5",
+    "SELECT id, a, s FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT 1.4 OFFSET 1.5",
+    "SELECT id, a, s FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT '3' OFFSET '1'",
+    "SELECT id, a, s FROM t ORDER BY a NULLS LAST, id NULLS LAST LIMIT 2.0E0",
 ]
 
 BAD_QUERIES = [

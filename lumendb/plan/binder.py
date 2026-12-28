@@ -2359,8 +2359,57 @@ class Binder:
 
         ``None`` 表示不限行数（``LIMIT ALL`` / ``LIMIT NULL`` / 绑定参数为 NULL）。
         """
+        def coerce(bound: Any, *, param: bool = False) -> Optional[int]:
+            if bound is None:
+                return None
+            if isinstance(bound, bool):
+                raise TypeMismatchError(
+                    f"{clause} 需要整数",
+                    detail=f"实际是 {type(bound).__name__}",
+                )
+            if isinstance(bound, int):
+                value = bound
+            elif isinstance(bound, float):
+                if not math.isfinite(bound):
+                    raise TypeMismatchError(
+                        f"{clause} 需要有限数值",
+                        detail=f"实际是 {bound}",
+                    )
+                value = math.floor(bound + 0.5)
+            elif isinstance(bound, str) and not param:
+                text = bound.strip()
+                try:
+                    value = int(text)
+                except ValueError:
+                    try:
+                        number = float(text)
+                    except ValueError:
+                        raise TypeMismatchError(
+                            f"{clause} 需要整数",
+                            detail=f"实际是 {bound!r}",
+                        ) from None
+                    if not math.isfinite(number):
+                        raise TypeMismatchError(
+                            f"{clause} 需要有限数值",
+                            detail=f"实际是 {bound!r}",
+                        )
+                    value = math.floor(number + 0.5)
+            else:
+                raise TypeMismatchError(
+                    f"{clause} 需要整数",
+                    detail=f"实际是 {type(bound).__name__}",
+                )
+            if value < 0:
+                raise TypeMismatchError(
+                    f"{clause} 不能为负数",
+                    detail=f"实际是 {bound}",
+                )
+            return value
+
         if value is None:
             return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return coerce(value)
         if isinstance(value, ParamRef):
             index = value.index - 1
             if index < 0 or index >= len(self.params):
@@ -2368,42 +2417,10 @@ class Binder:
                     f"参数 ${value.index} 没有绑定值",
                     detail=f"{clause} 引用了这个参数",
                 )
-            bound = self.params[index]
-            if bound is None:
-                return None
-            if isinstance(bound, bool) or not isinstance(bound, int):
-                raise TypeMismatchError(
-                    f"{clause} 需要整数",
-                    detail=f"实际是 {type(bound).__name__}",
-                )
-            if bound < 0:
-                raise TypeMismatchError(
-                    f"{clause} 不能为负数",
-                    detail=f"实际是 {bound}",
-                )
-            return bound
-        if isinstance(value, int) and not isinstance(value, bool):
-            if value < 0:
-                raise TypeMismatchError(
-                    f"{clause} 不能为负数",
-                    detail=f"实际是 {value}",
-                )
-            return value
+            return coerce(self.params[index], param=True)
         fn, _type = self.compile(value, Schema([]), allow_agg=False)
         bound = fn(EvalContext(()))
-        if bound is None:
-            return None
-        if isinstance(bound, bool) or not isinstance(bound, int):
-            raise TypeMismatchError(
-                f"{clause} 需要整数",
-                detail=f"实际是 {type(bound).__name__}",
-            )
-        if bound < 0:
-            raise TypeMismatchError(
-                f"{clause} 不能为负数",
-                detail=f"实际是 {bound}",
-            )
-        return bound
+        return coerce(bound)
 
     @staticmethod
     def _index_subtree_total(estimate: CostEstimate) -> float:
