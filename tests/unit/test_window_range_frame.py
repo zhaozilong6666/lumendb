@@ -61,8 +61,14 @@ def test_range_frame_rejects_invalid_bounds(db):
         db.execute_one(
             "SELECT SUM(v) OVER (ORDER BY g RANGE BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t"
         )
-    with pytest.raises(NotSupportedError):
-        db.execute_one("SELECT SUM(v) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
+    # RANGE 无数值偏移帧按完整 ORDER BY tuple 定界，与 DuckDB 一致：无 ORDER BY 时整组互为 peer
+    assert db.execute(
+        "SELECT SUM(v) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) FROM t"
+    )[0].rows == [(210,)] * 6
+    assert db.execute(
+        "SELECT SUM(v) OVER (ORDER BY g, v RANGE BETWEEN CURRENT ROW AND CURRENT ROW) FROM t "
+        "ORDER BY g NULLS LAST, v"
+    )[0].rows == [(10,), (20,), (30,), (40,), (50,), (60,)]
     with pytest.raises(NotSupportedError):
         db.execute_one(
             "SELECT SUM(v) OVER (ORDER BY g, v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"

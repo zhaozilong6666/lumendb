@@ -114,11 +114,11 @@ STAT_AGGREGATES = frozenset({
 
 AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"}) | STAT_AGGREGATES
 
-#: 不看参数的窗口函数：行号与排名。
-WINDOW_RANKING = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK"})
+#: 不看参数的窗口函数：行号与排名（含分布排名）。
+WINDOW_RANKING = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST"})
 
 #: 取"帧内某一行"的窗口函数。
-WINDOW_POSITIONAL = frozenset({"LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE"})
+WINDOW_POSITIONAL = frozenset({"LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"})
 
 #: 全部支持的窗口函数。
 WINDOW_FUNCTIONS = (
@@ -920,7 +920,8 @@ class Binder:
                 raise NotSupportedError(
                     f"函数 {name} 不支持 OVER 子句",
                     hint="窗口函数支持 ROW_NUMBER/RANK/DENSE_RANK/NTILE/LAG/LEAD/"
-                    "FIRST_VALUE/LAST_VALUE/COUNT/SUM/AVG/MIN/MAX",
+                    "FIRST_VALUE/LAST_VALUE/NTH_VALUE/PERCENT_RANK/CUME_DIST/"
+                    "COUNT/SUM/AVG/MIN/MAX",
                 )
             return self._window_ref(expr, schema)
         if name in AGGREGATE_FUNCTIONS:
@@ -1130,6 +1131,21 @@ class Binder:
             fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
             return WindowCall(kind, fn)
 
+        if kind == "NTH_VALUE":
+            if len(expr.args) != 2:
+                raise TypeMismatchError("NTH_VALUE 需要且只需要 2 个参数")
+            fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+            literal = expr.args[1]
+            if not isinstance(literal, Literal) or not isinstance(literal.value, int):
+                raise NotSupportedError(
+                    "NTH_VALUE 的行号必须是整数字面量",
+                    hint="写成 NTH_VALUE(x, 2) 而不是 NTH_VALUE(x, 1+1)",
+                )
+            n = int(literal.value)
+            if n < 1:
+                raise TypeMismatchError("NTH_VALUE 的行号必须是正整数")
+            return WindowCall(kind, fn, offset=n)
+
         # COUNT/SUM/AVG/MIN/MAX 当窗口聚合用。
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
             return WindowCall(kind, None, distinct=expr.distinct)
@@ -1143,6 +1159,8 @@ class Binder:
         kind = expr.name.upper()
         if kind in ("ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT"):
             return TypeSpec(DataType.BIGINT)
+        if kind in ("PERCENT_RANK", "CUME_DIST"):
+            return TypeSpec(DataType.FLOAT)
         if kind == "AVG":
             return TypeSpec(DataType.FLOAT)
         if expr.args and not isinstance(expr.args[0], Star):
@@ -4600,9 +4618,11 @@ def _parse_window_frame(text: Optional[str], order_types: list) -> Optional[tupl
         else:
             raise NotSupportedError(f"不支持的窗口帧: {text}")
     if mode == "RANGE":
-        if len(order_types) != 1:
-            raise NotSupportedError("RANGE 显式帧要求 ORDER BY 恰好一列")
         if any(kind in ("preceding", "following") for kind, _ in bounds):
+            if len(order_types) != 1:
+                raise NotSupportedError(
+                    "RANGE <n> PRECEDING/FOLLOWING 要求 ORDER BY 恰好一列"
+                )
             order_type = order_types[0]
             if not order_type.unknown and order_type.kind not in (DataType.INT, DataType.FLOAT):
                 raise NotSupportedError("RANGE <n> PRECEDING/FOLLOWING 仅支持数值 ORDER BY 列")
@@ -4621,4 +4641,6 @@ def _describe_window_call(call: WindowCall) -> str:
         return f"{kind}(?, {call.offset})"
     if call.kind in ("FIRST_VALUE", "LAST_VALUE"):
         return f"{kind}(?)"
+    if call.kind == "NTH_VALUE":
+        return f"{kind}(?, {call.offset})"
     return f"{kind}({'distinct ' if call.distinct else ''}?)"

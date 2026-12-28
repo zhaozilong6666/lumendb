@@ -551,7 +551,7 @@ class WindowCall:
     kind: str
     arg_fn: Optional[EvalFn] = None
     result_index: int = 0
-    #: LAG/LEAD 的偏移量；默认 1。
+    #: LAG/LEAD 的偏移量、NTH_VALUE 的行号；默认 1。
     offset: int = 1
     #: LAG/LEAD 的默认值表达式；None 表示缺省返回 NULL。
     default_fn: Optional[EvalFn] = None

@@ -6409,6 +6409,8 @@ def _window_values(
         return list(range(1, count + 1))
     if kind in ("RANK", "DENSE_RANK"):
         return _ranking_values(rows, members, call, window_pass, dense=kind == "DENSE_RANK")
+    if kind in ("PERCENT_RANK", "CUME_DIST"):
+        return _distribution_values(rows, members, window_pass, cume=kind == "CUME_DIST")
     if kind == "NTILE":
         buckets = int(call.arg_fn(EvalContext(rows[members[0]]))) if members else 1
         if buckets <= 0:
@@ -6416,6 +6418,19 @@ def _window_values(
         return [min(buckets, i * buckets // count + 1) for i in range(count)]
     if kind in ("LAG", "LEAD"):
         return _lag_lead_values(rows, members, call, kind == "LEAD")
+    if kind == "NTH_VALUE":
+        if not members:
+            return []
+        frame = window_pass.frame
+        if frame is None and window_pass.order_specs:
+            # 带 ORDER BY 而无显式帧时 SQL 默认 RANGE UNBOUNDED PRECEDING TO CURRENT ROW。
+            frame = ("RANGE", "unbounded_preceding", 0, "current", 0)
+        values = []
+        for i in range(count):
+            lo, hi = _frame_bounds(frame, rows, members, i, window_pass) if frame else (0, count)
+            index = lo + call.offset - 1
+            values.append(call.arg_fn(EvalContext(rows[members[index]])) if index < hi else None)
+        return values
     if kind == "FIRST_VALUE":
         if not members:
             return []
@@ -6488,9 +6503,30 @@ def _range_span(frame: tuple, rows, members, position: int, order_specs) -> tupl
     RANGE 按 ORDER BY 列的**值**划帧：``CURRENT ROW`` 含当前行的全部并列行，
     ``<n> PRECEDING/FOLLOWING`` 是相对当前行值加减 n 的数值区间；降序时
     先取负号再按升序比较，NULL 按 NULLS FIRST/LAST 落在 ±∞，与并列行同帧。
+    无数值偏移时按**全部** ORDER BY 列组成的tuple 定界，并列要求全列相等。
     """
     count = len(members)
     _, start_kind, start_n, end_kind, end_n = frame
+    if not any(k in ("preceding", "following") for k in (start_kind, end_kind)):
+        keys = [
+            tuple(
+                _asc_order_key(fn(EvalContext(rows[i])), d, n)
+                for fn, d, n in order_specs
+            )
+            for i in members
+        ]
+        current = keys[position]
+        lo = 0
+        if start_kind == "current":
+            while lo < count and keys[lo] < current:
+                lo += 1
+        hi = lo
+        if end_kind == "unbounded_following":
+            hi = count
+        elif end_kind == "current":
+            while hi < count and keys[hi] <= current:
+                hi += 1
+        return lo, max(lo, min(count, hi))
     order_fn, descending, nulls_first = order_specs[0]
     nulls_first = descending if nulls_first is None else nulls_first
     inf = math.inf
@@ -6548,6 +6584,65 @@ def _ranking_values(rows, members, call, window_pass, *, dense: bool) -> list[An
             previous = key
         values.append(dense_rank if dense else rank)
     return values
+
+
+class _ReverseOrder:
+    """把可比较值包装成降序比较，供多列 RANGE 帧的元组键使用。"""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, _ReverseOrder) and self.value == other.value
+
+    def __lt__(self, other):
+        return other.value < self.value
+
+    def __le__(self, other):
+        return other.value <= self.value
+
+
+def _asc_order_key(value: Any, descending: bool, nulls_first: Optional[bool]):
+    """归一化成"升序即正确行序"的列键，与 ``_window_order`` 的排序一致。"""
+    nf = descending if nulls_first is None else nulls_first
+    null_rank = 0 if nf else 1
+    if value is None:
+        return (null_rank, None)
+    return (1 - null_rank, _ReverseOrder(value) if descending else value)
+
+
+def _distribution_values(rows, members, window_pass, *, cume: bool) -> list[float]:
+    """PERCENT_RANK = (rank-1)/(n-1)，CUME_DIST = 当前 peer 组末位/n。"""
+    count = len(members)
+    if not window_pass.order_specs:
+        return [1.0] * count if cume else [0.0] * count
+    keys = [
+        tuple(
+            _sort_key(fn(EvalContext(rows[i])), d, n)
+            for fn, d, n in window_pass.order_specs
+        )
+        for i in members
+    ]
+    ranks = [0] * count
+    values = [0.0] * count
+    rank = 0
+    group_start = 0
+    for position in range(count):
+        if position == 0 or keys[position] != keys[position - 1]:
+            rank = position + 1
+            group_start = position
+        ranks[position] = rank
+        if position + 1 == count or keys[position + 1] != keys[position]:
+            end = float(position + 1)
+            for j in range(group_start, position + 1):
+                values[j] = end / count
+    if cume:
+        return values
+    if count <= 1:
+        return [0.0] * count
+    return [(r - 1) / (count - 1) for r in ranks]
 
 
 def _lag_lead_values(rows, members, call, is_lead: bool) -> list[Any]:
