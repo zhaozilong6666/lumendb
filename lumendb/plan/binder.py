@@ -2001,12 +2001,21 @@ class Binder:
         column_group: dict[int, str] = {}
         expr_group: dict[str, str] = {}
         if has_agg:
-            node, out_schema, (column_group, expr_group) = self._bind_aggregate(
-                node, schema, select
+            having_expr = (
+                self._rewrite_select_aliases(
+                    select.having,
+                    {item.alias.lower(): item.expr
+                     for item in select.items if item.alias},
+                )
+                if select.having is not None
+                else None
             )
-            if select.having is not None:
+            node, out_schema, (column_group, expr_group) = self._bind_aggregate(
+                node, schema, select, having_expr
+            )
+            if having_expr is not None:
                 having_expr = self._rewrite_group_refs(
-                    select.having, schema, column_group, expr_group
+                    having_expr, schema, column_group, expr_group
                 )
                 with self._windows_disallowed():
                     having_fn, _ = self.compile(
@@ -3878,7 +3887,7 @@ class Binder:
         return node, schema
 
     def _bind_aggregate(
-        self, child: PlanNode, schema: Schema, select
+        self, child: PlanNode, schema: Schema, select, having_expr=None
     ) -> tuple[PlanNode, Schema, tuple[dict[int, str], dict[str, str]]]:
         group_fns: list[Callable[[EvalContext], Any]] = []
         group_cols: list[SchemaColumn] = []
@@ -3889,7 +3898,23 @@ class Binder:
         # SELECT/HAVING/ORDER BY 里的同形表达式会被改写成对合成列的引用。
         column_group: dict[int, str] = {}
         expr_group: dict[str, str] = {}
-        for i, gexpr in enumerate(select.group_by):
+        # SQL 标准的 GROUP BY 列序号指向 SELECT 输出项（从 1 开始）。
+        group_exprs: list[Expr] = []
+        for gexpr in select.group_by:
+            if (
+                isinstance(gexpr, Literal)
+                and isinstance(gexpr.value, int)
+                and not isinstance(gexpr.value, bool)
+            ):
+                ordinal = gexpr.value
+                if not 1 <= ordinal <= len(select.items):
+                    raise NotSupportedError(
+                        f"GROUP BY 列序号 {ordinal} 超出输出列范围 1..{len(select.items)}",
+                        hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
+                    )
+                gexpr = select.items[ordinal - 1].expr
+            group_exprs.append(gexpr)
+        for i, gexpr in enumerate(group_exprs):
             synthetic = f"$g{i}"
             if isinstance(gexpr, ColumnRef):
                 index = schema.resolve(gexpr.table, gexpr.name)
@@ -3920,8 +3945,8 @@ class Binder:
             for item in select.items:
                 if not isinstance(item.expr, Star):
                     self.compile(item.expr, schema, allow_agg=True)
-            if select.having is not None:
-                self.compile(select.having, schema, allow_agg=True)
+            if having_expr is not None:
+                self.compile(having_expr, schema, allow_agg=True)
             for item in select.order_by:
                 expr = item.expr
                 if (
@@ -3980,6 +4005,7 @@ class Binder:
             and expr.name.upper() in AGGREGATE_FUNCTIONS
         ):
             return expr
+
         if isinstance(expr, Expr):
             # 聚合函数的参数在基表行上求值，不能换成聚合输出行的合成分组列；
             # 否则 SUM(a % 2) 在 GROUP BY a % 2 时会读不存在的 $g0。
@@ -4030,6 +4056,41 @@ class Binder:
                         tuple(items) if isinstance(value, tuple) else items
                     )
         if not changed:
+            return expr
+        return dataclasses.replace(expr, **updates)
+
+    def _rewrite_select_aliases(
+        self, expr: Expr, aliases: dict[str, Expr]
+    ) -> Expr:
+        """把 HAVING 里引用 SELECT 输出别名的列替换成对应输出表达式。
+
+        替换后沿用的是 SELECT 列表里同一个 AST 对象，聚合槽位按对象身份复用，
+        因此 HAVING 不会额外登记一份重复聚合。
+        """
+        if isinstance(expr, ColumnRef) and expr.table is None:
+            replaced = aliases.get(expr.name.lower())
+            if replaced is not None:
+                return replaced
+        if not dataclasses.is_dataclass(expr):
+            return expr
+        updates: dict[str, Any] = {}
+        for field in dataclasses.fields(expr):
+            value = getattr(expr, field.name)
+            if isinstance(value, Expr) or dataclasses.is_dataclass(value):
+                new = self._rewrite_select_aliases(value, aliases)
+                if new is not value:
+                    updates[field.name] = new
+            elif isinstance(value, (list, tuple)):
+                items = []
+                for item in value:
+                    if isinstance(item, Expr) or dataclasses.is_dataclass(item):
+                        new = self._rewrite_select_aliases(item, aliases)
+                        items.append(new)
+                    else:
+                        items.append(item)
+                if any(a is not b for a, b in zip(items, value)):
+                    updates[field.name] = tuple(items) if isinstance(value, tuple) else items
+        if not updates:
             return expr
         return dataclasses.replace(expr, **updates)
 
