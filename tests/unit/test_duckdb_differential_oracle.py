@@ -133,6 +133,9 @@ QUERIES = [
     "SELECT id, a FROM t WHERE a NOT IN (SELECT a FROM u) ORDER BY id",
     "SELECT id, CAST(a AS TEXT), CAST(s AS TEXT) FROM t ORDER BY id",
     "SELECT id, CAST('12' AS INT), CAST('1.5' AS FLOAT) FROM t ORDER BY id",
+    "SELECT id, CONCAT(s, '!'), s || '!' FROM t ORDER BY id",
+    "SELECT id, CONCAT(s, '!', s), CONCAT('x', NULL, 'y') FROM t ORDER BY id",
+    "SELECT id, REPLACE(s, 'a', 'X'), LENGTH(s), UPPER(s), LOWER(s) FROM t ORDER BY id",
     "SELECT a, b FROM t ORDER BY a LIMIT 4 OFFSET 2",
     "SELECT a, b FROM t ORDER BY 1 ASC NULLS FIRST, 2 DESC NULLS LAST LIMIT 6 OFFSET 1",
     "SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY a LIMIT 8 OFFSET 2",
@@ -185,9 +188,14 @@ T_ATOMS = [
     "t.a IN (1, 3, 5)", "t.a NOT IN (2, 4)", "t.b BETWEEN 1 AND 4",
     "t.s LIKE 'a%'", "t.s = 'abc1'",
     "t.a % 2 = 1", "(t.a + t.b) % 3 = -1",
+    "t.s ILIKE 'abc%'", "t.s LIKE 'a#_%' ESCAPE '#'", "t.a IS DISTINCT FROM t.b",
+    "t.s = 'abc1' OR t.s IS NULL", "(t.a > 3) IS UNKNOWN",
+    "LENGTH(t.s) > 2", "t.s || 'x' = 'abc1x'", "CONCAT(t.s, 'x') = 'abc1x'",
+    "ABS(t.a - t.b) > 2", "GREATEST(t.a, t.b) >= 3",
 ]
 U_ATOMS = [
     "u.a > 2", "u.b IS NULL", "t.a > u.a", "t.a = u.a", "t.b < u.b",
+    "u.a IS DISTINCT FROM u.b", "u.b > 1", "t.a + u.b > 4",
 ]
 FROM_CLAUSES = [
     "FROM t",
@@ -200,16 +208,33 @@ PLAIN_ITEMS = [
     ["t.id", "CASE WHEN t.b IS NULL THEN -1 ELSE t.b END"],
     ["t.a", "t.b"],
     ["t.id", "t.a % 2", "(t.a + t.b) % 3"],
+    ["t.id", "CONCAT(t.s, '!')", "t.s || '!'"],
+    ["t.id", "CONCAT(t.s, '!', t.s)", "CONCAT('x', NULL, 'y')"],
+    ["t.id", "REPLACE(t.s, 'a', 'X')", "LENGTH(t.s)", "UPPER(t.s)", "LOWER(t.s)"],
+    ["t.id", "ABS(t.a - t.b)", "SIGN(t.a - t.b)", "GREATEST(t.a, t.b)", "LEAST(t.a, t.b)"],
+    ["t.id", "ROUND(t.a + 0.5, 1)", "FLOOR(t.a / 2)", "CEIL(t.a / 2)"],
+    ["t.id", "NULLIF(t.a, t.b)", "COALESCE(NULLIF(t.a, t.b), -1)"],
+    ["t.id", "CASE t.a WHEN 3 THEN 'three' WHEN 5 THEN 'five' ELSE 'other' END"],
+    ["t.id", "(t.a > 3) IS TRUE", "(t.a > 3) IS UNKNOWN", "t.a IS NOT DISTINCT FROM t.b"],
 ]
-JOIN_PLAIN_ITEMS = [["t.id", "COALESCE(t.b, t.a)", "COALESCE(u.b, -1)"]]
+JOIN_PLAIN_ITEMS = [
+    ["t.id", "COALESCE(t.b, t.a)", "COALESCE(u.b, -1)"],
+    ["t.id", "CONCAT(t.s, CAST(u.b AS TEXT))", "COALESCE(u.b, -1)"],
+    ["t.id", "GREATEST(t.a, u.a)", "LEAST(t.b, u.b)"],
+]
 GROUP_ITEMS = [
     (["t.a", "COUNT(*)", "SUM(t.b)", "AVG(t.b)"], "GROUP BY t.a"),
     (["t.a", "t.b", "COUNT(*)"], "GROUP BY t.a, t.b"),
     (["t.a", "COUNT(DISTINCT t.b)", "MIN(t.b)", "MAX(t.b)"], "GROUP BY t.a"),
     (["t.a % 2", "COUNT(*)", "SUM(t.b)"], "GROUP BY t.a % 2"),
+    (["t.a", "STDDEV(t.b)", "VARIANCE(t.b)", "MEDIAN(t.b)"], "GROUP BY t.a"),
+    (["t.a", "COUNT(DISTINCT t.b)", "SUM(DISTINCT t.b)"], "GROUP BY t.a"),
+    (["t.a", "COUNT(*) FILTER (WHERE t.b > 2)"], "GROUP BY t.a"),
 ]
 AGG_ITEMS = [["COUNT(*)", "SUM(t.a)", "AVG(t.a)"]]
-LIMITS = ["", "LIMIT 3", "LIMIT 0"]
+LIMITS = ["", "LIMIT 3", "LIMIT 0", "LIMIT 4 OFFSET 2"]
+HAVINGS = ["", "HAVING COUNT(*) > 1", "HAVING SUM(t.b) IS NOT NULL", "HAVING MIN(t.a) > 0"]
+ORDERS = ["NULLS LAST", "NULLS FIRST", "DESC NULLS LAST", "ASC NULLS FIRST"]
 
 
 def _make_query(rng):
@@ -220,7 +245,7 @@ def _make_query(rng):
         src, grp, hav = rng.choice(pool), "", ""
     elif choice < 5:
         src, grp = rng.choice(GROUP_ITEMS)
-        hav = rng.choice(["", "HAVING COUNT(*) > 1", "HAVING SUM(t.b) IS NOT NULL"])
+        hav = rng.choice(HAVINGS)
     else:
         src, grp, hav = rng.choice(AGG_ITEMS), "", ""
     where = ""
@@ -228,15 +253,15 @@ def _make_query(rng):
         pool = T_ATOMS + (U_ATOMS if "JOIN u" in frm else [])
         parts = [rng.choice(pool) for _ in range(rng.choice([1, 2, 3]))]
         where = "WHERE " + rng.choice([" AND ", " OR "]).join(parts)
-    # 输出序号 + NULLS LAST 消除 NULL 排序方向差异；同时覆盖 ORDER BY 列序号路径。
-    order = "ORDER BY " + ", ".join(str(i) for i in range(1, len(src) + 1)) + " NULLS LAST"
+    # 输出序号 + 显式 NULLS FIRST/LAST 消除 NULL 排序方向歧义；同时覆盖 ORDER BY 列序号路径。
+    order = "ORDER BY " + ", ".join(str(i) for i in range(1, len(src) + 1)) + " " + rng.choice(ORDERS)
     limit = rng.choice(LIMITS)
     return f"SELECT {', '.join(src)} {frm} {where} {grp} {hav} {order} {limit}".replace("  ", " ").strip()
 
 
-@pytest.mark.parametrize("seed", list(range(40)))
+@pytest.mark.parametrize("seed", list(range(100)))
 def test_random_duckdb_diff(seed):
-    """随机共同 SQL 子集差分：40 seeds × 8 查询 × 有/无索引。"""
+    """随机共同 SQL 子集差分：100 seeds × 12 查询 × 有/无索引。"""
     rng = random.Random(seed)
     root = Path(tempfile.mkdtemp())
     lum = Database(root / "lumendb")
@@ -258,7 +283,7 @@ def test_random_duckdb_diff(seed):
         lum.execute_one("ANALYZE t")
         lum.execute_one("ANALYZE u")
     try:
-        for q in range(8):
+        for q in range(12):
             sql = _make_query(rng)
             r1, r2 = _lum(lum, sql), _duck(duck, sql)
             assert r1[0] == r2[0] == "ok", (seed, q, sql, r1, r2)

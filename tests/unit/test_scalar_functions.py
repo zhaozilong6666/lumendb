@@ -84,7 +84,9 @@ def test_nullif_and_extremum_with_null(tmp_path):
     assert db.execute_one("SELECT GREATEST(x, 1) FROM t WHERE id = 3").rows[0][0] == 1
     assert db.execute_one("SELECT LEAST(x, 1) FROM t WHERE id = 3").rows[0][0] == 1
     assert db.execute_one("SELECT GREATEST(x, 1) FROM t WHERE id = 2").rows[0][0] == 1
-    assert db.execute_one("SELECT CONCAT(s, 'x') FROM t WHERE id = 3").rows[0][0] is None
+    # CONCAT 忽略 NULL 参数；与之相对，|| 遵循标准 NULL 传播。
+    assert db.execute_one("SELECT CONCAT(s, 'x') FROM t WHERE id = 3").rows[0][0] == "x"
+    assert db.execute_one("SELECT s || 'x' FROM t WHERE id = 3").rows[0][0] is None
     assert db.execute_one("SELECT SUBSTR(s, 0) FROM t WHERE id = 1").rows[0][0] == ""
 
 

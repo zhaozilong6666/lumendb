@@ -4416,10 +4416,12 @@ def _concat(args):
     fns = [fn for fn, _ in args]
 
     def _call(ctx):
-        values = [fn(ctx) for fn in fns]
-        if any(v is None for v in values):
-            return None
-        return "".join(str(v) for v in values)
+        # SQL 标准 CONCAT 忽略 NULL 参数（当作空串）；NULL 传播由 || 运算符负责。
+        parts = []
+        for fn in fns:
+            v = fn(ctx)
+            parts.append("" if v is None else str(v))
+        return "".join(parts)
 
     return _call, _TEXT_TYPE
 
