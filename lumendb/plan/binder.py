@@ -407,7 +407,10 @@ class _Accumulator:
             if kind == "CORR":
                 # Welford 在线协方差：Pearson 相关系数 = cxy / sqrt(m2 * m2y)。
                 x = v
-                y = float(self.spec.extra(ctx))
+                y_raw = self.spec.extra(ctx)
+                if y_raw is None:
+                    return
+                y = float(y_raw)
                 self.count += 1
                 dx = x - self.mean
                 dy = y - self.mean_y
@@ -1245,6 +1248,9 @@ class Binder:
             value = fn(ctx)
             if value is None:
                 return None
+            if target.kind in (DataType.TEXT, DataType.VARCHAR) and not isinstance(value, str):
+                # 显式 CAST 允许数值/布尔转文本；coerce 只接收字符串。
+                value = ("true" if value else "false") if isinstance(value, bool) else str(value)
             try:
                 return target.coerce(value)
             except ValueError as exc:

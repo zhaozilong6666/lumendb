@@ -46,6 +46,14 @@ def test_corr_group_by_null_and_constant(db):
     assert db.execute_one("SELECT CORR(y, 5) FROM t").rows == [(None,)]
 
 
+def test_corr_skips_null_pairs(db):
+    """CORR 的第二参数为 NULL 时跳过该行，不抛未捕获异常。"""
+    db.execute_one("CREATE TABLE p (x INT, y INT)")
+    db.execute_one("INSERT INTO p VALUES (1, 2), (2, NULL), (3, 6), (NULL, 8)")
+    assert db.execute_one("SELECT CORR(x, y) FROM p").rows == [(pytest.approx(1.0),)]
+    assert db.execute_one("SELECT CORR(x, y) FROM p WHERE x = 2").rows == [(None,)]
+
+
 def test_approx_quantile(db):
     _setup(db)
     rows = db.execute_one(

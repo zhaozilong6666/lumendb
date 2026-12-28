@@ -6416,10 +6416,14 @@ def _window_values(
     if kind == "LAST_VALUE":
         if not members:
             return []
-        if window_pass.frame is not None:
+        frame = window_pass.frame
+        if frame is None and window_pass.order_specs:
+            # 带 ORDER BY 而无显式帧时 SQL 默认 RANGE UNBOUNDED PRECEDING TO CURRENT ROW。
+            frame = ("RANGE", "unbounded_preceding", 0, "current", 0)
+        if frame is not None:
             values = []
             for i in range(count):
-                lo, hi = _frame_bounds(window_pass.frame, rows, members, i, window_pass)
+                lo, hi = _frame_bounds(frame, rows, members, i, window_pass)
                 values.append(
                     call.arg_fn(EvalContext(rows[members[hi - 1]])) if lo < hi else None
                 )

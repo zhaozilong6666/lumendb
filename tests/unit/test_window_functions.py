@@ -124,7 +124,15 @@ def test_first_last_value(db):
         "SELECT v, FIRST_VALUE(v) OVER (ORDER BY v) AS f, LAST_VALUE(v) OVER (ORDER BY v) AS l FROM t"
     ).rows
     assert [r[1] for r in rows] == [5, 5, 5, 5, 5]
-    assert [r[2] for r in rows] == [40, 40, 40, 40, 40]
+    # 带 ORDER BY 而无显式帧时默认 RANGE UNBOUNDED PRECEDING TO CURRENT ROW：
+    # FIRST_VALUE 取窗口排序后的首行，LAST_VALUE 取当前行（并列时取并列组末行）。
+    assert [r[2] for r in rows] == [10, 20, 30, 5, 40]
+    ordered = db.execute_one(
+        "SELECT v, LAST_VALUE(v) OVER (ORDER BY v) AS l FROM t ORDER BY v"
+    ).rows
+    assert [r[1] for r in ordered] == [5, 10, 20, 30, 40]
+    no_order = db.execute_one("SELECT LAST_VALUE(v) OVER () AS l FROM t").rows
+    assert no_order == [(40,)] * 5
 
 
 def test_distinct_window_aggregate(db):
