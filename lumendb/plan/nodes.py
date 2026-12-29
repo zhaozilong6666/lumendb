@@ -566,6 +566,8 @@ class WindowCall:
     result_type: Optional[TypeSpec] = None
     #: 去重键（渲染后的调用文本），用来把行下标回填给绑定器留的格子。
     key: str = ""
+    #: 窗口函数的 IGNORE/RESPECT NULLS；None 为默认 RESPECT NULLS。
+    ignore_nulls: Optional[bool] = None
 
 
 @dataclass

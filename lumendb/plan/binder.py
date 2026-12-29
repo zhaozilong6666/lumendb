@@ -1183,13 +1183,16 @@ class Binder:
             default_fn = None
             if len(expr.args) == 3:
                 default_fn, _ = self.compile(expr.args[2], schema, allow_agg=False)
-            return WindowCall(kind, fn, offset=offset, default_fn=default_fn)
+            return WindowCall(
+                kind, fn, offset=offset, default_fn=default_fn,
+                ignore_nulls=expr.ignore_nulls,
+            )
 
         if kind in ("FIRST_VALUE", "LAST_VALUE"):
             if len(expr.args) != 1:
                 raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
             fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
-            return WindowCall(kind, fn)
+            return WindowCall(kind, fn, ignore_nulls=expr.ignore_nulls)
 
         if kind == "NTH_VALUE":
             if len(expr.args) != 2:
@@ -1204,7 +1207,7 @@ class Binder:
             n = int(literal.value)
             if n < 1:
                 raise TypeMismatchError("NTH_VALUE 的行号必须是正整数")
-            return WindowCall(kind, fn, offset=n)
+            return WindowCall(kind, fn, offset=n, ignore_nulls=expr.ignore_nulls)
 
         # COUNT/SUM/AVG/MIN/MAX 当窗口聚合用。
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):

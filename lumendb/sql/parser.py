@@ -2463,6 +2463,15 @@ class Parser:
                 else:
                     while self._match_punct("comma"):
                         args.append(self._parse_expr())
+        ignore_nulls: Optional[bool] = None
+        if self._match_word("IGNORE"):
+            if not self._match_word("NULLS"):
+                raise self._error("IGNORE 之后期望 NULLS")
+            ignore_nulls = True
+        elif self._match_word("RESPECT"):
+            if not self._match_word("NULLS"):
+                raise self._error("RESPECT 之后期望 NULLS")
+            ignore_nulls = False
         self._expect_punct("rparen", ")")
         filter_expr = None
         if self._cur.is_keyword("FILTER"):
@@ -2478,6 +2487,7 @@ class Parser:
             distinct=distinct,
             over=over,
             filter=filter_expr,
+            ignore_nulls=ignore_nulls,
         )
 
     def _parse_window_spec(self) -> "WindowSpec":

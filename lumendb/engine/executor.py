@@ -6454,11 +6454,23 @@ def _window_values(
         values = []
         for i in range(count):
             indices = _frame_indices(frame, rows, members, i, window_pass) if frame else list(range(count))
-            values.append(
-                call.arg_fn(EvalContext(rows[members[indices[call.offset - 1]]]))
-                if call.offset <= len(indices)
-                else None
-            )
+            if call.ignore_nulls:
+                non_null = [
+                    v
+                    for v in (
+                        call.arg_fn(EvalContext(rows[members[idx]])) for idx in indices
+                    )
+                    if v is not None
+                ]
+                values.append(
+                    non_null[call.offset - 1] if call.offset <= len(non_null) else None
+                )
+            else:
+                values.append(
+                    call.arg_fn(EvalContext(rows[members[indices[call.offset - 1]]]))
+                    if call.offset <= len(indices)
+                    else None
+                )
         return values
     if kind == "FIRST_VALUE":
         if not members:
@@ -6467,9 +6479,18 @@ def _window_values(
             values = []
             for i in range(count):
                 indices = _frame_indices(window_pass.frame, rows, members, i, window_pass)
-                values.append(
-                    call.arg_fn(EvalContext(rows[members[indices[0]]])) if indices else None
-                )
+                if call.ignore_nulls:
+                    found = None
+                    for idx in indices:
+                        value = call.arg_fn(EvalContext(rows[members[idx]]))
+                        if value is not None:
+                            found = value
+                            break
+                    values.append(found)
+                else:
+                    values.append(
+                        call.arg_fn(EvalContext(rows[members[indices[0]]])) if indices else None
+                    )
             return values
         first = call.arg_fn(EvalContext(rows[members[0]]))
         return [first] * count
@@ -6484,9 +6505,18 @@ def _window_values(
             values = []
             for i in range(count):
                 indices = _frame_indices(frame, rows, members, i, window_pass)
-                values.append(
-                    call.arg_fn(EvalContext(rows[members[indices[-1]]])) if indices else None
-                )
+                if call.ignore_nulls:
+                    found = None
+                    for idx in reversed(indices):
+                        value = call.arg_fn(EvalContext(rows[members[idx]]))
+                        if value is not None:
+                            found = value
+                            break
+                    values.append(found)
+                else:
+                    values.append(
+                        call.arg_fn(EvalContext(rows[members[indices[-1]]])) if indices else None
+                    )
             return values
         last = call.arg_fn(EvalContext(rows[members[-1]]))
         return [last] * count
@@ -6708,13 +6738,33 @@ def _lag_lead_values(rows, members, call, is_lead: bool) -> list[Any]:
     values: list[Any] = []
     count = len(members)
     for position in range(count):
-        target = position + call.offset if is_lead else position - call.offset
-        if 0 <= target < count:
-            values.append(call.arg_fn(EvalContext(rows[members[target]])))
-        elif call.default_fn is not None:
-            values.append(call.default_fn(EvalContext(rows[members[position]])))
+        if call.ignore_nulls and call.offset > 0:
+            step = 1 if is_lead else -1
+            seen = 0
+            target = position + step
+            found = None
+            while 0 <= target < count:
+                value = call.arg_fn(EvalContext(rows[members[target]]))
+                if value is not None:
+                    seen += 1
+                    if seen == call.offset:
+                        found = value
+                        break
+                target += step
+            if seen == call.offset:
+                values.append(found)
+            elif call.default_fn is not None:
+                values.append(call.default_fn(EvalContext(rows[members[position]])))
+            else:
+                values.append(None)
         else:
-            values.append(None)
+            target = position + call.offset if is_lead else position - call.offset
+            if 0 <= target < count:
+                values.append(call.arg_fn(EvalContext(rows[members[target]])))
+            elif call.default_fn is not None:
+                values.append(call.default_fn(EvalContext(rows[members[position]])))
+            else:
+                values.append(None)
     return values
 
 

@@ -237,9 +237,14 @@ class FunctionCall(Expr):
     over: Optional["WindowSpec"] = None
     #: ``FILTER (WHERE ...)`` 聚合过滤；None 表示不过滤。
     filter: Optional[Expr] = None
+    #: 窗口函数的 IGNORE/RESPECT NULLS 选项；None 表示未显式指定。
+    ignore_nulls: Optional[bool] = None
 
     def render(self) -> str:
         inner = ", ".join(a.render() for a in self.args)
+        if self.ignore_nulls is not None:
+            option = "IGNORE NULLS" if self.ignore_nulls else "RESPECT NULLS"
+            inner = f"{inner} {option}" if inner else option
         d = "DISTINCT " if self.distinct else ""
         call = f"{self.name.upper()}({d}{inner})"
         if self.filter is not None:
