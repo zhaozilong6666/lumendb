@@ -45,6 +45,7 @@ from ..sql.ast import (
     FunctionCall,
     InList,
     InSubquery,
+    QuantifiedComparison,
     IsDistinct,
     IsNull,
     IsTruth,
@@ -151,7 +152,7 @@ def _expr_column_refs(expr) -> Optional[list[ColumnRef]]:
         node = stack.pop()
         if isinstance(node, ColumnRef):
             refs.append(node)
-        elif isinstance(node, (Query, CompoundSelect, ScalarSubquery, Exists, InSubquery)):
+        elif isinstance(node, (Query, CompoundSelect, ScalarSubquery, Exists, InSubquery, QuantifiedComparison)):
             return None
         elif dataclasses.is_dataclass(node):
             for item in dataclasses.fields(node):
@@ -1443,6 +1444,43 @@ class Binder:
             return (not state) if negated else state
 
         return _in, TypeSpec(DataType.BOOLEAN)
+
+    def _quantified_comparison(self, expr: QuantifiedComparison, schema, allow_agg):
+        fn, operand_type = self.compile(expr.operand, schema, allow_agg=allow_agg)
+        sub_type = self._subquery_column_type(
+            expr.query, f"{expr.quantifier} 子查询", schema
+        )
+        if not _comparable_types(operand_type, sub_type):
+            raise TypeMismatchError(
+                f"{expr.quantifier} 左侧与子查询列类型不兼容",
+                detail=f"左侧 {operand_type.sql}，子查询 {sub_type.sql}",
+                hint="用 CAST 显式转换，或改写成 JOIN",
+            )
+        runner = self.subquery_runner
+        if runner is None:
+            raise NotSupportedError("子查询在当前上下文不可用")
+        outer_schemas = [schema] + self.outer_schemas
+        is_any = expr.quantifier == "ANY"
+
+        def _quantified(ctx):
+            value = fn(ctx)
+            rows = runner(expr.query, ctx, outer_schemas) or []
+            if not rows:
+                # 空集：ANY 恒 FALSE，ALL 恒 TRUE（即使左侧为 NULL）。
+                return not is_any
+            saw_unknown = False
+            for row in rows:
+                result = _compare_pair(expr.op, value, row[0], operand_type, sub_type)
+                if result is None:
+                    saw_unknown = True
+                elif is_any:
+                    if result:
+                        return True
+                elif not result:
+                    return False
+            return None if saw_unknown else (not is_any)
+
+        return _quantified, TypeSpec(DataType.BOOLEAN)
 
     def _exists(self, expr: Exists, schema, allow_agg):
         runner = self.subquery_runner
@@ -4445,6 +4483,8 @@ def _children(expr: Expr) -> list[Expr]:
         return [expr.left, expr.right]
     if isinstance(expr, InList):
         return [expr.operand, *expr.items]
+    if isinstance(expr, QuantifiedComparison):
+        return [expr.operand]
     if isinstance(expr, Between):
         return [expr.operand, expr.low, expr.high]
     if isinstance(expr, Like):
@@ -4575,6 +4615,30 @@ def _make_comparison(op: str, left_fn, right_fn, lt: TypeSpec, rt: TypeSpec):
             ) from exc
 
     return _compare
+
+
+def _compare_pair(op: str, a, b, lt: TypeSpec, rt: TypeSpec) -> Optional[bool]:
+    """单对值的 SQL 比较（三值逻辑）；供量化比较复用。"""
+    if a is None or b is None:
+        return None
+    try:
+        if op == "=":
+            return a == b
+        if op == "<>":
+            return a != b
+        if op == "<":
+            return a < b
+        if op == "<=":
+            return a <= b
+        if op == ">":
+            return a > b
+        return a >= b
+    except TypeError as exc:
+        raise TypeMismatchError(
+            f"无法比较 {lt.sql} 与 {rt.sql}",
+            detail=str(exc),
+            hint="用 CAST 显式转换后再比较",
+        ) from exc
 
 
 def _one_arg(name: str, fn, result_type: TypeSpec, *, require_str: bool = False, require_num: bool = False):
@@ -4954,6 +5018,7 @@ _DISPATCH = {
     IsDistinct: Binder._is_distinct,
     InList: Binder._in_list,
     InSubquery: Binder._in_subquery,
+    QuantifiedComparison: Binder._quantified_comparison,
     Between: Binder._between,
     Like: Binder._like,
     FunctionCall: Binder._function,

@@ -43,6 +43,7 @@ from .ast import (
     FunctionCall,
     InList,
     InSubquery,
+    QuantifiedComparison,
     Insert,
     IsDistinct,
     IsNull,
@@ -2014,7 +2015,26 @@ class Parser:
                 op = self._advance().value
                 if op == "!=":
                     op = "<>"
-                left = BinaryOp(op, left, self._parse_additive())
+                quantifier = (
+                    self._match_word("ANY", "SOME", "ALL")
+                    if self._cur.kind in ("ident", "keyword")
+                    and self._cur.value.upper() in ("ANY", "SOME", "ALL")
+                    and self._i + 1 < len(self._tokens)
+                    and self._tokens[self._i + 1].kind == "lparen"
+                    else None
+                )
+                if quantifier is not None:
+                    self._expect_punct("lparen", "(")
+                    query = self._parse_query_expression()
+                    self._expect_punct("rparen", ")")
+                    left = QuantifiedComparison(
+                        op,
+                        "ANY" if quantifier.value == "SOME" else quantifier.value,
+                        left,
+                        query,
+                    )
+                else:
+                    left = BinaryOp(op, left, self._parse_additive())
                 continue
 
             if tok.is_keyword("IS"):

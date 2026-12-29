@@ -163,6 +163,19 @@ class InSubquery(Expr):
 
 
 @dataclass(frozen=True)
+class QuantifiedComparison(Expr):
+    """``expr <op> ANY/SOME/ALL (SELECT ...)`` 量化比较。"""
+
+    op: str
+    quantifier: str
+    operand: Expr
+    query: "Select"
+
+    def render(self) -> str:
+        return f"{self.operand.render()} {self.op} {self.quantifier} (<子查询>)"
+
+
+@dataclass(frozen=True)
 class Between(Expr):
     operand: Expr
     low: Expr
@@ -319,6 +332,7 @@ ExprNode = Union[
     IsTruth,
     InList,
     InSubquery,
+    QuantifiedComparison,
     Between,
     Like,
     FunctionCall,
@@ -952,6 +966,7 @@ __all__ = [
     "IsTruth",
     "InList",
     "InSubquery",
+    "QuantifiedComparison",
     "Between",
     "Like",
     "FunctionCall",
