@@ -33,6 +33,7 @@ from .ast import (
     CheckSpec,
     Cte,
     ForeignKeySpec,
+    GroupingElement,
     Delete,
     DefaultValue,
     DropIndex,
@@ -155,6 +156,10 @@ class Parser:
             return False
         tok = self._tokens[i]
         return tok.kind != "eof" and tok.is_keyword(*names)
+
+    def _peek_punct(self, name: str) -> bool:
+        i = self._i + 1
+        return i < len(self._tokens) and self._tokens[i].is_punct(name)
 
     def _at_catalog_keyword(self) -> bool:
         """``VACUUM CATALOG [TO n]`` 的识别。
@@ -1546,9 +1551,9 @@ class Parser:
         group_by: list = []
         if self._match_kw("GROUP"):
             self._expect_kw("BY")
-            group_by.append(self._parse_expr())
+            group_by.append(self._parse_group_by_element())
             while self._match_punct("comma"):
-                group_by.append(self._parse_expr())
+                group_by.append(self._parse_group_by_element())
 
         having = None
         if self._match_kw("HAVING"):
@@ -1583,6 +1588,58 @@ class Parser:
             windows=windows,
             qualify=qualify,
         )
+
+    def _at_grouping_element(self) -> bool:
+        """当前 token 是否为 GROUPING SETS / ROLLUP / CUBE 的开头。"""
+        tok = self._cur
+        if tok.kind not in ("ident", "keyword"):
+            return False
+        word = tok.value.upper()
+        if word not in ("GROUPING", "ROLLUP", "CUBE"):
+            return False
+        nxt = self._tokens[self._i + 1] if self._i + 1 < len(self._tokens) else None
+        if word == "GROUPING":
+            return (
+                nxt is not None
+                and nxt.kind in ("ident", "keyword")
+                and nxt.value.upper() == "SETS"
+                and self._i + 2 < len(self._tokens)
+                and self._tokens[self._i + 2].is_punct("lparen")
+            )
+        return nxt is not None and nxt.is_punct("lparen")
+
+    def _parse_group_by_element(self):
+        """解析 GROUP BY 的一个元素：普通表达式、空集或分组元素。"""
+        if self._cur.is_punct("lparen") and self._peek_punct("rparen"):
+            self._advance()
+            self._advance()
+            return GroupingElement("sets", [[]])
+        if not self._at_grouping_element():
+            return self._parse_expr()
+        name = self._advance().value.upper()
+        if name == "GROUPING":
+            self._advance()  # SETS
+            self._expect_punct("lparen", "(")
+            sets: list[list] = []
+            while True:
+                self._expect_punct("lparen", "(")
+                items: list = []
+                if not self._cur.is_punct("rparen"):
+                    items.append(self._parse_expr())
+                    while self._match_punct("comma"):
+                        items.append(self._parse_expr())
+                self._expect_punct("rparen", ")")
+                sets.append(items)
+                if not self._match_punct("comma"):
+                    break
+            self._expect_punct("rparen", ")")
+            return GroupingElement("sets", sets)
+        self._expect_punct("lparen", "(")
+        items = [self._parse_expr()]
+        while self._match_punct("comma"):
+            items.append(self._parse_expr())
+        self._expect_punct("rparen", ")")
+        return GroupingElement(name.lower(), [[it] for it in items])
 
     def _parse_select_tail(self):
         order_by: list[OrderItem] = []

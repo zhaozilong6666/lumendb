@@ -441,6 +441,9 @@ class Aggregate(PlanNode):
     #: 有序序列取子序列（每组首行）仍然有序，这就是本节点能整段转发顺序
     #: 能力的依据，与分组键有几个、是否含表达式都无关。
     group_columns: tuple[str, ...] = ()
+    #: GROUPING SETS / ROLLUP / CUBE 时每个分组集在 group_exprs 里的下标；
+    #: 为 None 表示普通 GROUP BY（单分组集，走快速路径）。
+    grouping_sets: Optional[tuple[tuple[int, ...], ...]] = None
 
     def children(self):
         return [self.child] if self.child else []
@@ -450,7 +453,7 @@ class Aggregate(PlanNode):
         return f"Aggregate (group {len(self.group_exprs)}, {kinds or 'no agg'})"
 
     def delivered_ordering(self) -> OrderKey:
-        if not self.child or not self.group_columns:
+        if not self.child or not self.group_columns or self.grouping_sets is not None:
             return ()
         return self.child.delivered_ordering()
 
@@ -462,6 +465,8 @@ class Aggregate(PlanNode):
         DISTINCT/HAVING 叠加后边界不好用测试锁死，先保持"必须逐列对齐"的
         保守口径，把这类放宽留作单独的改动。
         """
+        if self.grouping_sets is not None:
+            return 0
         if not wanted or self.child is None:
             return 0
         if len(self.group_columns) != len(wanted):

@@ -332,6 +332,17 @@ class Exists(Expr):
         return f"{'NOT ' if self.negated else ''}EXISTS (<子查询>)"
 
 
+@dataclass(frozen=True)
+class GroupingIndicator(Expr):
+    """绑定后的 GROUPING / GROUPING_ID：位下标指向规范分组表达式。"""
+
+    indices: tuple[int, ...] = ()
+    all_groups: bool = False
+
+    def render(self) -> str:
+        return "GROUPING_ID()" if self.all_groups else f"GROUPING({self.indices})"
+
+
 ExprNode = Union[
     Literal,
     ColumnRef,
@@ -350,6 +361,7 @@ ExprNode = Union[
     Cast,
     ScalarSubquery,
     Exists,
+    GroupingIndicator,
 ]
 
 
@@ -430,7 +442,7 @@ class Select:
     items: list[SelectItem]
     from_: list[TableRef] = field(default_factory=list)
     where: Optional[Expr] = None
-    group_by: list[Expr] = field(default_factory=list)
+    group_by: list[Union[Expr, "GroupingElement"]] = field(default_factory=list)
     having: Optional[Expr] = None
     order_by: list[OrderItem] = field(default_factory=list)
     limit: Optional[Union[int, ParamRef]] = None
@@ -443,6 +455,24 @@ class Select:
     windows: list[NamedWindow] = field(default_factory=list)
     #: ``QUALIFY`` 在窗口计算后、投影去重前过滤行；可引用 SELECT 输出别名与窗口函数。
     qualify: Optional[Expr] = None
+
+
+@dataclass(frozen=True)
+class GroupingElement:
+    """``GROUP BY`` 里的 GROUPING SETS / ROLLUP / CUBE 元素。"""
+
+    kind: str  # "sets" | "rollup" | "cube"
+    #: sets: 每个分组集；rollup/cube: 每项一个表达式。
+    items: list[list[Expr]]
+
+    def render(self) -> str:
+        if self.kind == "sets":
+            inner = ", ".join(
+                "(" + ", ".join(render_expr(e) for e in s) + ")" for s in self.items
+            )
+            return f"GROUPING SETS ({inner})"
+        exprs = ", ".join(render_expr(s[0]) for s in self.items)
+        return f"{self.kind.upper()} ({exprs})"
 
 
 @dataclass
@@ -979,6 +1009,8 @@ __all__ = [
     "InSubquery",
     "QuantifiedComparison",
     "RowValue",
+    "GroupingElement",
+    "GroupingIndicator",
     "Between",
     "Like",
     "FunctionCall",

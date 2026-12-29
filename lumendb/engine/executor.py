@@ -1316,6 +1316,29 @@ class Executor:
         assert node.child is not None
         group_count = len(node.group_exprs)
 
+        if node.grouping_sets is not None:
+            sets = node.grouping_sets
+            masks = tuple(
+                sum(1 << (group_count - 1 - i) for i in range(group_count) if i not in s)
+                for s in sets
+            )
+            positions = [set(idx) for idx in sets]
+            buckets: list[dict[tuple, AggregateAccumulatorGroup]] = [{} for _ in sets]
+            for row in self._execute(node.child, txn):
+                ctx = EvalContext(row)
+                vals = tuple(fn(ctx) for fn in node.group_exprs)
+                for si, pos in enumerate(positions):
+                    key = tuple(vals[i] if i in pos else None for i in range(group_count))
+                    acc = buckets[si].get(key)
+                    if acc is None:
+                        acc = AggregateAccumulatorGroup(node.aggs)
+                        buckets[si][key] = acc
+                    acc.update(ctx)
+            for si, bucket in enumerate(buckets):
+                for key, acc in bucket.items():
+                    yield key + (masks[si],) + acc.results()
+            return
+
         if group_count == 0:
             group = AggregateAccumulatorGroup(node.aggs)
             for row in self._execute(node.child, txn):

@@ -15,7 +15,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Iterator, Optional
 
 from ..catalog.catalog import Catalog
@@ -43,6 +43,8 @@ from ..sql.ast import (
     Exists,
     Expr,
     FunctionCall,
+    GroupingElement,
+    GroupingIndicator,
     InList,
     InSubquery,
     QuantifiedComparison,
@@ -869,6 +871,28 @@ class Binder:
             return (not state) if negated else state
 
         return _in, TypeSpec(DataType.BOOLEAN)
+
+    def _grouping_indicator(self, expr: GroupingIndicator, schema, allow_agg):
+        try:
+            index = schema.resolve(None, "$grouping")
+        except ColumnNotFoundError:
+            # 首遍编译只为登记聚合槽位，此时还在基表 schema 上。
+            if allow_agg:
+                return lambda ctx: 0, TypeSpec(DataType.INT)
+            raise
+        if expr.all_groups:
+            return lambda ctx, i=index: ctx.row[i], TypeSpec(DataType.INT)
+        n = len(expr.indices)
+        indices = expr.indices
+
+        def _mask(ctx):
+            raw = ctx.row[index]
+            return sum(
+                (1 << (n - 1 - k)) for k, g in enumerate(indices) if raw & (1 << (group_count - 1 - g))
+            )
+
+        group_count = getattr(self, "_grouping_count", 0)
+        return _mask, TypeSpec(DataType.INT)
 
     def _row_value(self, expr: RowValue, schema, allow_agg):
         compiled = [self.compile(item, schema, allow_agg=allow_agg) for item in expr.items]
@@ -4220,7 +4244,8 @@ class Binder:
             for item in select.items
             if item.alias
         }
-        for gexpr in select.group_by:
+
+        def _resolve_ordinal_alias(gexpr: Expr) -> Expr:
             if (
                 isinstance(gexpr, Literal)
                 and isinstance(gexpr.value, int)
@@ -4232,14 +4257,58 @@ class Binder:
                         f"GROUP BY 列序号 {ordinal} 超出输出列范围 1..{len(select.items)}",
                         hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
                     )
-                gexpr = select.items[ordinal - 1].expr
-            elif (
+                return select.items[ordinal - 1].expr
+            if (
                 isinstance(gexpr, ColumnRef)
                 and gexpr.table is None
                 and gexpr.name.lower() in select_aliases
             ):
-                gexpr = select_aliases[gexpr.name.lower()]
-            group_exprs.append(gexpr)
+                return select_aliases[gexpr.name.lower()]
+            return gexpr
+
+        # GROUPING SETS / ROLLUP / CUBE 展开成若干个分组集，每个集合里的表达式
+        # 按 render 去重后成为规范 group_exprs；行数与集合成员由 executor 按
+        # 下标合成，GROUPING() 位掩码随行输出在 $grouping 列。
+        from itertools import combinations
+
+        def _expand(elements) -> list[list[Expr]]:
+            sets: list[list[Expr]] = [[]]
+            for el in elements:
+                if isinstance(el, GroupingElement):
+                    if el.kind == "sets":
+                        choices = [list(s) for s in el.items]
+                    elif el.kind == "rollup":
+                        exprs = [s[0] for s in el.items]
+                        choices = [exprs[:k] for k in range(len(exprs), -1, -1)]
+                    else:  # cube
+                        exprs = [s[0] for s in el.items]
+                        choices = [
+                            list(c)
+                            for k in range(len(exprs), -1, -1)
+                            for c in combinations(exprs, k)
+                        ]
+                    sets = [base + ch for base in sets for ch in choices]
+                else:
+                    sets = [base + [el] for base in sets]
+            return sets
+
+        canonical: dict[str, int] = {}
+        set_indices: list[tuple[int, ...]] = []
+        for group_set in _expand(select.group_by):
+            idx: list[int] = []
+            for gexpr in group_set:
+                gexpr = _resolve_ordinal_alias(gexpr)
+                key = render_expr(gexpr).lower()
+                if key not in canonical:
+                    canonical[key] = len(group_exprs)
+                    group_exprs.append(gexpr)
+                idx.append(canonical[key])
+            set_indices.append(tuple(idx))
+        grouping_sets = (
+            None
+            if len(set_indices) == 1 and len(set_indices[0]) == len(group_exprs)
+            else tuple(set_indices)
+        )
         for i, gexpr in enumerate(group_exprs):
             synthetic = f"$g{i}"
             if isinstance(gexpr, ColumnRef):
@@ -4264,15 +4333,30 @@ class Binder:
         # 第一遍：用原 schema 编译，触发聚合函数注册（结果丢弃）。
         # ORDER BY 里如果是 SELECT 的输出别名，在这里解析会失败（输入 schema
         # 里没有这一列），留给输出层处理即可。
+        expr_grouping = expr_group if grouping_sets is not None else {}
+        self._group_indicator = expr_grouping
+        self._grouping_count = len(group_exprs)
         aliases = {item.alias.lower() for item in select.items if item.alias}
         suppress_prev = self._suppress_window_passes
         self._suppress_window_passes = True
         try:
             for item in select.items:
                 if not isinstance(item.expr, Star):
-                    self.compile(item.expr, schema, allow_agg=True)
+                    self.compile(
+                        self._rewrite_grouping_calls(
+                            item.expr, schema, column_group, expr_group, expr_grouping
+                        ),
+                        schema,
+                        allow_agg=True,
+                    )
             if having_expr is not None:
-                self.compile(having_expr, schema, allow_agg=True)
+                self.compile(
+                    self._rewrite_grouping_calls(
+                        having_expr, schema, column_group, expr_group, expr_grouping
+                    ),
+                    schema,
+                    allow_agg=True,
+                )
             for item in select.order_by:
                 expr = item.expr
                 if (
@@ -4281,31 +4365,135 @@ class Binder:
                     and expr.name.lower() in aliases
                 ):
                     continue
-                self.compile(expr, schema, allow_agg=True)
+                self.compile(
+                    self._rewrite_grouping_calls(
+                        expr, schema, column_group, expr_group, expr_grouping
+                    ),
+                    schema,
+                    allow_agg=True,
+                )
         finally:
             self._suppress_window_passes = suppress_prev
 
+        extra_cols = (
+            [SchemaColumn(None, "$grouping", TypeSpec(DataType.INT))]
+            if grouping_sets is not None
+            else []
+        )
         agg_schema = Schema(
             group_cols
+            + extra_cols
             + [
                 SchemaColumn("$agg", f"$agg{i}", spec.result_type)
                 for i, spec in enumerate(self.agg_specs)
             ]
         )
-        self._agg_base = len(group_cols)
+        self._agg_base = len(group_cols) + len(extra_cols)
         agg_node = Aggregate(
             child=child,
             group_exprs=group_fns,
             group_labels=group_labels,
             group_columns=tuple(group_src),
+            grouping_sets=grouping_sets,
             aggs=list(self.agg_specs),
             columns=[OutputColumn(c.name, c.type) for c in group_cols]
+            + [OutputColumn(c.name, c.type) for c in extra_cols]
             + [OutputColumn(f"$agg{i}", s.result_type) for i, s in enumerate(self.agg_specs)],
             estimated=aggregate_estimate(
                 self._node_estimate(child), groups=len(group_cols)
             ),
         )
+        # 分组集产出多个每组独立聚合，不再保持「组序=子节点行序」的顺序能力。
+        if grouping_sets is not None:
+            agg_node.group_columns = ()
         return agg_node, agg_schema, (column_group, expr_group)
+
+    def _rewrite_grouping_calls(
+        self,
+        expr: Expr,
+        base_schema: Schema,
+        column_group: dict[int, str],
+        expr_group: dict[str, str],
+        group_indicator: dict[str, str],
+    ) -> Expr:
+        """把 GROUPING()/GROUPING_ID() 改写成位掩码节点，并递归改写子节点。"""
+        if (
+            isinstance(expr, FunctionCall)
+            and expr.over is None
+            and expr.name.upper() in ("GROUPING", "GROUPING_ID")
+        ):
+            name = expr.name.upper()
+            args = tuple(
+                self._rewrite_grouping_calls(
+                    a, base_schema, column_group, expr_group, group_indicator
+                )
+                for a in expr.args
+            )
+            if name == "GROUPING_ID" and not args:
+                return GroupingIndicator(all_groups=True)
+            if not args:
+                raise BinderError("GROUPING 至少需要一个参数")
+            indices: list[int] = []
+            for arg in args:
+                key = render_expr(arg).lower()
+                synthetic = group_indicator.get(key)
+                if synthetic is None and isinstance(arg, ColumnRef):
+                    try:
+                        index = base_schema.resolve(arg.table, arg.name)
+                    except (ColumnNotFoundError, AmbiguousColumnError):
+                        index = None
+                    synthetic = column_group.get(index) if index is not None else None
+                if synthetic is None or not synthetic.startswith("$g"):
+                    raise BinderError(
+                        f"GROUPING 的参数 {render_expr(arg)} 必须出现在 GROUP BY 中"
+                    )
+                indices.append(int(synthetic[2:]))
+            return GroupingIndicator(indices=tuple(indices))
+        return self._map_expr_children(
+            expr,
+            lambda k: self._rewrite_grouping_calls(
+                k, base_schema, column_group, expr_group, group_indicator
+            ),
+        )
+
+    def _map_expr_children(self, expr: Expr, fn) -> Expr:
+        """递归替换表达式子节点；无变化时返回原对象。"""
+        kids = _children(expr)
+        if not kids:
+            return expr
+        new = [fn(k) for k in kids]
+        if all(a is b for a, b in zip(kids, new)):
+            return expr
+        if isinstance(expr, UnaryOp):
+            return replace(expr, operand=new[0])
+        if isinstance(expr, BinaryOp):
+            return replace(expr, left=new[0], right=new[1])
+        if isinstance(expr, (IsNull, IsTruth, Cast)):
+            return replace(expr, operand=new[0])
+        if isinstance(expr, IsDistinct):
+            return replace(expr, left=new[0], right=new[1])
+        if isinstance(expr, InList):
+            return replace(expr, operand=new[0], items=tuple(new[1:]))
+        if isinstance(expr, QuantifiedComparison):
+            return replace(expr, operand=new[0])
+        if isinstance(expr, RowValue):
+            return replace(expr, items=tuple(new))
+        if isinstance(expr, Between):
+            return replace(expr, operand=new[0], low=new[1], high=new[2])
+        if isinstance(expr, Like):
+            return replace(expr, operand=new[0], pattern=new[1])
+        if isinstance(expr, FunctionCall):
+            return replace(expr, args=tuple(new))
+        if isinstance(expr, CaseWhen):
+            i = 1 if expr.operand is not None else 0
+            branches = tuple((new[i + 2 * j], new[i + 2 * j + 1]) for j in range(len(expr.branches)))
+            tail = i + 2 * len(expr.branches)
+            return replace(
+                expr,
+                branches=branches,
+                otherwise=new[tail] if expr.otherwise is not None else None,
+            )
+        return expr
 
     def _rewrite_group_refs(
         self,
@@ -4316,11 +4504,16 @@ class Binder:
     ) -> Expr:
         """把 SELECT/HAVING/ORDER BY 里与 GROUP BY 同形的表达式换成合成列。
 
+        分组集模式下先把 GROUPING()/GROUPING_ID() 改写成位掩码节点。
         聚合输出行里只有分组键和聚合结果，原表的列已经不存在了；这一步
         让 ``SELECT a % 2 ... GROUP BY a % 2`` 这类查询能按分组键读结果。
         没有发生替换的子树原样返回，保证聚合函数对象还是同一个（聚合槽位
         是按对象身份登记的）。
         """
+        if getattr(self, "_group_indicator", None):
+            expr = self._rewrite_grouping_calls(
+                expr, base_schema, column_group, expr_group, self._group_indicator
+            )
         # 聚合函数的参数作用在分组前的基表行上（如 SUM(a) 里的 a 是原表列，
         # 不是分组输出行里的 $g0）；而且改写会生成新的 FunctionCall 对象，
         # 破坏"按对象身份复用聚合槽位"的约定，导致第二遍又登记一个新槽位、
@@ -5132,6 +5325,7 @@ _SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
 
 _DISPATCH = {
     RowValue: Binder._row_value,
+    GroupingIndicator: Binder._grouping_indicator,
     Literal: Binder._literal,
     ParamRef: Binder._param,
     ColumnRef: Binder._column,
