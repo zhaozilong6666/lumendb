@@ -152,6 +152,7 @@ jobs:
             tests/unit/test_outer_join_using_oracle.py \
             tests/unit/test_limit_offset_oracle.py \
             tests/unit/test_distinct_on_oracle.py \
+            tests/unit/test_math_functions_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures

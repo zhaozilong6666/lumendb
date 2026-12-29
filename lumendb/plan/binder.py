@@ -4771,12 +4771,13 @@ def _extremum(name: str, pick):
         fns = []
         result_type = args[0][1]
         for fn, spec in args:
-            if not spec.is_numeric:
-                raise TypeMismatchError(f"{name} 需要数值参数", detail=f"实际 {spec.sql}")
             try:
                 result_type = common_type(result_type, spec)
             except TypeMismatchError as exc:
-                raise TypeMismatchError(f"{name} 的参数类型必须兼容") from exc
+                raise TypeMismatchError(
+                    f"{name} 的参数类型必须兼容",
+                    detail=f"{result_type.sql} 与 {spec.sql}",
+                ) from exc
             fns.append(fn)
 
         def _call(ctx):
@@ -4788,9 +4789,64 @@ def _extremum(name: str, pick):
     return build
 
 
+def _log(args):
+    """LOG(x) 为常用对数；LOG(base, x) 为指定底对数（对齐 DuckDB/PostgreSQL）。"""
+    if not (1 <= len(args) <= 2):
+        raise TypeMismatchError("LOG 需要 1-2 个参数 (x 或 base, x)")
+    for _, spec in args:
+        if not spec.is_numeric:
+            raise TypeMismatchError("LOG 需要数值参数")
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        values = [fn(ctx) for fn in fns]
+        if any(v is None for v in values):
+            return None
+        try:
+            if len(values) == 1:
+                return math.log10(values[0])
+            base, value = values
+            if base <= 0 or base == 1 or value <= 0:
+                raise ValueError("对数的底必须 > 0 且 != 1，真数必须 > 0")
+            return math.log(value) / math.log(base)
+        except (ValueError, OverflowError, ZeroDivisionError, TypeError) as exc:
+            raise TypeMismatchError("LOG 参数超出定义域", detail=str(exc)) from exc
+
+    return _call, _FLOAT_TYPE
+
+
+def _trunc(args):
+    """TRUNC(x[, digits])：向零方向截断到指定小数位（对齐 DuckDB）。"""
+    if not (1 <= len(args) <= 2):
+        raise TypeMismatchError("TRUNC 需要 1-2 个参数 (x[, digits])")
+    for _, spec in args:
+        if not spec.is_numeric:
+            raise TypeMismatchError("TRUNC 需要数值参数")
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        from decimal import Decimal, ROUND_DOWN
+
+        values = [fn(ctx) for fn in fns]
+        if any(v is None for v in values):
+            return None
+        value = values[0]
+        digits = values[1] if len(values) == 2 else 0
+        try:
+            if digits != int(digits):
+                raise ValueError("TRUNC 的小数位数必须是整数")
+            quantum = Decimal(1).scaleb(-int(digits))
+            return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_DOWN))
+        except (ValueError, OverflowError, TypeError) as exc:
+            raise TypeMismatchError("TRUNC 参数超出定义域", detail=str(exc)) from exc
+
+    return _call, _FLOAT_TYPE
+
+
 _SCALAR_FUNCTIONS.update({
     "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
-    "LOG": _numeric("LOG", math.log, _FLOAT_TYPE),
+    "LN": _numeric("LN", math.log, _FLOAT_TYPE),
+    "LOG": _log,
     "LOG10": _numeric("LOG10", math.log10, _FLOAT_TYPE),
     "EXP": _numeric("EXP", math.exp, _FLOAT_TYPE),
     "FLOOR": _numeric("FLOOR", lambda v: float(math.floor(v)), _FLOAT_TYPE),
@@ -4798,6 +4854,7 @@ _SCALAR_FUNCTIONS.update({
     "CEILING": _numeric("CEILING", lambda v: float(math.ceil(v)), _FLOAT_TYPE),
     "SIGN": _numeric("SIGN", lambda v: (v > 0) - (v < 0), _INT_TYPE),
     "ROUND": _numeric("ROUND", _round_half_up, _FLOAT_TYPE, nargs=2, min_args=1),
+    "TRUNC": _trunc,
     "MOD": _numeric("MOD", _sql_mod, _FLOAT_TYPE, nargs=2),
     "POWER": _numeric("POWER", lambda a, b: float(a ** b), _FLOAT_TYPE, nargs=2),
     "SUBSTR": _substr,

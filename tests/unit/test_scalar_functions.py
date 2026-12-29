@@ -31,7 +31,9 @@ def _scalar(db, expr):
 
 @pytest.mark.parametrize("expr,expected", [
     ("SQRT(x)", 3.0),
-    ("LOG(EXP(1))", 1.0),
+    ("LN(EXP(1))", 1.0),
+    ("LOG(100)", 2.0),
+    ("LOG(2, 8)", 3.0),
     ("LOG10(1000)", 3.0),
     ("EXP(0)", 1.0),
     ("FLOOR(y)", 2.0),
@@ -41,6 +43,8 @@ def _scalar(db, expr):
     ("ROUND(y)", 3.0),
     ("ROUND(2.345, 2)", 2.35),
     ("ROUND(-2.5)", -3.0),
+    ("TRUNC(2.567)", 2.0),
+    ("TRUNC(-2.567, 1)", -2.5),
     ("MOD(x, 4)", 1),
     ("MOD(-9, 4)", -1),
     ("POWER(2, 10)", 1024.0),
@@ -53,7 +57,8 @@ def test_math_functions(tmp_path, expr, expected):
 
 def test_math_null_propagation(tmp_path):
     db = _db(tmp_path)
-    for fn in ("SQRT(x)", "LOG(x)", "EXP(y)", "FLOOR(y)", "SIGN(x)", "ROUND(y, 1)",
+    for fn in ("SQRT(x)", "LN(x)", "LOG(x)", "EXP(y)", "FLOOR(y)", "SIGN(x)", "ROUND(y, 1)",
+               "TRUNC(y, 1)",
                "MOD(x, 2)", "POWER(x, 2)", "ABS(x)"):
         rows = db.execute_one(f"SELECT {fn} FROM t WHERE id = 3").rows
         assert rows[0][0] is None, fn
@@ -97,8 +102,8 @@ def test_nullif_and_extremum_with_null(tmp_path):
     "MOD(x, 0)", "POWER(-2, 0.5)",
     "SUBSTR(s, 1.5)", "SUBSTR(x, 1)",
     "REPLACE(s, 'a', 1)", "TRIM(x)", "CONCAT(s)",
-    "NULLIF(x)", "GREATEST(x)", "LEAST(x)", "GREATEST(x, s)",
-    "ROUND(y, 1.5)", "ABS(s)",
+    "NULLIF(x)", "GREATEST(x)", "LEAST(x)", "GREATEST(x, TRUE)",
+    "ROUND(y, 1.5)", "TRUNC(y, 1.5)", "LOG(1, 10)", "LOG(-1, 10)", "ABS(s)",
 ])
 def test_error_paths(tmp_path, expr):
     db = _db(tmp_path)
