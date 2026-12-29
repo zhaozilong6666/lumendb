@@ -72,9 +72,24 @@ class ColumnRef(Expr):
 @dataclass(frozen=True)
 class Star(Expr):
     table: Optional[str] = None
+    #: ``SELECT * EXCLUDE (...) REPLACE (...) RENAME (...)`` 的修饰器。
+    exclude: tuple[str, ...] = ()
+    replace: tuple[tuple[Expr, str], ...] = ()
+    rename: tuple[tuple[str, str], ...] = ()
 
     def render(self) -> str:
-        return f"{self.table}.*" if self.table else "*"
+        text = f"{self.table}.*" if self.table else "*"
+        if self.exclude:
+            text += " EXCLUDE (" + ", ".join(self.exclude) + ")"
+        if self.replace:
+            text += " REPLACE (" + ", ".join(
+                f"{e.render()} AS {name}" for e, name in self.replace
+            ) + ")"
+        if self.rename:
+            text += " RENAME (" + ", ".join(
+                f"{old} AS {new}" for old, new in self.rename
+            ) + ")"
+        return text
 
 
 @dataclass(frozen=True)
@@ -286,9 +301,11 @@ class NamedWindow:
 class Cast(Expr):
     operand: Expr
     target: TypeSpec
+    try_cast: bool = False
 
     def render(self) -> str:
-        return f"CAST({self.operand.render()} AS {self.target.sql})"
+        head = "TRY_CAST" if self.try_cast else "CAST"
+        return f"{head}({self.operand.render()} AS {self.target.sql})"
 
 
 @dataclass(frozen=True)
@@ -431,10 +448,44 @@ class TableRef:
     query: Optional[Union[Select, CompoundSelect, Query]] = None
     #: ``AS alias(a, b)`` 的列别名列表；None 表示沿用源列名。
     column_aliases: Optional[list[str]] = None
+    #: ``PIVOT (agg FOR col IN (val AS name, ...))``；None 表示普通数据源。
+    pivot: Optional["PivotSpec"] = None
+    #: ``UNPIVOT (value_col FOR name_col IN (col, ...))``；None 表示普通数据源。
+    unpivot: Optional["UnpivotSpec"] = None
 
     @property
     def effective_name(self) -> str:
         return self.alias or self.name
+
+
+@dataclass(frozen=True)
+class PivotSpec:
+    """``PIVOT`` 的聚合表达式、透视列与取值列表。"""
+
+    aggregates: tuple[FunctionCall, ...]
+    for_column: str
+    values: tuple[tuple[Expr, Optional[str]], ...]
+
+    def render(self) -> str:
+        aggs = ", ".join(a.render() for a in self.aggregates)
+        vals = ", ".join(
+            expr.render() + (f" AS {alias}" if alias else "")
+            for expr, alias in self.values
+        )
+        return f"PIVOT ({aggs} FOR {self.for_column} IN ({vals}))"
+
+
+@dataclass(frozen=True)
+class UnpivotSpec:
+    """``UNPIVOT`` 的值列名、名称列与待展开的列。"""
+
+    value_column: str
+    name_column: str
+    columns: tuple[Expr, ...]
+
+    def render(self) -> str:
+        cols = ", ".join(c.render() for c in self.columns)
+        return f"UNPIVOT ({self.value_column} FOR {self.name_column} IN ({cols}))"
 
 
 @dataclass
@@ -455,6 +506,10 @@ class Select:
     windows: list[NamedWindow] = field(default_factory=list)
     #: ``QUALIFY`` 在窗口计算后、投影去重前过滤行；可引用 SELECT 输出别名与窗口函数。
     qualify: Optional[Expr] = None
+    #: ``GROUP BY ALL``：按 SELECT 中所有非聚合、非常量表达式分组。
+    group_by_all: bool = False
+    #: ``ORDER BY ALL``：按输出列序号 1..N 升序排序。
+    order_by_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -486,6 +541,9 @@ class CompoundSelect:
     parts: list[Union[Select, "CompoundSelect"]]
     all_flags: list[bool]
     ops: list[str] = field(default_factory=list)
+    #: 每个集合运算符是否带 ``BY NAME``（按列名对齐）。
+    by_name: list[bool] = field(default_factory=list)
+    order_by_all: bool = False
     order_by: list[OrderItem] = field(default_factory=list)
     limit: Optional[Union[int, ParamRef]] = None
     offset: Optional[Union[int, ParamRef]] = None
@@ -1022,6 +1080,8 @@ __all__ = [
     "SelectItem",
     "Join",
     "TableRef",
+    "PivotSpec",
+    "UnpivotSpec",
     "Select",
     "CompoundSelect",
     "CheckSpec",

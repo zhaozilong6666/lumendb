@@ -34,6 +34,7 @@ from .ast import (
     Cte,
     ForeignKeySpec,
     GroupingElement,
+    PivotSpec,
     Delete,
     DefaultValue,
     DropIndex,
@@ -79,6 +80,7 @@ from .ast import (
     Star,
     Statement,
     TableRef,
+    UnpivotSpec,
     UnaryOp,
     Update,
     Vacuum,
@@ -1225,7 +1227,7 @@ class Parser:
             )
         return True, False
 
-    def _parse_type(self) -> TypeSpec:
+    def _parse_type(self, allow_bare_varchar: bool = False) -> TypeSpec:
         tok = self._cur
         if tok.kind not in ("ident", "keyword"):
             raise self._error("期望类型名")
@@ -1243,6 +1245,8 @@ class Parser:
             self._expect_punct("rparen", ")")
             length = num
         if data_type == DataType.VARCHAR and length is None:
+            if allow_bare_varchar:
+                return TypeSpec(DataType.TEXT)
             raise self._error("VARCHAR 需要指定长度，例如 VARCHAR(64)")
         return TypeSpec(data_type, length)
 
@@ -1458,7 +1462,7 @@ class Parser:
     def _parse_select(self) -> Select:
         """子查询用：单个 SELECT 块，允许自己的 ORDER BY / LIMIT。"""
         select = self._parse_select_core()
-        select.order_by, select.limit, select.offset, select.with_ties = (
+        select.order_by, select.limit, select.offset, select.with_ties, select.order_by_all = (
             self._parse_select_tail()
         )
         return select
@@ -1486,21 +1490,25 @@ class Parser:
                 break
             op = self._advance().value.upper()
             all_rows = self._set_all_flag(op)
+            by_name = self._match_by_name()
             right = self._parse_intersect_chain()
             node = CompoundSelect(
                 parts=[node, right],
                 all_flags=[all_rows],
                 ops=[op],
+                by_name=[by_name],
             )
 
-        order_by, limit, offset, with_ties = self._parse_select_tail()
+        order_by, limit, offset, with_ties, order_by_all = self._parse_select_tail()
         if isinstance(node, CompoundSelect):
             node.order_by = order_by
+            node.order_by_all = order_by_all
             node.limit = limit
             node.offset = offset
             node.with_ties = with_ties
             return node
         node.order_by = order_by
+        node.order_by_all = order_by_all
         node.limit = limit
         node.offset = offset
         node.with_ties = with_ties
@@ -1511,11 +1519,13 @@ class Parser:
         while self._cur.is_keyword("INTERSECT"):
             self._advance()
             all_rows = self._set_all_flag("INTERSECT")
+            by_name = self._match_by_name()
             right = self._parse_select_core()
             node = CompoundSelect(
                 parts=[node, right],
                 all_flags=[all_rows],
                 ops=["INTERSECT"],
+                by_name=[by_name],
             )
         return node
 
@@ -1523,6 +1533,13 @@ class Parser:
         if self._match_kw("ALL") is not None:
             return True
         self._match_kw("DISTINCT")
+        return False
+
+    def _match_by_name(self) -> bool:
+        if self._cur.is_keyword("BY") and self._peek_word("NAME"):
+            self._advance()
+            self._expect_word("NAME")
+            return True
         return False
 
     def _parse_select_core(self) -> Select:
@@ -1549,11 +1566,15 @@ class Parser:
         where = self._parse_expr() if self._match_kw("WHERE") else None
 
         group_by: list = []
+        group_by_all = False
         if self._match_kw("GROUP"):
             self._expect_kw("BY")
-            group_by.append(self._parse_group_by_element())
-            while self._match_punct("comma"):
+            if self._match_kw("ALL"):
+                group_by_all = True
+            else:
                 group_by.append(self._parse_group_by_element())
+                while self._match_punct("comma"):
+                    group_by.append(self._parse_group_by_element())
 
         having = None
         if self._match_kw("HAVING"):
@@ -1587,6 +1608,7 @@ class Parser:
             distinct_on=distinct_on,
             windows=windows,
             qualify=qualify,
+            group_by_all=group_by_all,
         )
 
     def _at_grouping_element(self) -> bool:
@@ -1643,11 +1665,15 @@ class Parser:
 
     def _parse_select_tail(self):
         order_by: list[OrderItem] = []
+        order_by_all = False
         if self._match_kw("ORDER"):
             self._expect_kw("BY")
-            order_by.append(self._parse_order_item())
-            while self._match_punct("comma"):
+            if self._match_kw("ALL"):
+                order_by_all = True
+            else:
                 order_by.append(self._parse_order_item())
+                while self._match_punct("comma"):
+                    order_by.append(self._parse_order_item())
 
         limit = None
         offset = None
@@ -1701,10 +1727,48 @@ class Parser:
                     self._match_kw("ROW") or self._match_kw("ROWS")
                 continue
             break
-        return order_by, limit, offset, with_ties
+        return order_by, limit, offset, with_ties, order_by_all
 
     def _parse_select_item(self) -> SelectItem:
         expr = self._parse_expr()
+        if isinstance(expr, Star):
+            exclude: list[str] = []
+            replace: list[tuple[Expr, str]] = []
+            rename: list[tuple[str, str]] = []
+            while True:
+                word = self._match_word("EXCLUDE", "REPLACE", "RENAME")
+                if word is None:
+                    break
+                kind = word.value.upper()
+                self._expect_punct("lparen", "(")
+                if kind == "EXCLUDE":
+                    exclude.append(self._parse_ident("排除列名").lower())
+                    while self._match_punct("comma"):
+                        exclude.append(self._parse_ident("排除列名").lower())
+                elif kind == "REPLACE":
+                    while True:
+                        rep = self._parse_expr()
+                        self._expect_kw("AS")
+                        col = self._parse_ident("替换列名").lower()
+                        replace.append((rep, col))
+                        if not self._match_punct("comma"):
+                            break
+                else:
+                    while True:
+                        old = self._parse_ident("原列名").lower()
+                        self._expect_kw("AS")
+                        new = self._parse_ident("新列名").lower()
+                        rename.append((old, new))
+                        if not self._match_punct("comma"):
+                            break
+                self._expect_punct("rparen", ")")
+            if exclude or replace or rename:
+                expr = Star(
+                    expr.table,
+                    exclude=tuple(exclude),
+                    replace=tuple(replace),
+                    rename=tuple(rename),
+                )
         alias = None
         if self._match_kw("AS"):
             alias = self._parse_ident("别名")
@@ -1757,7 +1821,11 @@ class Parser:
             elif self._cur.kind == "ident" and not self._join_clause_ahead():
                 alias = self._advance().value
             if alias is None:
-                raise self._error("FROM 里的子查询必须提供别名")
+                if not (
+                    self._cur.value.upper() in ("PIVOT", "UNPIVOT")
+                    and self._peek_punct("lparen")
+                ):
+                    raise self._error("FROM 里的子查询必须提供别名")
             aliases = self._parse_column_aliases()
             return alias, alias, query, aliases, None
 
@@ -1811,6 +1879,11 @@ class Parser:
         return name, alias, None, aliases, None
 
     def _parse_column_aliases(self) -> Optional[list[str]]:
+        if (
+            self._cur.value.upper() in ("PIVOT", "UNPIVOT")
+            and self._peek_punct("lparen")
+        ):
+            return None
         if not self._match_punct("lparen"):
             return None
         names = [self._parse_ident("列别名")]
@@ -1823,6 +1896,10 @@ class Parser:
         """别名位置遇到 JOIN 子句关键字时不能把关键字当表别名吃掉。"""
         return (
             self._cur.value.upper() in ("USING", "NATURAL")
+            or (
+                self._cur.value.upper() in ("PIVOT", "UNPIVOT")
+                and self._peek_punct("lparen")
+            )
             or self._cur.is_keyword("ON")
         )
 
@@ -1971,6 +2048,10 @@ class Parser:
             csv_path=csv_path,
         )
         self._parse_as_of_clause(ref)
+        if self._cur.value.upper() == "PIVOT" and self._peek_punct("lparen"):
+            ref.pivot = self._parse_pivot()
+        elif self._cur.value.upper() == "UNPIVOT" and self._peek_punct("lparen"):
+            ref.unpivot = self._parse_unpivot()
 
         while True:
             kind: Optional[str] = None
@@ -2040,6 +2121,57 @@ class Parser:
                     natural=natural,
                 )
             )
+
+    def _parse_pivot(self) -> PivotSpec:
+        self._expect_word("PIVOT")
+        self._expect_punct("lparen", "(")
+        aggregates: list[FunctionCall] = []
+        while True:
+            expr = self._parse_expr()
+            if not isinstance(expr, FunctionCall) or expr.over is not None:
+                raise self._error("PIVOT 只支持普通聚合函数调用")
+            aggregates.append(expr)
+            if self._match_punct("comma") is None:
+                break
+        self._expect_word("FOR")
+        for_column = self._parse_ident("PIVOT FOR 列名")
+        self._expect_kw("IN")
+        self._expect_punct("lparen", "(")
+        values: list[tuple[Expr, Optional[str]]] = []
+        while True:
+            val = self._parse_expr()
+            alias = (
+                self._expect_word().value
+                if self._match_kw("AS") is not None
+                else None
+            )
+            values.append((val, alias))
+            if self._match_punct("comma") is None:
+                break
+        self._expect_punct("rparen", ")")
+        self._expect_punct("rparen", ")")
+        return PivotSpec(tuple(aggregates), for_column, tuple(values))
+
+    def _parse_unpivot(self) -> UnpivotSpec:
+        self._expect_word("UNPIVOT")
+        self._expect_punct("lparen", "(")
+        value_column = self._parse_ident("UNPIVOT 值列名")
+        self._expect_word("FOR")
+        name_column = self._parse_ident("UNPIVOT 名称列名")
+        self._expect_kw("IN")
+        self._expect_punct("lparen", "(")
+        columns: list[Expr] = []
+        while True:
+            columns.append(self._parse_expr())
+            if self._match_punct("comma") is None:
+                break
+        self._expect_punct("rparen", ")")
+        self._match_word("INCLUDE")
+        self._match_word("NULLS")
+        self._match_word("EXCLUDE")
+        self._match_word("NULLS")
+        self._expect_punct("rparen", ")")
+        return UnpivotSpec(value_column, name_column, tuple(columns))
 
     # ------------------------------------------------------------------
     # 表达式
@@ -2213,14 +2345,17 @@ class Parser:
             self._advance()
             return Literal(False)
 
-        if tok.is_keyword("CAST"):
+        if tok.is_keyword("CAST") or (
+            tok.kind in ("ident", "keyword") and tok.value.upper() == "TRY_CAST"
+        ):
+            try_cast = tok.value.upper() == "TRY_CAST"
             self._advance()
             self._expect_punct("lparen", "(")
             operand = self._parse_expr()
             self._expect_kw("AS")
-            target = self._parse_type()
+            target = self._parse_type(allow_bare_varchar=True)
             self._expect_punct("rparen", ")")
-            return Cast(operand, target)
+            return Cast(operand, target, try_cast=try_cast)
 
         if tok.is_keyword("EXISTS"):
             self._advance()

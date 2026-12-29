@@ -58,6 +58,9 @@ from ..sql.ast import (
     Query,
     ScalarSubquery,
     Star,
+    Select,
+    SelectItem,
+    TableRef,
     render_expr,
     UnaryOp,
 )
@@ -1328,7 +1331,9 @@ class Binder:
                 value = ("true" if value else "false") if isinstance(value, bool) else str(value)
             try:
                 return target.coerce(value)
-            except ValueError as exc:
+            except (ValueError, TypeMismatchError) as exc:
+                if expr.try_cast:
+                    return None
                 raise TypeMismatchError(
                     f"无法把 {value!r} 转换成 {target.sql}",
                     detail=str(exc),
@@ -2117,6 +2122,7 @@ class Binder:
 
         has_agg = (
             bool(select.group_by)
+            or select.group_by_all
             or any(_contains_aggregate(item.expr) for item in select.items)
             or (select.having is not None and _contains_aggregate(select.having))
             or any(_contains_aggregate(item.expr) for item in select.order_by)
@@ -2180,12 +2186,35 @@ class Binder:
                         if out_schema.star_order is not None
                         else range(len(out_schema.columns))
                     )
+                excluded = {name.lower() for name in item.expr.exclude}
+                renamed = {old: new for old, new in item.expr.rename}
+                replaced = {name: expr for expr, name in item.expr.replace}
                 for index in indices:
                     col = out_schema.columns[index]
+                    key = col.name.lower()
+                    if key in excluded:
+                        continue
                     self._record_column_dependency(col)
-                    proj_fns.append(lambda ctx, i=index: ctx.row[i])
-                    proj_cols.append(OutputColumn(col.name, col.type))
-                    proj_src_cols.append(col.name.lower())
+                    if key in replaced:
+                        rep_expr = replaced[key]
+                        fn, spec = self.compile(
+                            self._rewrite_group_refs(
+                                rep_expr, schema, column_group, expr_group
+                            )
+                            if has_agg
+                            else rep_expr,
+                            out_schema,
+                            allow_agg=has_agg,
+                        )
+                        proj_fns.append(fn)
+                        proj_cols.append(OutputColumn(renamed.get(key, key), spec))
+                        proj_src_cols.append(None)
+                    else:
+                        proj_fns.append(lambda ctx, i=index: ctx.row[i])
+                        proj_cols.append(
+                            OutputColumn(renamed.get(key, col.name), col.type)
+                        )
+                        proj_src_cols.append(key)
                 continue
 
             fn, type_spec = self.compile(
@@ -2245,6 +2274,12 @@ class Binder:
         #: 与 sort_keys 平行的源列名（None 表示表达式，不能靠索引满足）
         order_src_cols: list[Optional[str]] = []
         out_names = [c.name.lower() for c in proj_cols]
+        if select.order_by_all:
+            for i in range(len(proj_cols)):
+                sort_keys.append((lambda ctx, i=i: ctx.row[i], False, None))
+                order_src_cols.append(
+                    proj_src_cols[i] if i < len(proj_src_cols) else None
+                )
         for item in select.order_by:
             index: Optional[int] = None
             src_col: Optional[str] = None
@@ -2450,6 +2485,63 @@ class Binder:
         for i, part in enumerate(parts[1:]):
             op = select.ops[i] if i < len(select.ops) else "UNION"
             right_node, right_cols = self.bind_select(part)
+            if i < len(select.by_name) and select.by_name[i]:
+                left_names = [c.name.lower() for c in out_cols]
+                extra = [
+                    (ri, rc)
+                    for ri, rc in enumerate(right_cols)
+                    if rc.name.lower() not in left_names
+                ]
+                all_names = left_names + [rc.name.lower() for _, rc in extra]
+                left_schema = Schema(
+                    [SchemaColumn(None, c.name, c.type) for c in out_cols]
+                )
+                right_schema = Schema(
+                    [SchemaColumn(None, c.name, c.type) for c in right_cols]
+                )
+                right_map = {c.name.lower(): ri for ri, c in enumerate(right_cols)}
+                left_exprs: list[Callable[[EvalContext], Any]] = []
+                left_aligned: list[OutputColumn] = []
+                for lc in out_cols:
+                    fn, spec = self.compile(
+                        ColumnRef(None, lc.name), left_schema, allow_agg=False
+                    )
+                    left_exprs.append(fn)
+                    left_aligned.append(OutputColumn(lc.name, spec))
+                for _, rc in extra:
+                    fn, spec = self.compile(
+                        Literal(None), left_schema, allow_agg=False
+                    )
+                    left_exprs.append(fn)
+                    left_aligned.append(OutputColumn(rc.name, spec))
+                right_exprs: list[Callable[[EvalContext], Any]] = []
+                right_aligned: list[OutputColumn] = []
+                for name in all_names:
+                    ri = right_map.get(name)
+                    if ri is None:
+                        fn, spec = self.compile(
+                            Literal(None), right_schema, allow_agg=False
+                        )
+                    else:
+                        rc = right_cols[ri]
+                        fn, spec = self.compile(
+                            ColumnRef(None, rc.name), right_schema, allow_agg=False
+                        )
+                    right_exprs.append(fn)
+                    right_aligned.append(OutputColumn(name, spec))
+                node = Project(
+                    child=node,
+                    exprs=left_exprs,
+                    columns=left_aligned,
+                    estimated=self._node_estimate(node),
+                )
+                right_node = Project(
+                    child=right_node,
+                    exprs=right_exprs,
+                    columns=right_aligned,
+                    estimated=self._node_estimate(right_node),
+                )
+                out_cols, right_cols = left_aligned, right_aligned
             if len(right_cols) != len(out_cols):
                 raise TypeMismatchError(
                     f"{op} 两侧的列数不同",
@@ -2483,7 +2575,10 @@ class Binder:
             )
 
         sort_keys = []
-        if select.order_by:
+        if select.order_by_all:
+            for i in range(len(out_cols)):
+                sort_keys.append((lambda ctx, i=i: ctx.row[i], False, None))
+        elif select.order_by:
             names = [c.name.lower() for c in out_cols]
             for item in select.order_by:
                 index: Optional[int] = None
@@ -3978,6 +4073,10 @@ class Binder:
 
     def _bind_relation(self, ref) -> tuple[PlanNode, Schema]:
         """绑定一个 FROM 数据源；派生表复用 CteScan 执行其子计划。"""
+        if getattr(ref, "pivot", None) is not None:
+            return self._bind_relation(self._rewrite_pivot(ref))
+        if getattr(ref, "unpivot", None) is not None:
+            return self._bind_relation(self._rewrite_unpivot(ref))
         as_of_lsn = self._resolve_as_of(ref)
         if ref.query is not None:
             if as_of_lsn is not None:
@@ -4015,6 +4114,78 @@ class Binder:
         ):
             node.as_of_time = str(ref.as_of_time)
         return self._apply_column_aliases(ref, node, schema)
+
+    def _rewrite_pivot(self, ref) -> TableRef:
+        spec = ref.pivot
+        src = replace(ref, pivot=None, unpivot=None, alias="__pv")
+        _node, src_schema = self._bind_relation(src)
+        for_col = spec.for_column.lower()
+        if for_col not in {c.name for c in src_schema.columns}:
+            raise BinderError(f"PIVOT 的 FOR 列 '{spec.for_column}' 不存在")
+        agg_cols: set[str] = set()
+        for agg in spec.aggregates:
+            refs = _expr_column_refs(agg)
+            if refs is None:
+                raise NotSupportedError("PIVOT 聚合里不支持子查询")
+            agg_cols.update(r.name.lower() for r in refs if r.name != "*")
+        group_cols = [
+            c.name for c in src_schema.columns
+            if c.name != for_col and c.name not in agg_cols
+        ]
+        items = [
+            SelectItem(ColumnRef(None, name), None) for name in group_cols
+        ]
+        for val, alias in spec.values:
+            val_name = alias or render_expr(val)
+            for agg in spec.aggregates:
+                name = val_name if len(spec.aggregates) == 1 else f"{agg.name}_{val_name}"
+                cond = BinaryOp("=", ColumnRef(None, for_col), val)
+                args = tuple(
+                    CaseWhen(None, ((cond, arg),), None) if not isinstance(arg, Star)
+                    else Literal(1)
+                    for arg in agg.args
+                )
+                wrapped = FunctionCall(
+                    agg.name, args, distinct=agg.distinct, filter=agg.filter
+                )
+                items.append(SelectItem(wrapped, name))
+        select = Select(items=items, from_=[src], group_by_all=True)
+        return TableRef(name="", query=select)
+
+    def _rewrite_unpivot(self, ref) -> TableRef:
+        spec = ref.unpivot
+        src = replace(ref, pivot=None, unpivot=None, alias="__upv")
+        _node, src_schema = self._bind_relation(src)
+        unpivot_names: set[str] = set()
+        for col_expr in spec.columns:
+            if not isinstance(col_expr, ColumnRef):
+                raise NotSupportedError("UNPIVOT IN 列表只支持列名")
+            unpivot_names.add(col_expr.name.lower())
+        keep = [
+            c.name for c in src_schema.columns if c.name not in unpivot_names
+        ]
+        branches: list[Select] = []
+        for col_expr in spec.columns:
+            assert isinstance(col_expr, ColumnRef)
+            items = [SelectItem(ColumnRef(None, name), None) for name in keep]
+            items.append(SelectItem(Literal(col_expr.name.lower()), spec.name_column))
+            items.append(SelectItem(col_expr, spec.value_column))
+            # DuckDB UNPIVOT 默认丢弃被展开列为 NULL 的行（KEEP NULL VALUES 才保留）。
+            branches.append(
+                Select(
+                    items=items,
+                    from_=[src],
+                    where=IsNull(col_expr, negated=True),
+                )
+            )
+        n = len(branches) - 1
+        compound = CompoundSelect(
+            parts=branches,
+            all_flags=[True] * n,
+            ops=["UNION"] * n,
+            by_name=[False] * n,
+        )
+        return TableRef(name="", query=compound)
 
     def _resolve_as_of(self, ref) -> Optional[int]:
         """把 ``AS OF`` 的两种写法统一成 LSN；时间字面量在这里解析。
@@ -4294,7 +4465,21 @@ class Binder:
 
         canonical: dict[str, int] = {}
         set_indices: list[tuple[int, ...]] = []
-        for group_set in _expand(select.group_by):
+        group_elements = select.group_by
+        if select.group_by_all:
+            group_elements = []
+            for item in select.items:
+                if isinstance(item.expr, Star):
+                    indices = (
+                        schema.star_order
+                        if schema.star_order is not None
+                        else range(len(schema.columns))
+                    )
+                    for index in indices:
+                        group_elements.append(ColumnRef(None, schema.columns[index].name))
+                elif not _contains_aggregate(item.expr) and _expr_column_refs(item.expr):
+                    group_elements.append(item.expr)
+        for group_set in _expand(group_elements):
             idx: list[int] = []
             for gexpr in group_set:
                 gexpr = _resolve_ordinal_alias(gexpr)
