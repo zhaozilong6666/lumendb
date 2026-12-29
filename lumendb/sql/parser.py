@@ -1566,6 +1566,10 @@ class Parser:
                 if not self._match_punct("comma"):
                     break
 
+        qualify = None
+        if self._match_kw("QUALIFY"):
+            qualify = self._parse_expr()
+
         return Select(
             items=items,
             from_=from_,
@@ -1575,6 +1579,7 @@ class Parser:
             distinct=distinct,
             distinct_on=distinct_on,
             windows=windows,
+            qualify=qualify,
         )
 
     def _parse_select_tail(self):

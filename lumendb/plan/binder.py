@@ -2193,12 +2193,42 @@ class Binder:
             )
             order_src_cols.append(src_col)
 
+        # QUALIFY：窗口结果算完后、投影/DISTINCT/ORDER BY 之前过滤行。
+        # 允许引用 SELECT 输出别名（含窗口别名）以及直接写窗口函数；
+        # 与投影共用 _window_cells，重复窗口调用合并到同一趟。必须在
+        # _build_window_node 之前编译，这样 QUALIFY 独有的窗口调用也会
+        # 进入同一份 Window 节点并拿到正确的行下标。
+        qualify_fn = None
+        if select.qualify is not None:
+            qualify_expr = self._rewrite_select_aliases(
+                select.qualify,
+                {item.alias.lower(): item.expr for item in select.items if item.alias},
+            )
+            if has_agg:
+                qualify_expr = self._rewrite_group_refs(
+                    qualify_expr, schema, column_group, expr_group
+                )
+            qualify_fn, _ = self.compile(
+                qualify_expr, out_schema, allow_agg=has_agg
+            )
+
         # 窗口节点插在 Project 之下：窗口函数要先看到"分组/过滤之后"的行，
         # 而 Project 只做最后一步取值。窗口结果作为额外列追加在行尾，
         # SELECT 列表里的窗口调用按行下标读。
         window_node = self._build_window_node(node)
         if window_node is not None:
             node = window_node
+
+        if qualify_fn is not None:
+            node = Filter(
+                child=node,
+                predicate=qualify_fn,
+                columns=node.columns,
+                estimated=filter_estimate(
+                    self._node_estimate(node), OTHER_SELECTIVITY,
+                    reason="QUALIFY 窗口结果过滤",
+                ),
+            )
 
         project = Project(
             child=node,

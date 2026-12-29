@@ -416,6 +416,8 @@ class Select:
     with_ties: bool = False
     #: ``WINDOW w AS (...)`` 子句里的命名窗口定义；绑定阶段展开到 OVER 引用。
     windows: list[NamedWindow] = field(default_factory=list)
+    #: ``QUALIFY`` 在窗口计算后、投影去重前过滤行；可引用 SELECT 输出别名与窗口函数。
+    qualify: Optional[Expr] = None
 
 
 @dataclass

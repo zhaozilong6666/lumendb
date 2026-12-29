@@ -100,7 +100,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest "duckdb>=1.1"
 
-      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency + limited-plan cost + setop/CTE/TopN/window toggles + replica causality clocks + async group-commit crash + group-refs rewrite + inner join set-theoretic + bitemporal orthogonality + ValScope approximation + DuckDB cross-DBMS differential + DuckDB DML/transaction differential + rewrite-toggle interaction exhaustive + UPSERT conflict cardinality + window functions differential + setops/CASE differential + string functions differential + datetime/CAST differential + aggregate/FILTER/DISTINCT/HAVING differential)
+      - name: Run semantic oracles (TLP + 3VL + fuzz + coverage-guided + complex grammar + cascaded rewrite + numeric + plan diff + B3 crash classes + linearizability + NoREC/CODD + async WAL reorder + primary/replica diff + multipartition readers + group-commit causality + intermediate representations + statement-level rewrite equivalence + snapshot isolation dependency graph + cardinality consistency + limited-plan cost + setop/CTE/TopN/window toggles + replica causality clocks + async group-commit crash + group-refs rewrite + inner join set-theoretic + bitemporal orthogonality + ValScope approximation + DuckDB cross-DBMS differential + DuckDB DML/transaction differential + rewrite-toggle interaction exhaustive + UPSERT conflict cardinality + window functions differential + setops/CASE differential + string functions differential + datetime/CAST differential + aggregate/FILTER/DISTINCT/HAVING differential + QUALIFY differential)
         shell: bash
         run: |
           set -o pipefail
@@ -153,6 +153,7 @@ jobs:
             tests/unit/test_limit_offset_oracle.py \
             tests/unit/test_distinct_on_oracle.py \
             tests/unit/test_math_functions_oracle.py \
+            tests/unit/test_qualify_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
