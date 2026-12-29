@@ -2579,7 +2579,23 @@ class Parser:
 
         if frame_order(start) > frame_order(end):
             raise self._error("窗口帧起点不能晚于终点")
-        return f"{mode} BETWEEN {self._frame_bound_sql(start)} AND {self._frame_bound_sql(end)}"
+        text = f"{mode} BETWEEN {self._frame_bound_sql(start)} AND {self._frame_bound_sql(end)}"
+        if self._match_word("EXCLUDE"):
+            if self._match_word("CURRENT"):
+                if not self._match_word("ROW"):
+                    raise self._error("CURRENT 之后期望 ROW")
+                text += " EXCLUDE CURRENT ROW"
+            elif self._match_word("NO"):
+                if not self._match_word("OTHERS"):
+                    raise self._error("NO 之后期望 OTHERS")
+                text += " EXCLUDE NO OTHERS"
+            elif self._match_word("GROUP"):
+                text += " EXCLUDE GROUP"
+            elif self._match_word("TIES"):
+                text += " EXCLUDE TIES"
+            else:
+                raise self._error("EXCLUDE 之后期望 CURRENT ROW/GROUP/TIES/NO OTHERS")
+        return text
 
     def _parse_frame_bound(self, mode: str) -> tuple[str, int | float]:
         if self._match_word("UNBOUNDED"):

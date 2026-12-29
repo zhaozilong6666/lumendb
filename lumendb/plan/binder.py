@@ -5554,6 +5554,17 @@ def _parse_window_frame(text: Optional[str], order_types: list) -> Optional[tupl
         mode = "RANGE"
     else:
         raise NotSupportedError(f"不支持的窗口帧: {text}")
+    exclude = None
+    if " EXCLUDE " in text:
+        text, exclude_clause = text.rsplit(" EXCLUDE ", 1)
+        exclude = {
+            "CURRENT ROW": "current_row",
+            "GROUP": "group",
+            "TIES": "ties",
+            "NO OTHERS": "no_others",
+        }.get(exclude_clause)
+        if exclude is None:
+            raise NotSupportedError(f"不支持的窗口帧 EXCLUDE: {exclude_clause}")
     parts = text.split(" BETWEEN ", 1)[1].split(" AND ")
     if len(parts) != 2:
         raise NotSupportedError(f"不支持的窗口帧: {text}")
@@ -5583,8 +5594,10 @@ def _parse_window_frame(text: Optional[str], order_types: list) -> Optional[tupl
             order_type = order_types[0]
             if not order_type.unknown and order_type.kind not in (DataType.INT, DataType.FLOAT):
                 raise NotSupportedError("RANGE <n> PRECEDING/FOLLOWING 仅支持数值 ORDER BY 列")
-    return (mode, bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
-    return (bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
+    frame = (mode, bounds[0][0], bounds[0][1], bounds[1][0], bounds[1][1])
+    if exclude is not None and exclude != "no_others":
+        return (*frame, exclude)
+    return frame
 
 
 def _describe_window_call(call: WindowCall) -> str:

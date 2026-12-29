@@ -6453,9 +6453,12 @@ def _window_values(
             frame = ("RANGE", "unbounded_preceding", 0, "current", 0)
         values = []
         for i in range(count):
-            lo, hi = _frame_bounds(frame, rows, members, i, window_pass) if frame else (0, count)
-            index = lo + call.offset - 1
-            values.append(call.arg_fn(EvalContext(rows[members[index]])) if index < hi else None)
+            indices = _frame_indices(frame, rows, members, i, window_pass) if frame else list(range(count))
+            values.append(
+                call.arg_fn(EvalContext(rows[members[indices[call.offset - 1]]]))
+                if call.offset <= len(indices)
+                else None
+            )
         return values
     if kind == "FIRST_VALUE":
         if not members:
@@ -6463,9 +6466,9 @@ def _window_values(
         if window_pass.frame is not None:
             values = []
             for i in range(count):
-                lo, hi = _frame_bounds(window_pass.frame, rows, members, i, window_pass)
+                indices = _frame_indices(window_pass.frame, rows, members, i, window_pass)
                 values.append(
-                    call.arg_fn(EvalContext(rows[members[lo]])) if lo < hi else None
+                    call.arg_fn(EvalContext(rows[members[indices[0]]])) if indices else None
                 )
             return values
         first = call.arg_fn(EvalContext(rows[members[0]]))
@@ -6480,9 +6483,9 @@ def _window_values(
         if frame is not None:
             values = []
             for i in range(count):
-                lo, hi = _frame_bounds(frame, rows, members, i, window_pass)
+                indices = _frame_indices(frame, rows, members, i, window_pass)
                 values.append(
-                    call.arg_fn(EvalContext(rows[members[hi - 1]])) if lo < hi else None
+                    call.arg_fn(EvalContext(rows[members[indices[-1]]])) if indices else None
                 )
             return values
         last = call.arg_fn(EvalContext(rows[members[-1]]))
@@ -6497,9 +6500,38 @@ def _frame_bounds(frame, rows, members, position, window_pass) -> tuple[int, int
     return _frame_span(frame, position, len(members))
 
 
+def _frame_indices(frame, rows, members, position, window_pass) -> list[int]:
+    """显式帧经 EXCLUDE 过滤后参与聚合的 member 下标。"""
+    lo, hi = _frame_bounds(frame, rows, members, position, window_pass)
+    exclude = frame[5] if len(frame) > 5 else None
+    if exclude is None or lo >= hi:
+        return list(range(lo, hi))
+    order_specs = window_pass.order_specs
+
+    def peer_key(idx: int) -> tuple:
+        ctx = EvalContext(rows[members[idx]])
+        return tuple(_sort_key(fn(ctx), d, n) for fn, d, n in order_specs)
+
+    if exclude == "current_row":
+        drop = {position} if lo <= position < hi else set()
+    elif not order_specs:
+        drop = {position}
+    else:
+        key = peer_key(position)
+        start, end = position, position + 1
+        while start > 0 and peer_key(start - 1) == key:
+            start -= 1
+        while end < len(members) and peer_key(end) == key:
+            end += 1
+        drop = set(range(start, end))
+        if exclude == "ties":
+            drop.discard(position)
+    return [i for i in range(lo, hi) if i not in drop]
+
+
 def _frame_span(frame: tuple, position: int, count: int) -> tuple[int, int]:
     """显式 ROWS 帧在 ``position`` 处的半开区间 [lo, hi)（相对 members）。"""
-    _, start_kind, start_n, end_kind, end_n = frame
+    _, start_kind, start_n, end_kind, end_n = frame[:5]
     if start_kind == "unbounded_preceding":
         lo = 0
     elif start_kind == "preceding":
@@ -6532,7 +6564,7 @@ def _range_span(frame: tuple, rows, members, position: int, order_specs) -> tupl
     无数值偏移时按**全部** ORDER BY 列组成的tuple 定界，并列要求全列相等。
     """
     count = len(members)
-    _, start_kind, start_n, end_kind, end_n = frame
+    _, start_kind, start_n, end_kind, end_n = frame[:5]
     if not any(k in ("preceding", "following") for k in (start_kind, end_kind)):
         keys = [
             tuple(
@@ -6708,12 +6740,11 @@ def _window_aggregate_values(rows, members, call, window_pass) -> list[Any]:
         # 显式帧：每行按自己的帧切片重新累加，帧为空时给出空累加器结果。
         frame = window_pass.frame
         for position, row_index in enumerate(members):
-            lo, hi = _frame_bounds(frame, rows, members, position, window_pass)
             row_acc = _Accumulator(
                 AggSpec(call.kind, call.arg_fn, call.distinct, call.result_type)
             )
-            for member in members[lo:hi]:
-                row_acc.update(EvalContext(rows[member]))
+            for idx in _frame_indices(frame, rows, members, position, window_pass):
+                row_acc.update(EvalContext(rows[members[idx]]))
             values.append(row_acc.result())
         return values
 
