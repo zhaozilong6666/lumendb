@@ -44,6 +44,7 @@ from .ast import (
     InList,
     InSubquery,
     QuantifiedComparison,
+    RowValue,
     Insert,
     IsDistinct,
     IsNull,
@@ -2180,9 +2181,11 @@ class Parser:
                 query = self._parse_query_expression()
                 self._expect_punct("rparen", ")")
                 return ScalarSubquery(query)
-            expr = self._parse_expr()
+            items = [self._parse_expr()]
+            while self._match_punct("comma"):
+                items.append(self._parse_expr())
             self._expect_punct("rparen", ")")
-            return expr
+            return items[0] if len(items) == 1 else RowValue(tuple(items))
 
         if tok.is_op("*"):
             self._advance()

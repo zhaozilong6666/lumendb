@@ -46,6 +46,7 @@ from ..sql.ast import (
     InList,
     InSubquery,
     QuantifiedComparison,
+    RowValue,
     IsDistinct,
     IsNull,
     IsTruth,
@@ -869,6 +870,12 @@ class Binder:
 
         return _in, TypeSpec(DataType.BOOLEAN)
 
+    def _row_value(self, expr: RowValue, schema, allow_agg):
+        compiled = [self.compile(item, schema, allow_agg=allow_agg) for item in expr.items]
+        fns = [fn for fn, _ in compiled]
+        row_type = _RowType(tuple(t for _, t in compiled))
+        return (lambda ctx: tuple(fn(ctx) for fn in fns)), row_type
+
     def _between(self, expr: Between, schema, allow_agg):
         fn, _ = self.compile(expr.operand, schema, allow_agg=allow_agg)
         low, _ = self.compile(expr.low, schema, allow_agg=allow_agg)
@@ -1410,11 +1417,16 @@ class Binder:
 
     def _in_subquery(self, expr: InSubquery, schema, allow_agg):
         fn, operand_type = self.compile(expr.operand, schema, allow_agg=allow_agg)
-        # IN (SELECT ...) 的输出列类型必须和左侧操作数兼容；只做运行时
-        # 比较会让 INT IN (SELECT '1') 静默返回空结果，也会让多列子查询
-        # 悄悄忽略后面的列。
-        sub_type = self._subquery_column_type(
-            expr.query, "IN 子查询", schema
+        cols = self._bind_subquery(expr.query, schema)
+        is_row = isinstance(operand_type, _RowType)
+        arity = len(operand_type.fields) if is_row else 1
+        if len(cols) != arity:
+            raise BinderError(
+                "IN 子查询列数与左侧操作数不匹配",
+                detail=f"左侧需要 {arity} 列，子查询返回 {len(cols)} 列",
+            )
+        sub_type = (
+            _RowType(tuple(c.type for c in cols)) if is_row else cols[0].type
         )
         if not _comparable_types(operand_type, sub_type):
             raise TypeMismatchError(
@@ -1438,7 +1450,22 @@ class Binder:
                 # 空集：``x IN (空)`` 恒为 FALSE（即使 x 是 NULL），``NOT IN`` 恒为 TRUE。
                 # 这与"列表里有 NULL"是两种不同的情形，不能一起按 UNKNOWN 处理。
                 return bool(negated)
-            state = _in_three_valued(value, [r[0] for r in rows])
+            if is_row:
+                state = False
+                saw_unknown = False
+                for r in rows:
+                    result = _compare_pair(
+                        "=", value, tuple(r[:arity]), operand_type, sub_type
+                    )
+                    if result is True:
+                        state = True
+                        break
+                    if result is None:
+                        saw_unknown = True
+                if state is False and saw_unknown:
+                    state = None
+            else:
+                state = _in_three_valued(value, [r[0] for r in rows])
             if state is None:
                 return None
             return (not state) if negated else state
@@ -1447,8 +1474,16 @@ class Binder:
 
     def _quantified_comparison(self, expr: QuantifiedComparison, schema, allow_agg):
         fn, operand_type = self.compile(expr.operand, schema, allow_agg=allow_agg)
-        sub_type = self._subquery_column_type(
-            expr.query, f"{expr.quantifier} 子查询", schema
+        cols = self._bind_subquery(expr.query, schema)
+        is_row = isinstance(operand_type, _RowType)
+        arity = len(operand_type.fields) if is_row else 1
+        if len(cols) != arity:
+            raise BinderError(
+                f"{expr.quantifier} 子查询列数与左侧操作数不匹配",
+                detail=f"左侧需要 {arity} 列，子查询返回 {len(cols)} 列",
+            )
+        sub_type = (
+            _RowType(tuple(c.type for c in cols)) if is_row else cols[0].type
         )
         if not _comparable_types(operand_type, sub_type):
             raise TypeMismatchError(
@@ -1470,7 +1505,8 @@ class Binder:
                 return not is_any
             saw_unknown = False
             for row in rows:
-                result = _compare_pair(expr.op, value, row[0], operand_type, sub_type)
+                rhs = tuple(row[:arity]) if is_row else row[0]
+                result = _compare_pair(expr.op, value, rhs, operand_type, sub_type)
                 if result is None:
                     saw_unknown = True
                 elif is_any:
@@ -4485,6 +4521,8 @@ def _children(expr: Expr) -> list[Expr]:
         return [expr.operand, *expr.items]
     if isinstance(expr, QuantifiedComparison):
         return [expr.operand]
+    if isinstance(expr, RowValue):
+        return list(expr.items)
     if isinstance(expr, Between):
         return [expr.operand, expr.low, expr.high]
     if isinstance(expr, Like):
@@ -4541,7 +4579,18 @@ _NUMERIC_KINDS = frozenset({DataType.INT, DataType.BIGINT, DataType.FLOAT})
 _TEXT_KINDS = frozenset({DataType.TEXT, DataType.VARCHAR})
 
 
-def _comparable_types(left: TypeSpec, right: TypeSpec) -> bool:
+@dataclass(frozen=True)
+class _RowType:
+    """行值类型（内部使用，不进入列类型系统）。"""
+
+    fields: tuple[TypeSpec, ...]
+
+    @property
+    def sql(self) -> str:
+        return "(" + ", ".join(f.sql for f in self.fields) + ")"
+
+
+def _comparable_types(left, right) -> bool:
     """比较运算两侧的类型是否兼容。
 
     数值之间可以互比（INT/BIGINT/FLOAT）；TEXT 与 VARCHAR 可以互比；
@@ -4549,6 +4598,13 @@ def _comparable_types(left: TypeSpec, right: TypeSpec) -> bool:
     ``WHERE id = 'oops'`` 这类错误应该在绑定阶段报出来，而不是等执行到某一行
     才抛异常或者悄悄返回 False。
     """
+    if isinstance(left, _RowType) or isinstance(right, _RowType):
+        return (
+            isinstance(left, _RowType)
+            and isinstance(right, _RowType)
+            and len(left.fields) == len(right.fields)
+            and all(_comparable_types(a, b) for a, b in zip(left.fields, right.fields))
+        )
     if left.unknown or right.unknown:
         return True
     if left.kind is right.kind:
@@ -4587,7 +4643,68 @@ def _in_three_valued(value, candidates) -> Optional[bool]:
     return None if saw_null else False
 
 
-def _make_comparison(op: str, left_fn, right_fn, lt: TypeSpec, rt: TypeSpec):
+def _row_equal_3vl(a: tuple, b: tuple, lt: _RowType, rt: _RowType) -> Optional[bool]:
+    """行值的三值相等（供 IN 子查询 / ANY / ALL）；任一分量 NULL 且无不等即为 UNKNOWN。"""
+    saw_null = False
+    for x, y in zip(a, b):
+        if x is None or y is None:
+            saw_null = True
+            continue
+        try:
+            if x != y:
+                return False
+        except TypeError as exc:
+            raise TypeMismatchError(
+                f"无法比较 {lt.sql} 与 {rt.sql}",
+                detail=str(exc),
+                hint="用 CAST 显式转换后再比较",
+            ) from exc
+    return None if saw_null else True
+
+
+def _row_compare(op: str, a: tuple, b: tuple, lt: _RowType, rt: _RowType) -> bool:
+    """二元行值比较：DuckDB 使用 NULLS LAST 全序，NULL=NULL 为真。"""
+    try:
+        if op in ("=", "<>"):
+            equal = True
+            for x, y in zip(a, b):
+                if x is None or y is None:
+                    if not (x is None and y is None):
+                        equal = False
+                        break
+                elif x != y:
+                    equal = False
+                    break
+            return equal if op == "=" else not equal
+        for x, y in zip(a, b):
+            if x is None and y is None:
+                continue
+            if x is None:
+                return op in (">", ">=")
+            if y is None:
+                return op in ("<", "<=")
+            if x == y:
+                continue
+            return (x < y) if op in ("<", "<=") else (x > y)
+        return op in ("<=", ">=")
+    except TypeError as exc:
+        raise TypeMismatchError(
+            f"无法比较 {lt.sql} 与 {rt.sql}",
+            detail=str(exc),
+            hint="用 CAST 显式转换后再比较",
+        ) from exc
+
+
+def _make_comparison(op: str, left_fn, right_fn, lt, rt):
+    if isinstance(lt, _RowType):
+        def _row_cmp(ctx):
+            a, b = left_fn(ctx), right_fn(ctx)
+            if a is None or b is None:
+                return None
+            return _row_compare(op, a, b, lt, rt)
+
+        return _row_cmp
+
     def _cmp(a, b):
         if op == "=":
             return a == b
@@ -4617,10 +4734,17 @@ def _make_comparison(op: str, left_fn, right_fn, lt: TypeSpec, rt: TypeSpec):
     return _compare
 
 
-def _compare_pair(op: str, a, b, lt: TypeSpec, rt: TypeSpec) -> Optional[bool]:
+def _compare_pair(op: str, a, b, lt, rt) -> Optional[bool]:
     """单对值的 SQL 比较（三值逻辑）；供量化比较复用。"""
     if a is None or b is None:
         return None
+    if isinstance(lt, _RowType):
+        if op == "=":
+            return _row_equal_3vl(a, b, lt, rt)
+        if op == "<>":
+            eq = _row_equal_3vl(a, b, lt, rt)
+            return None if eq is None else not eq
+        return _row_compare(op, a, b, lt, rt)
     try:
         if op == "=":
             return a == b
@@ -5007,6 +5131,7 @@ _SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
 
 
 _DISPATCH = {
+    RowValue: Binder._row_value,
     Literal: Binder._literal,
     ParamRef: Binder._param,
     ColumnRef: Binder._column,

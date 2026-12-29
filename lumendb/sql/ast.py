@@ -176,6 +176,16 @@ class QuantifiedComparison(Expr):
 
 
 @dataclass(frozen=True)
+class RowValue(Expr):
+    """行值构造器 ``(a, b, ...)``：用于元组比较、IN 与量化比较。"""
+
+    items: tuple[Expr, ...]
+
+    def render(self) -> str:
+        return "(" + ", ".join(item.render() for item in self.items) + ")"
+
+
+@dataclass(frozen=True)
 class Between(Expr):
     operand: Expr
     low: Expr
@@ -333,6 +343,7 @@ ExprNode = Union[
     InList,
     InSubquery,
     QuantifiedComparison,
+    RowValue,
     Between,
     Like,
     FunctionCall,
@@ -967,6 +978,7 @@ __all__ = [
     "InList",
     "InSubquery",
     "QuantifiedComparison",
+    "RowValue",
     "Between",
     "Like",
     "FunctionCall",

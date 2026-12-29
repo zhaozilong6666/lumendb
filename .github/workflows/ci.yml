@@ -155,6 +155,7 @@ jobs:
             tests/unit/test_math_functions_oracle.py \
             tests/unit/test_qualify_oracle.py \
             tests/unit/test_quantified_comparison_oracle.py \
+            tests/unit/test_row_value_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
