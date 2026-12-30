@@ -211,6 +211,16 @@ class ListLiteral(Expr):
 
 
 @dataclass(frozen=True)
+class StructLiteral(Expr):
+    """DuckDB 的 STRUCT/MAP 字面量 ``{'a': 1, 'b': 2}``。"""
+
+    fields: tuple[tuple[Expr, Expr], ...]
+
+    def render(self) -> str:
+        return "{" + ", ".join(f"{k.render()}: {v.render()}" for k, v in self.fields) + "}"
+
+
+@dataclass(frozen=True)
 class Subscript(Expr):
     """下标 ``value[index]``（SQL 列表从 1 开始）。"""
 

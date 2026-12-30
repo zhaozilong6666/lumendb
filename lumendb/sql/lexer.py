@@ -86,6 +86,8 @@ _PUNCT = {
     ";": "semicolon",
     ".": "dot",
     ":": "colon",
+    "{": "lbrace",
+    "}": "rbrace",
 }
 
 _IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
@@ -152,6 +154,10 @@ class Lexer:
             return self._read_quoted_ident()
         if ch in _IDENT_START:
             return self._read_ident()
+        if self._text.startswith(":=", self._pos):
+            self._advance()
+            self._advance()
+            return Token("assign", ":=", line, col)
         if ch in _PUNCT:
             self._advance()
             return Token(_PUNCT[ch], ch, line, col)

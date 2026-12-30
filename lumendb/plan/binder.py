@@ -51,6 +51,7 @@ from ..sql.ast import (
     GroupingElement,
     GroupingIndicator,
     ListLiteral,
+    StructLiteral,
     Subscript,
     Slice,
     Unnest,
@@ -1022,6 +1023,19 @@ class Binder:
             DataType.TEXT, element=_combine_types([t for _, t in compiled])
         )
 
+    def _struct_literal(self, expr: StructLiteral, schema, allow_agg):
+        compiled = [
+            (
+                self.compile(k, schema, allow_agg=allow_agg)[0],
+                self.compile(v, schema, allow_agg=allow_agg)[0],
+            )
+            for k, v in expr.fields
+        ]
+        return (
+            lambda ctx: {k(ctx): v(ctx) for k, v in compiled},
+            TypeSpec(DataType.ANY),
+        )
+
     def _subscript(self, expr: Subscript, schema, allow_agg):
         value_fn, value_type = self.compile(expr.value, schema, allow_agg=allow_agg)
         index_fn, _ = self.compile(expr.index, schema, allow_agg=allow_agg)
@@ -1030,6 +1044,12 @@ class Binder:
             seq = value_fn(ctx)
             idx = index_fn(ctx)
             if seq is None or idx is None:
+                return None
+            if isinstance(seq, dict):
+                if idx in seq:
+                    return seq[idx]
+                if isinstance(idx, str):
+                    raise BinderError(f'STRUCT 中不存在键 "{idx}"')
                 return None
             if isinstance(idx, bool) or not isinstance(idx, (int, float)):
                 raise TypeMismatchError("列表下标必须是整数")
@@ -6023,6 +6043,44 @@ def _constant_or_null(args):
     return _call, val_type
 
 
+def _map(args):
+    if len(args) != 2:
+        _scalar_error("MAP", len(args), 2)
+    keys_fn, _ = args[0]
+    vals_fn, _ = args[1]
+
+    def _call(ctx):
+        keys, vals = keys_fn(ctx), vals_fn(ctx)
+        if keys is None or vals is None:
+            return None
+        if not isinstance(keys, (list, tuple)) or not isinstance(vals, (list, tuple)):
+            raise BinderError("MAP 的两个参数必须是列表")
+        if len(keys) != len(vals):
+            raise BinderError("MAP 的键列表与值列表长度必须一致")
+        return dict(zip(keys, vals))
+
+    return _call, TypeSpec(DataType.ANY)
+
+
+def _struct_extract(args):
+    if len(args) != 2:
+        _scalar_error("STRUCT_EXTRACT", len(args), 2)
+    struct_fn, _ = args[0]
+    key_fn, _ = args[1]
+
+    def _call(ctx):
+        obj, key = struct_fn(ctx), key_fn(ctx)
+        if obj is None or key is None:
+            return None
+        if not isinstance(obj, dict):
+            raise BinderError("STRUCT_EXTRACT 的第一个参数必须是 STRUCT/MAP")
+        if key not in obj:
+            raise BinderError(f'STRUCT 中不存在键 "{key}"')
+        return obj[key]
+
+    return _call, TypeSpec(DataType.ANY)
+
+
 def _array_value(args):
     fns = [fn for fn, _ in args]
     return (lambda ctx: tuple(fn(ctx) for fn in fns)), TypeSpec(
@@ -7000,6 +7058,8 @@ _SCALAR_FUNCTIONS.update({
     "ARRAY_UNIQUE": _list_distinct,
     "LIST_UNIQUE": _list_distinct,
     "ARRAY_VALUE": _array_value,
+    "MAP": _map,
+    "STRUCT_EXTRACT": _struct_extract,
     "TYPEOF": _typeof,
     "LIST_PACK": _list_value,
     "STR_SPLIT": lambda args: _regex_split(args, literal=True),
@@ -7078,6 +7138,7 @@ _SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
 _DISPATCH = {
     RowValue: Binder._row_value,
     ListLiteral: Binder._list_literal,
+    StructLiteral: Binder._struct_literal,
     Subscript: Binder._subscript,
     Slice: Binder._slice,
     Unnest: Binder._unnest,

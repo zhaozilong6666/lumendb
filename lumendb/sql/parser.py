@@ -58,6 +58,7 @@ from .ast import (
     IsTruth,
     Join,
     ListLiteral,
+    StructLiteral,
     Like,
     Literal,
     NamedWindow,
@@ -2629,6 +2630,13 @@ class Parser:
                 self._advance()
                 target = self._parse_type(allow_bare_varchar=True)
                 expr = Cast(expr, target, try_cast=False)
+            elif (
+                self._cur.is_punct("dot")
+                and self._i + 1 < len(self._tokens)
+                and self._tokens[self._i + 1].kind == "ident"
+            ):
+                self._advance()
+                expr = Subscript(expr, Literal(self._advance().value))
             else:
                 break
         return expr
@@ -2671,6 +2679,49 @@ class Parser:
                     items.append(self._parse_expr())
             self._expect_punct("rbracket", "]")
             return ListLiteral(tuple(items))
+
+        # DuckDB STRUCT / MAP 字面量：{'a': 1, 'b': 2} 或 MAP {'a': 1}
+        is_map = (
+            tok.value.upper() == "MAP"
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].is_punct("lbrace")
+        )
+        if is_map:
+            self._advance()
+        if self._cur.is_punct("lbrace"):
+            self._advance()
+            fields: list[tuple[object, object]] = []
+            if not self._cur.is_punct("rbrace"):
+                while True:
+                    key = self._parse_expr()
+                    self._expect_punct("colon", ":")
+                    value = self._parse_expr()
+                    fields.append((key, value))
+                    if not self._match_punct("comma"):
+                        break
+            self._expect_punct("rbrace", "}")
+            return StructLiteral(tuple(fields))
+
+        # struct_pack(a := 1, b := 2)：命名参数转 STRUCT 字面量
+        if (
+            tok.value.upper() == "STRUCT_PACK"
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].is_punct("lparen")
+        ):
+            self._advance()
+            self._expect_punct("lparen", "(")
+            fields = []
+            if not self._cur.is_punct("rparen"):
+                while True:
+                    key = self._parse_ident("字段名")
+                    if not self._cur.is_punct("assign"):
+                        raise self._error("STRUCT_PACK 参数期望 name := expr")
+                    self._advance()
+                    fields.append((Literal(key), self._parse_expr()))
+                    if not self._match_punct("comma"):
+                        break
+            self._expect_punct("rparen", ")")
+            return StructLiteral(tuple(fields))
 
         if tok.kind == "int":
             self._advance()
