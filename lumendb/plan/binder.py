@@ -4564,8 +4564,7 @@ class Binder:
                 name = val_name if len(spec.aggregates) == 1 else f"{agg.name}_{val_name}"
                 cond = BinaryOp("=", ColumnRef(None, for_col), val)
                 args = tuple(
-                    CaseWhen(None, ((cond, arg),), None) if not isinstance(arg, Star)
-                    else Literal(1)
+                    CaseWhen(None, ((cond, Literal(1) if isinstance(arg, Star) else arg),), None)
                     for arg in agg.args
                 )
                 wrapped = FunctionCall(
@@ -6127,6 +6126,56 @@ def _map(args):
     return _call, TypeSpec(DataType.ANY)
 
 
+def _map_dict(ctx, fn, name):
+    obj = fn(ctx)
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        raise BinderError(f"{name} 的第一个参数必须是 MAP")
+    return obj
+
+
+def _map_keys(args):
+    if len(args) != 1:
+        _scalar_error("MAP_KEYS", len(args), 1)
+    fn, _ = args[0]
+
+    def _call(ctx):
+        d = _map_dict(ctx, fn, "MAP_KEYS")
+        return None if d is None else list(d.keys())
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.ANY))
+
+
+def _map_values(args):
+    if len(args) != 1:
+        _scalar_error("MAP_VALUES", len(args), 1)
+    fn, _ = args[0]
+
+    def _call(ctx):
+        d = _map_dict(ctx, fn, "MAP_VALUES")
+        return None if d is None else list(d.values())
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.ANY))
+
+
+def _map_entries(args):
+    if len(args) != 1:
+        _scalar_error("MAP_ENTRIES", len(args), 1)
+    fn, _ = args[0]
+
+    def _call(ctx):
+        d = _map_dict(ctx, fn, "MAP_ENTRIES")
+        if d is None:
+            return None
+        return [
+            {"key": k, "value": v}
+            for k, v in d.items()
+        ]
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.ANY))
+
+
 def _struct_extract(args):
     if len(args) != 2:
         _scalar_error("STRUCT_EXTRACT", len(args), 2)
@@ -7492,6 +7541,9 @@ _SCALAR_FUNCTIONS.update({
     "ARRAY_VALUE": _array_value,
     "MAP": _map,
     "STRUCT_EXTRACT": _struct_extract,
+    "MAP_KEYS": _map_keys,
+    "MAP_VALUES": _map_values,
+    "MAP_ENTRIES": _map_entries,
     "DATE_PART": _date_part,
     "STRPTIME": _strptime,
     "STRFTIME": _strftime,
