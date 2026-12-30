@@ -62,6 +62,7 @@ from ..sql.ast import (
     IsNull,
     IsTruth,
     Like,
+    Lambda,
     Literal,
     ParamRef,
     Query,
@@ -646,6 +647,7 @@ class Binder:
         #: LATERAL 派生表绑定期间，同 FROM 中先前数据源的 schema；由
         #: _bind_lateral/_bind_table_ref 暂设置并在绑定结束后恢复。
         self._lateral_outer_schema: Optional[Schema] = None
+        self._lambda_params: set[str] = set()
         #: 正在展开的视图名，用于检测 A -> B -> A 这类循环定义。
         self.view_stack: frozenset[str] = frozenset()
         #: 绑定过程中实际引用到的基础表/视图名，用于视图依赖检查。
@@ -733,7 +735,23 @@ class Binder:
             )
         return self._literal(Literal(self.params[index]), schema, allow_agg)
 
+    def _lambda(self, expr: Lambda, schema, allow_agg):
+        prev = self._lambda_params
+        self._lambda_params = prev | {p.lower() for p in expr.params}
+        try:
+            body_fn, body_type = self.compile(
+                expr.body, schema, allow_agg=allow_agg
+            )
+        finally:
+            self._lambda_params = prev
+        return _LambdaValue(expr.params, body_fn, body_type), TypeSpec(DataType.ANY)
+
     def _column(self, expr: ColumnRef, schema, allow_agg):
+        if expr.table is None and expr.name.lower() in self._lambda_params:
+            return (
+                lambda ctx, key=expr.name.lower(): ctx.locals.get(key),
+                TypeSpec(DataType.ANY),
+            )
         try:
             index = schema.resolve(expr.table, expr.name)
         except ColumnNotFoundError as outer_error:
@@ -772,7 +790,7 @@ class Binder:
     def _unary(self, expr: UnaryOp, schema, allow_agg):
         operand, t = self.compile(expr.operand, schema, allow_agg=allow_agg)
         if expr.op == "-":
-            if not t.is_numeric:
+            if not t.is_numeric and t.kind is not DataType.ANY:
                 raise TypeMismatchError(
                     "一元负号只能作用于数值",
                     detail=f"实际类型 {t.sql}",
@@ -847,7 +865,9 @@ class Binder:
             return _concat, TypeSpec(DataType.TEXT)
 
         if op in ("+", "-", "*", "/", "%"):
-            if lt.unknown or rt.unknown:
+            if lt.kind is DataType.ANY or rt.kind is DataType.ANY:
+                pass
+            elif lt.unknown or rt.unknown:
                 other = rt if lt.unknown else lt
                 if other.unknown:
                     return (lambda ctx: None), TypeSpec(DataType.TEXT, unknown=True)
@@ -858,7 +878,7 @@ class Binder:
                     )
                 # NULL + 1 的结果类型由另一侧决定，运行时直接传播 NULL。
                 return (lambda ctx: None), other
-            if not lt.is_numeric or not rt.is_numeric:
+            elif not lt.is_numeric or not rt.is_numeric:
                 raise TypeMismatchError(
                     f"运算符 {op} 需要数值操作数",
                     detail=f"左边 {lt.sql}，右边 {rt.sql}",
@@ -5437,6 +5457,8 @@ def _contains_window(expr: Expr) -> bool:
 
 
 def _children(expr: Expr) -> list[Expr]:
+    if isinstance(expr, Lambda):
+        return [expr.body]
     if isinstance(expr, UnaryOp):
         return [expr.operand]
     if isinstance(expr, BinaryOp):
@@ -5544,6 +5566,8 @@ def _comparable_types(left, right) -> bool:
             and all(_comparable_types(a, b) for a, b in zip(left.fields, right.fields))
         )
     if left.unknown or right.unknown:
+        return True
+    if left.kind is DataType.ANY or right.kind is DataType.ANY:
         return True
     if left.kind is right.kind:
         return True
@@ -6173,6 +6197,69 @@ def _list_length(args):
     return _call, _INT_TYPE
 
 
+class _LambdaValue:
+    """编译后的 lambda：参数名 + 已编译表达式体。"""
+
+    def __init__(self, params, body_fn, body_type):
+        self.params = tuple(p.lower() for p in params)
+        self.body_fn = body_fn
+        self.body_type = body_type
+
+
+def _lambda_context(ctx, params, values):
+    return EvalContext(ctx.row, ctx.aggs, ctx.parent, locals=dict(zip(params, values)))
+
+
+def _list_lambda(name: str, *, arity, reduce: bool = False, filter_: bool = False):
+    def _make(args):
+        if arity == "2or3":
+            if len(args) not in (2, 3):
+                _scalar_error(name, len(args), "2 或 3")
+        elif len(args) != arity:
+            _scalar_error(name, len(args), arity)
+        seq_fn, _ = args[0]
+        lmb, _ = args[1]
+        if not isinstance(lmb, _LambdaValue):
+            raise TypeMismatchError(f"{name} 的第二个参数必须是 lambda")
+        if reduce:
+            if len(lmb.params) != 2:
+                raise BinderError(f"{name} 的 lambda 需要 2 个参数")
+        elif len(lmb.params) not in (1, 2):
+            raise BinderError(f"{name} 的 lambda 需要 1 或 2 个参数")
+        init_fn = args[2][0] if len(args) == 3 else None
+
+        def _call(ctx):
+            seq = seq_fn(ctx)
+            if seq is None:
+                return None
+            if not isinstance(seq, (list, tuple)):
+                raise TypeMismatchError(f"{name} 的第一个参数必须是列表")
+            if reduce:
+                if init_fn is not None:
+                    acc, items = init_fn(ctx), seq
+                else:
+                    if not seq:
+                        raise BinderError("LIST_REDUCE 不能对空列表归约")
+                    acc, items = seq[0], seq[1:]
+                for item in items:
+                    acc = lmb.body_fn(_lambda_context(ctx, lmb.params, (acc, item)))
+                return acc
+            out = []
+            for idx, item in enumerate(seq, 1):
+                values = (item, idx) if len(lmb.params) == 2 else (item,)
+                val = lmb.body_fn(_lambda_context(ctx, lmb.params, values))
+                if filter_:
+                    if val is not None and bool(val):
+                        out.append(item)
+                else:
+                    out.append(val)
+            return out
+
+        return _call, TypeSpec(DataType.TEXT, element=_TEXT_TYPE)
+
+    return _make
+
+
 def _combine_types(types) -> TypeSpec:
     """把列表元素的编译期类型合并为一个：忽略未知 NULL，数值按宽度提升，冲突退回 TEXT。"""
     result: Optional[TypeSpec] = None
@@ -6631,6 +6718,10 @@ _SCALAR_FUNCTIONS.update({
     "CARDINALITY": _list_length,
     "ARRAY_LENGTH": _list_length,
     "LEN": _list_length,
+    "LIST_TRANSFORM": _list_lambda("LIST_TRANSFORM", arity=2),
+    "LIST_APPLY": _list_lambda("LIST_APPLY", arity=2),
+    "LIST_FILTER": _list_lambda("LIST_FILTER", arity=2, filter_=True),
+    "LIST_REDUCE": _list_lambda("LIST_REDUCE", arity="2or3", reduce=True),
     "LIST_VALUE": _list_value,
     "LIST_CONTAINS": _list_contains,
     "LIST_EXTRACT": _list_extract,
@@ -6977,6 +7068,7 @@ _DISPATCH = {
     Between: Binder._between,
     Like: Binder._like,
     FunctionCall: Binder._function,
+    Lambda: Binder._lambda,
     Cast: Binder._cast,
     CaseWhen: Binder._case,
     ScalarSubquery: Binder._scalar_subquery,

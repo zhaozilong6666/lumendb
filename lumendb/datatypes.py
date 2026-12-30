@@ -35,6 +35,7 @@ class DataType(str, Enum):
     BOOLEAN = "BOOLEAN"
     VARCHAR = "VARCHAR"
     TEXT = "TEXT"
+    ANY = "ANY"
 
     @property
     def is_numeric(self) -> bool:

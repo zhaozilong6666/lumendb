@@ -34,6 +34,7 @@ from .ast import (
     Cte,
     ForeignKeySpec,
     GroupingElement,
+    Lambda,
     PivotSpec,
     Delete,
     DefaultValue,
@@ -2485,6 +2486,22 @@ class Parser:
 
     def _parse_primary_atom(self):
         tok = self._cur
+
+        # DuckDB 新 lambda 语法：lambda x[, i]: expr
+        if (
+            tok.kind == "ident"
+            and tok.value.upper() == "LAMBDA"
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].kind == "ident"
+        ):
+            self._advance()
+            params = []
+            while True:
+                params.append(self._parse_ident("lambda 参数"))
+                if not self._match_punct("comma"):
+                    break
+            self._expect_punct("colon", ":")
+            return Lambda(tuple(params), self._parse_expr())
 
         # LEFT 是 JOIN 关键字、IF 是条件关键字；函数调用位置仍按内建函数解析。
         if tok.value.upper() in ("LEFT", "IF") and self._peek_punct("lparen"):

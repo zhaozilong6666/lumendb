@@ -1227,3 +1227,13 @@ def _collect_pure_read_statements() -> frozenset[str]:
 
 
 PURE_READ_STATEMENTS = _collect_pure_read_statements()
+@dataclass(frozen=True)
+class Lambda(Expr):
+    """DuckDB 的 ``lambda x, i: expr`` 表达式，用于列表高阶函数。"""
+
+    params: tuple[str, ...]
+    body: Expr
+
+    def render(self) -> str:
+        return f"lambda {', '.join(self.params)}: {self.body.render()}"
+

@@ -29,13 +29,14 @@ class EvalContext:
     row: tuple
     aggs: tuple = ()
     parent: Optional["EvalContext"] = None
+    locals: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.parent is None:
             self.parent = _CURRENT_OUTER.get()
 
     def with_row(self, row: tuple) -> "EvalContext":
-        return EvalContext(row, self.aggs, self.parent)
+        return EvalContext(row, self.aggs, self.parent, self.locals)
 
 
 EvalFn = Callable[[EvalContext], Any]
