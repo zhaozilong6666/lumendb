@@ -2372,7 +2372,7 @@ class Parser:
 
             negated = False
             if tok.is_keyword("NOT") and self._tokens[self._i + 1].is_keyword(
-                "IN", "LIKE", "ILIKE", "BETWEEN"
+                "IN", "LIKE", "ILIKE", "SIMILAR", "BETWEEN"
             ):
                 self._advance()
                 negated = True
@@ -2417,8 +2417,22 @@ class Parser:
                 )
                 continue
 
+            if tok.is_keyword("SIMILAR"):
+                self._advance()
+                self._expect_kw("TO")
+                pattern = self._parse_additive()
+                if self._cur.is_keyword("ESCAPE"):
+                    raise self._error("SIMILAR TO 不支持 ESCAPE 子句")
+                left = Like(
+                    left,
+                    pattern,
+                    negated=negated,
+                    similar=True,
+                )
+                continue
+
             if tok.is_keyword("NOT"):
-                raise self._error("NOT 之后期望 IN / LIKE / ILIKE / BETWEEN")
+                raise self._error("NOT 之后期望 IN / LIKE / ILIKE / SIMILAR TO / BETWEEN")
             return left
 
     def _parse_additive(self):

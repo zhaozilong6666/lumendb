@@ -264,9 +264,14 @@ class Like(Expr):
     negated: bool = False
     escape: Optional[Expr] = None
     case_insensitive: bool = False
+    similar: bool = False
 
     def render(self) -> str:
-        op = "ILIKE" if self.case_insensitive else "LIKE"
+        op = (
+            "SIMILAR TO"
+            if self.similar
+            else "ILIKE" if self.case_insensitive else "LIKE"
+        )
         text = f"{self.operand.render()} {'NOT ' if self.negated else ''}{op} {self.pattern.render()}"
         if self.escape is not None:
             text += f" ESCAPE {self.escape.render()}"

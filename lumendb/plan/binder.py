@@ -1107,6 +1107,15 @@ class Binder:
             escape = esc(ctx) if esc is not None else None
             if value is None or pattern is None:
                 return None
+            if expr.similar:
+                key = ("similar", pattern)
+                rx = cache.get(key)
+                if rx is None:
+                    rx = re.compile(pattern, re.DOTALL)
+                    if len(cache) < 256:
+                        cache[key] = rx
+                hit = rx.fullmatch(str(value)) is not None
+                return (not hit) if negated else hit
             if escape is not None:
                 if not isinstance(escape, str) or len(escape) != 1:
                     raise TypeMismatchError(
@@ -6621,6 +6630,7 @@ _SCALAR_FUNCTIONS.update({
     ),
     "CARDINALITY": _list_length,
     "ARRAY_LENGTH": _list_length,
+    "LEN": _list_length,
     "LIST_VALUE": _list_value,
     "LIST_CONTAINS": _list_contains,
     "LIST_EXTRACT": _list_extract,
