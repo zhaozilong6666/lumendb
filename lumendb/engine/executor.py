@@ -4502,6 +4502,8 @@ class Executor:
             total = sum(self._truncate_one(table, txn) for table in plan.values())
         return Result(
             affected=total,
+            columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
+            rows=[(total,)],
             tag=f"TRUNCATE TABLE ({total} rows removed)",
         )
 
