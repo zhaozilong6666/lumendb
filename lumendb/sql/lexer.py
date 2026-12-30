@@ -77,6 +77,8 @@ _OPERATORS = ("<>", "!=", "<=", ">=", "||", "=", "<", ">", "+", "-", "*", "/", "
 _PUNCT = {
     "(": "lparen",
     ")": "rparen",
+    "[": "lbracket",
+    "]": "rbracket",
     ",": "comma",
     ";": "semicolon",
     ".": "dot",

@@ -827,9 +827,23 @@ class Executor:
             return
         if isinstance(node, Project):
             assert node.child is not None
+            unnest_positions = [
+                i for i, fn in enumerate(node.exprs)
+                if getattr(fn, "_unnest", False)
+            ]
             for row in self._execute(node.child, txn):
                 ctx = EvalContext(row)
-                yield tuple(fn(ctx) for fn in node.exprs)
+                vals = [fn(ctx) for fn in node.exprs]
+                if not unnest_positions:
+                    yield tuple(vals)
+                    continue
+                seqs = [vals[pos] for pos in unnest_positions]
+                max_len = max((len(s) for s in seqs if s is not None), default=0)
+                for k in range(max_len):
+                    out = list(vals)
+                    for pos, seq in zip(unnest_positions, seqs):
+                        out[pos] = seq[k] if seq is not None and k < len(seq) else None
+                    yield tuple(out)
             return
         if isinstance(node, Distinct):
             assert node.child is not None

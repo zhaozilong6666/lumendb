@@ -201,6 +201,37 @@ class RowValue(Expr):
 
 
 @dataclass(frozen=True)
+class ListLiteral(Expr):
+    """列表字面量 ``[a, b, ...]``。"""
+
+    items: tuple[Expr, ...]
+
+    def render(self) -> str:
+        return "[" + ", ".join(item.render() for item in self.items) + "]"
+
+
+@dataclass(frozen=True)
+class Subscript(Expr):
+    """下标 ``value[index]``（SQL 列表从 1 开始）。"""
+
+    value: Expr
+    index: Expr
+
+    def render(self) -> str:
+        return f"{self.value.render()}[{self.index.render()}]"
+
+
+@dataclass(frozen=True)
+class Unnest(Expr):
+    """集合返回表达式 ``UNNEST(list)``：在 SELECT 投影阶段展开为多行。"""
+
+    expr: Expr
+
+    def render(self) -> str:
+        return f"UNNEST({self.expr.render()})"
+
+
+@dataclass(frozen=True)
 class Between(Expr):
     operand: Expr
     low: Expr
@@ -384,6 +415,9 @@ ExprNode = Union[
     InSubquery,
     QuantifiedComparison,
     RowValue,
+    ListLiteral,
+    Subscript,
+    Unnest,
     Between,
     Like,
     FunctionCall,
@@ -1079,6 +1113,9 @@ __all__ = [
     "InSubquery",
     "QuantifiedComparison",
     "RowValue",
+    "ListLiteral",
+    "Subscript",
+    "Unnest",
     "GroupingElement",
     "GroupingIndicator",
     "Between",

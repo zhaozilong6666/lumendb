@@ -52,6 +52,7 @@ from .ast import (
     IsNull,
     IsTruth,
     Join,
+    ListLiteral,
     Like,
     Literal,
     NamedWindow,
@@ -77,11 +78,13 @@ from .ast import (
     ShowTables,
     ShowViews,
     TableConstraint,
+    Subscript,
     Star,
     Statement,
     TableRef,
     UnpivotSpec,
     UnaryOp,
+    Unnest,
     Update,
     Vacuum,
     VacuumCatalog,
@@ -2318,6 +2321,15 @@ class Parser:
         return self._parse_primary()
 
     def _parse_primary(self):
+        expr = self._parse_primary_atom()
+        while self._cur.is_punct("lbracket"):
+            self._advance()
+            index = self._parse_expr()
+            self._expect_punct("rbracket", "]")
+            expr = Subscript(expr, index)
+        return expr
+
+    def _parse_primary_atom(self):
         tok = self._cur
 
         if tok.kind == "int":
@@ -2378,6 +2390,26 @@ class Parser:
                 items.append(self._parse_expr())
             self._expect_punct("rparen", ")")
             return items[0] if len(items) == 1 else RowValue(tuple(items))
+
+        if tok.is_punct("lbracket"):
+            self._advance()
+            items: list = []
+            if not self._cur.is_punct("rbracket"):
+                items.append(self._parse_expr())
+                while self._match_punct("comma"):
+                    items.append(self._parse_expr())
+            self._expect_punct("rbracket", "]")
+            return ListLiteral(tuple(items))
+
+        if (
+            (tok.kind in ("ident", "keyword") and tok.value.upper() == "UNNEST")
+            and self._peek_punct("lparen")
+        ):
+            self._advance()
+            self._expect_punct("lparen", "(")
+            inner = self._parse_expr()
+            self._expect_punct("rparen", ")")
+            return Unnest(inner)
 
         if tok.is_op("*"):
             self._advance()

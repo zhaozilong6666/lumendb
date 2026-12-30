@@ -46,6 +46,9 @@ from ..sql.ast import (
     FunctionCall,
     GroupingElement,
     GroupingIndicator,
+    ListLiteral,
+    Subscript,
+    Unnest,
     InList,
     InSubquery,
     QuantifiedComparison,
@@ -822,6 +825,11 @@ class Binder:
                 a, b = left_fn(ctx), right_fn(ctx)
                 if a is None or b is None:
                     return None
+                if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+                    return (
+                        (list(a) if isinstance(a, (list, tuple)) else [a])
+                        + (list(b) if isinstance(b, (list, tuple)) else [b])
+                    )
                 return str(a) + str(b)
 
             return _concat, TypeSpec(DataType.TEXT)
@@ -972,6 +980,42 @@ class Binder:
         fns = [fn for fn, _ in compiled]
         row_type = _RowType(tuple(t for _, t in compiled))
         return (lambda ctx: tuple(fn(ctx) for fn in fns)), row_type
+
+    def _list_literal(self, expr: ListLiteral, schema, allow_agg):
+        compiled = [self.compile(item, schema, allow_agg=allow_agg) for item in expr.items]
+        fns = [fn for fn, _ in compiled]
+        return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(DataType.TEXT)
+
+    def _subscript(self, expr: Subscript, schema, allow_agg):
+        value_fn, _ = self.compile(expr.value, schema, allow_agg=allow_agg)
+        index_fn, _ = self.compile(expr.index, schema, allow_agg=allow_agg)
+
+        def _get(ctx):
+            seq = value_fn(ctx)
+            idx = index_fn(ctx)
+            if seq is None or idx is None:
+                return None
+            if isinstance(idx, bool) or not isinstance(idx, (int, float)):
+                raise TypeMismatchError("列表下标必须是整数")
+            i = int(idx)
+            if i == 0:
+                return None
+            if isinstance(seq, (list, tuple, str)):
+                pos = i - 1 if i > 0 else i
+                return seq[pos] if -len(seq) <= pos < len(seq) else None
+            raise TypeMismatchError("下标操作只支持列表或字符串")
+
+        return _get, TypeSpec(DataType.TEXT)
+
+    def _unnest(self, expr: Unnest, schema, allow_agg):
+        fn, _ = self.compile(expr.expr, schema, allow_agg=allow_agg)
+
+        def _expand(ctx):
+            value = fn(ctx)
+            return value if isinstance(value, (list, tuple)) else None
+
+        _expand._unnest = True
+        return _expand, TypeSpec(DataType.TEXT)
 
     def _between(self, expr: Between, schema, allow_agg):
         fn, _ = self.compile(expr.operand, schema, allow_agg=allow_agg)
@@ -5004,6 +5048,12 @@ def _children(expr: Expr) -> list[Expr]:
         return [expr.operand]
     if isinstance(expr, RowValue):
         return list(expr.items)
+    if isinstance(expr, ListLiteral):
+        return list(expr.items)
+    if isinstance(expr, Subscript):
+        return [expr.value, expr.index]
+    if isinstance(expr, Unnest):
+        return [expr.expr]
     if isinstance(expr, Between):
         return [expr.operand, expr.low, expr.high]
     if isinstance(expr, Like):
@@ -5542,6 +5592,76 @@ def _trunc(args):
     return _call, _FLOAT_TYPE
 
 
+def _scalar_error(name: str, actual: int, expected: int):
+    raise TypeMismatchError(f"{name} 需要 {expected} 个参数", detail=f"实际 {actual} 个")
+
+
+def _list_length(args):
+    if len(args) != 1:
+        _scalar_error("LENGTH/CARDINALITY", len(args), 1)
+    fn, _ = args[0]
+
+    def _call(ctx):
+        v = fn(ctx)
+        if v is None:
+            return None
+        if isinstance(v, (list, tuple)):
+            return len(v)
+        return len(str(v))
+
+    return _call, _INT_TYPE
+
+
+def _list_value(args):
+    fns = [fn for fn, _ in args]
+    return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(DataType.TEXT)
+
+
+def _list_contains(args):
+    if len(args) != 2:
+        _scalar_error("LIST_CONTAINS", len(args), 2)
+    seq_fn, _ = args[0]
+    item_fn, _ = args[1]
+
+    def _call(ctx):
+        seq, item = seq_fn(ctx), item_fn(ctx)
+        if seq is None:
+            return None
+        if not isinstance(seq, (list, tuple)):
+            raise TypeMismatchError("LIST_CONTAINS 的第一个参数必须是列表")
+        if item is None:
+            return False if not seq else None
+        for v in seq:
+            if v is not None and v == item:
+                return True
+        return False
+
+    return _call, TypeSpec(DataType.BOOLEAN)
+
+
+def _list_extract(args):
+    if len(args) != 2:
+        _scalar_error("LIST_EXTRACT", len(args), 2)
+    seq_fn, _ = args[0]
+    idx_fn, _ = args[1]
+
+    def _call(ctx):
+        seq, idx = seq_fn(ctx), idx_fn(ctx)
+        if seq is None or idx is None:
+            return None
+        if isinstance(idx, bool) or not isinstance(idx, (int, float)):
+            raise TypeMismatchError("LIST_EXTRACT 的下标必须是整数")
+        if not isinstance(seq, (list, tuple)):
+            raise TypeMismatchError("LIST_EXTRACT 的第一个参数必须是列表")
+        i = int(idx)
+        if i == 0:
+            return None
+        pos = i - 1 if i > 0 else i
+        return seq[pos] if -len(seq) <= pos < len(seq) else None
+
+    return _call, TypeSpec(DataType.TEXT)
+
+
 _SCALAR_FUNCTIONS.update({
     "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
     "LN": _numeric("LN", math.log, _FLOAT_TYPE),
@@ -5564,6 +5684,13 @@ _SCALAR_FUNCTIONS.update({
     "NULLIF": _nullif,
     "GREATEST": _extremum("GREATEST", max),
     "LEAST": _extremum("LEAST", min),
+    "LENGTH": lambda args: _list_length(args) if len(args) == 1 else _scalar_error(
+        "LENGTH", len(args), 1
+    ),
+    "CARDINALITY": _list_length,
+    "LIST_VALUE": _list_value,
+    "LIST_CONTAINS": _list_contains,
+    "LIST_EXTRACT": _list_extract,
 })
 
 
@@ -5613,6 +5740,9 @@ _SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
 
 _DISPATCH = {
     RowValue: Binder._row_value,
+    ListLiteral: Binder._list_literal,
+    Subscript: Binder._subscript,
+    Unnest: Binder._unnest,
     GroupingIndicator: Binder._grouping_indicator,
     Literal: Binder._literal,
     ParamRef: Binder._param,
