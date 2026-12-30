@@ -79,6 +79,7 @@ from .ast import (
     ShowViews,
     TableConstraint,
     Subscript,
+    Slice,
     Star,
     Statement,
     TableRef,
@@ -1900,10 +1901,33 @@ class Parser:
         return (
             self._cur.value.upper() in ("USING", "NATURAL")
             or (
-                self._cur.value.upper() in ("PIVOT", "UNPIVOT")
+                self._cur.value.upper() in ("PIVOT", "UNPIVOT", "UNNEST")
                 and self._peek_punct("lparen")
             )
             or self._cur.is_keyword("ON")
+        )
+
+    def _parse_unnest_ref(self) -> Optional[TableRef]:
+        """解析 FROM UNNEST(<list_expr>) [AS] alias[(col)] 为带 unnest_expr 的 TableRef。"""
+        if not (
+            self._cur.value.upper() == "UNNEST" and self._peek_punct("lparen")
+        ):
+            return None
+        self._advance()  # UNNEST
+        self._expect_punct("lparen", "(")
+        expr = self._parse_expr()
+        self._expect_punct("rparen", ")")
+        alias = "unnest"
+        if self._cur.is_keyword("AS"):
+            self._advance()
+            alias = self._parse_ident("UNNEST 别名")
+        elif self._cur.kind == "ident" and not self._join_clause_ahead():
+            alias = self._advance().value
+        col_aliases = self._parse_column_aliases()
+        if col_aliases and len(col_aliases) != 1:
+            raise self._error("UNNEST 表函数只输出 1 列，列别名只能有 1 个")
+        return TableRef(
+            name="", alias=alias, column_aliases=col_aliases, unnest_expr=expr
         )
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
@@ -2042,14 +2066,21 @@ class Parser:
             )
 
     def _parse_table_ref(self) -> TableRef:
-        name, alias, query, column_aliases, csv_path = self._parse_relation()
-        ref = TableRef(
-            name=name,
-            alias=alias,
-            query=query,
-            column_aliases=column_aliases,
-            csv_path=csv_path,
-        )
+        ref = self._parse_unnest_ref()
+        lateral = False
+        if ref is None and self._cur.value.upper() == "LATERAL" and self._peek_punct("lparen"):
+            self._advance()
+            lateral = True
+        if ref is None:
+            name, alias, query, column_aliases, csv_path = self._parse_relation()
+            ref = TableRef(
+                name=name,
+                alias=alias,
+                query=query,
+                column_aliases=column_aliases,
+                csv_path=csv_path,
+            )
+            ref.lateral = lateral
         self._parse_as_of_clause(ref)
         if self._cur.value.upper() == "PIVOT" and self._peek_punct("lparen"):
             ref.pivot = self._parse_pivot()
@@ -2087,16 +2118,23 @@ class Parser:
                 raise self._error("NATURAL 不能与 CROSS JOIN 连用")
             if kind is None:
                 kind = "INNER"
-            right_name, right_alias, right_query, right_aliases, right_csv = (
-                self._parse_relation()
-            )
-            right = TableRef(
-                name=right_name,
-                alias=right_alias,
-                query=right_query,
-                column_aliases=right_aliases,
-                csv_path=right_csv,
-            )
+            right = self._parse_unnest_ref()
+            right_lateral = False
+            if right is None and self._cur.value.upper() == "LATERAL" and self._peek_punct("lparen"):
+                self._advance()
+                right_lateral = True
+            if right is None:
+                right_name, right_alias, right_query, right_aliases, right_csv = (
+                    self._parse_relation()
+                )
+                right = TableRef(
+                    name=right_name,
+                    alias=right_alias,
+                    query=right_query,
+                    column_aliases=right_aliases,
+                    csv_path=right_csv,
+                )
+                right.lateral = right_lateral
             self._parse_as_of_clause(right)
             on = None
             using_cols: Optional[tuple[str, ...]] = None
@@ -2324,9 +2362,17 @@ class Parser:
         expr = self._parse_primary_atom()
         while self._cur.is_punct("lbracket"):
             self._advance()
-            index = self._parse_expr()
+            low = None
+            high = None
+            is_slice = False
+            if not self._cur.is_punct("colon"):
+                low = self._parse_expr()
+            if self._match_punct("colon"):
+                is_slice = True
+                if not self._cur.is_punct("rbracket"):
+                    high = self._parse_expr()
             self._expect_punct("rbracket", "]")
-            expr = Subscript(expr, index)
+            expr = Slice(expr, low, high) if is_slice else Subscript(expr, low)
         return expr
 
     def _parse_primary_atom(self):

@@ -82,6 +82,7 @@ _PUNCT = {
     ",": "comma",
     ";": "semicolon",
     ".": "dot",
+    ":": "colon",
 }
 
 _IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")

@@ -61,6 +61,7 @@ class TypeSpec:
     kind: DataType
     length: int | None = None
     unknown: bool = False
+    element: "TypeSpec | None" = None
 
     def __post_init__(self) -> None:
         if self.unknown:

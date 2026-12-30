@@ -144,6 +144,7 @@ from ..plan.nodes import (
     IndexRange,
     Join,
     Limit,
+    LateralJoin,
     PlanNode,
     Project,
     RecursiveCte,
@@ -152,6 +153,7 @@ from ..plan.nodes import (
     Sort,
     Values,
     Window,
+    UnnestSource,
 )
 
 
@@ -778,6 +780,9 @@ class Executor:
                 yield from self._recursive_rows.get(node.name, [])
             else:
                 assert node.child is not None
+                if node.no_materialize:
+                    yield from self._execute(node.child, txn)
+                    return
                 # 同一个 CTE 的多次引用共享同一个 child 对象；用它的 id 做键，
                 # 第一次引用把子计划物化，后续引用直接回放。CTE 都是纯读、
                 # 没有 random()/now()，物化只省重复计算、不改结果。
@@ -822,6 +827,26 @@ class Executor:
         if isinstance(node, Join):
             yield from self._join(node, txn)
             return
+        if isinstance(node, LateralJoin):
+            assert node.left is not None and node.right is not None
+            width = len(node.right.columns)
+            for left_row in self._execute(node.left, txn):
+                token = _CURRENT_OUTER.set(
+                    EvalContext(left_row, parent=_CURRENT_OUTER.get())
+                )
+                try:
+                    right_rows = list(self._execute(node.right, txn))
+                finally:
+                    _CURRENT_OUTER.reset(token)
+                matched = False
+                for right_row in right_rows:
+                    combined = left_row + right_row
+                    if node.on is None or node.on(EvalContext(combined)):
+                        matched = True
+                        yield combined
+                if not matched and node.kind == "LEFT":
+                    yield left_row + (None,) * width
+            return
         if isinstance(node, Aggregate):
             yield from self._aggregate(node, txn)
             return
@@ -844,6 +869,22 @@ class Executor:
                     for pos, seq in zip(unnest_positions, seqs):
                         out[pos] = seq[k] if seq is not None and k < len(seq) else None
                     yield tuple(out)
+            return
+        if isinstance(node, UnnestSource):
+            assert node.child is not None and node.expr_fn is not None
+            for row in self._execute(node.child, txn):
+                seq = node.expr_fn(
+                    EvalContext(row, parent=_CURRENT_OUTER.get())
+                )
+                if seq is None:
+                    raise BinderError("UNNEST requires a single list or array as input")
+                if isinstance(seq, (list, tuple)):
+                    for item in seq:
+                        yield row + (item,)
+                else:
+                    raise NotSupportedError(
+                        "FROM UNNEST 的参数必须是列表或数组"
+                    )
             return
         if isinstance(node, Distinct):
             assert node.child is not None

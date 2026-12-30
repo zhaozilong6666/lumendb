@@ -79,3 +79,118 @@ def test_unnest_expands_rows():
     root = Path(tempfile.mkdtemp())
     db = Database(root / "lumdb")
     assert db.execute_one("SELECT UNNEST([10, 20, 30])").rows == [(10,), (20,), (30,)]
+
+
+DDL_T = "CREATE TABLE t(id INT, a INT, b INT)"
+LATERAL_DATA = [(1, 10, 20), (2, None, 30), (3, 40, None)]
+
+LATERAL_QUERIES = [
+    "SELECT x FROM UNNEST([1, 2, 3]) AS u(x)",
+    "SELECT x FROM UNNEST([]) AS u(x)",
+    "SELECT id, u.x FROM t, UNNEST([a, b]) AS u(x) WHERE u.x IS NOT NULL ORDER BY id, u.x",
+    "SELECT id, u.x FROM t, LATERAL (SELECT a AS x UNION ALL SELECT b AS x) u ORDER BY id, u.x",
+    "SELECT t.id, u.x FROM t JOIN LATERAL (SELECT t.a + v AS x FROM UNNEST([1, 2]) v) u ON u.x > 0 ORDER BY t.id, u.x",
+    "SELECT id, x FROM t, LATERAL (SELECT unnest([a, b]) AS x) u ORDER BY id, x NULLS LAST",
+    "SELECT id, u.x FROM t LEFT JOIN LATERAL (SELECT a + k AS x FROM UNNEST([1, 2]) k) u ON u.x > 12 ORDER BY id, u.x NULLS LAST",
+    "SELECT x FROM UNNEST(LIST_VALUE(1, 2, 3)) u(x) ORDER BY x DESC",
+    "SELECT t.id, u.s FROM t CROSS JOIN LATERAL (SELECT SUM(x) AS s FROM UNNEST([t.a, t.b]) v(x)) u ORDER BY t.id",
+    "SELECT t.id, u.x, w.y FROM t, LATERAL (SELECT v AS x FROM UNNEST([t.a, t.b]) v) u, LATERAL (SELECT u.x + 1 AS y FROM UNNEST([1, 2]) z) w ORDER BY t.id, u.x, w.y",
+    "SELECT unnest FROM UNNEST([1, 2])",
+    "SELECT t.id, u.x FROM t, LATERAL (SELECT v AS x FROM UNNEST([1, 2, 3]) v WHERE v <= t.id) u ORDER BY t.id, u.x",
+    "SELECT t.id, u.x FROM t JOIN (SELECT 10 AS k) s ON t.id > 0 JOIN LATERAL (SELECT t.a + s.k AS x FROM UNNEST([1]) v) u ON u.x > 0 ORDER BY t.id",
+    "SELECT t.id, u.x FROM t, LATERAL (SELECT (SELECT MAX(v) FROM UNNEST([t.a, t.b]) v) AS x FROM UNNEST([1]) z) u ORDER BY t.id",
+    "SELECT u.x, t.a FROM UNNEST([10, 40]) u(x) JOIN t ON t.a = u.x ORDER BY u.x",
+]
+
+SLICE_QUERIES = [
+    "SELECT [1, 2, 3][1:2]",
+    "SELECT [1, 2, 3][:2]",
+    "SELECT [1, 2, 3][2:]",
+    "SELECT [1, 2, 3][:]",
+    "SELECT [1, 2, 3][-2:-1]",
+    "SELECT [1, 2, 3][0:2]",
+    "SELECT [1, 2, 3][3:1]",
+    "SELECT [1, 2, 3][5:9]",
+    "SELECT [1, 2, 3][NULL:2]",
+    "SELECT [1, 2, 3][1:NULL]",
+    "SELECT 'abcdef'[2:4]",
+    "SELECT [1, 2, 3][-5:2]",
+    "SELECT [1, 2, 3][2:99]",
+    "SELECT [1, 2, 3][-1:-1]",
+    "SELECT [1, 2, 3][1:-4]",
+    "SELECT [1, 2, 3][2:2]",
+]
+
+LIST_TYPE_QUERIES = [
+    "SELECT [1, 2, 3][1] + [4, 5, 6][1]",
+    "SELECT [1, 2, 3][1:2] || [4]",
+    "SELECT LIST_EXTRACT([1, 2, 3], 2) + 5",
+    "SELECT 'abc'[1] || 'd'",
+    "SELECT [1, 2, 3][1] * 2",
+    "SELECT [1, 2, 3][:2][2] + 1",
+    "SELECT LIST_CONCAT([1, 2], [3])",
+    "SELECT LIST_CONCAT([1, 2], NULL)",
+    "SELECT LIST_CONCAT(NULL, [3])",
+    "SELECT LIST_CONCAT(NULL, NULL)",
+    "SELECT LIST_CONCAT([1], [2], [3])",
+    "SELECT LIST_CONCAT([])",
+    "SELECT ARRAY_LENGTH([])",
+    "SELECT ARRAY_LENGTH(NULL)",
+    "SELECT ARRAY_LENGTH([1, 2, 3])",
+    "SELECT LIST_CONCAT([1, 2], [3])[3] + 1",
+]
+
+
+def _oracle_pair():
+    root = Path(tempfile.mkdtemp())
+    lum = Database(root / "lumdb")
+    duck = duckdb.connect(str(root / "duckdb"))
+    lum.execute_one(DDL_T)
+    duck.execute(DDL_T)
+    for i, a, b in LATERAL_DATA:
+        sql = f"INSERT INTO t VALUES ({i}, {'NULL' if a is None else a}, {'NULL' if b is None else b})"
+        lum.execute_one(sql)
+        duck.execute(sql)
+    return lum, duck
+
+
+@pytest.mark.parametrize("q", LATERAL_QUERIES)
+def test_from_unnest_lateral_match_duckdb(q):
+    """FROM UNNEST / LATERAL 的列别名、逐左行重算与外层引用对齐 DuckDB。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
+    finally:
+        duck.close()
+
+
+def test_list_concat_rejects_non_list():
+    """LIST_CONCAT 的非列表参数在 DuckDB 与 LumenDB 中都应报错。"""
+    lum, duck = _oracle_pair()
+    try:
+        with pytest.raises(Exception):
+            duck.execute("SELECT LIST_CONCAT(1, [2])")
+        with pytest.raises(Exception):
+            lum.execute_one("SELECT LIST_CONCAT(1, [2])")
+    finally:
+        duck.close()
+
+
+@pytest.mark.parametrize("q", SLICE_QUERIES)
+def test_list_slice_match_duckdb(q):
+    """列表/字符串切片的 1-based 含两端、负边界与省略边界对齐 DuckDB。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
+    finally:
+        duck.close()
+
+
+@pytest.mark.parametrize("q", LIST_TYPE_QUERIES)
+def test_list_element_type_and_concat_match_duckdb(q):
+    """列表元素类型传播、LIST_CONCAT/ARRAY_LENGTH 对齐 DuckDB。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
+    finally:
+        duck.close()

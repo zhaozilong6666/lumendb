@@ -302,6 +302,8 @@ class CteScan(PlanNode):
     #: 递归 CTE 的工作表引用；执行时从执行器的递归上下文取当前轮的行。
     recursive: bool = False
     name: str = ""
+    #: LATERAL 派生表每次引用都要按当前外层行重算，不能复用 CTE 物化缓存。
+    no_materialize: bool = False
 
     def children(self):
         return [self.child] if self.child else []
@@ -348,6 +350,36 @@ class Values(PlanNode):
 
     def describe(self) -> str:
         return f"Values ({len(self.rows)} rows)"
+
+
+@dataclass
+class UnnestSource(PlanNode):
+    """FROM UNNEST：对 child 每行求值列表表达式并逐元素展开成多行。"""
+
+    child: Optional[PlanNode] = None
+    expr_fn: Optional[Callable[[EvalContext], Any]] = None
+
+    def children(self):
+        return [self.child] if self.child else []
+
+    def describe(self) -> str:
+        return "UnnestSource"
+
+
+@dataclass
+class LateralJoin(PlanNode):
+    """逐左行重算右侧计划的 LATERAL 连接（支持 INNER/LEFT）。"""
+
+    left: Optional[PlanNode] = None
+    right: Optional[PlanNode] = None
+    kind: str = "INNER"
+    on: Optional[EvalFn] = None
+
+    def children(self):
+        return [n for n in (self.left, self.right) if n is not None]
+
+    def describe(self) -> str:
+        return f"{self.kind} LateralJoin"
 
 
 @dataclass

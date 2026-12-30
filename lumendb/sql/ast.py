@@ -222,6 +222,20 @@ class Subscript(Expr):
 
 
 @dataclass(frozen=True)
+class Slice(Expr):
+    """切片 ``value[low:high]``（1-based，含两端；任一端可省略）。"""
+
+    value: Expr
+    low: Optional[Expr]
+    high: Optional[Expr]
+
+    def render(self) -> str:
+        lo = self.low.render() if self.low is not None else ""
+        hi = self.high.render() if self.high is not None else ""
+        return f"{self.value.render()}[{lo}:{hi}]"
+
+
+@dataclass(frozen=True)
 class Unnest(Expr):
     """集合返回表达式 ``UNNEST(list)``：在 SELECT 投影阶段展开为多行。"""
 
@@ -498,6 +512,10 @@ class TableRef:
     pivot: Optional["PivotSpec"] = None
     #: ``UNPIVOT (value_col FOR name_col IN (col, ...))``；None 表示普通数据源。
     unpivot: Optional["UnpivotSpec"] = None
+    #: ``UNNEST(<list_expr>) [AS] alias(col)``；None 表示普通数据源。
+    unnest_expr: Optional[Expr] = None
+    #: ``LATERAL (SELECT ...)``：派生表可见同 FROM 中先前的数据源。
+    lateral: bool = False
 
     @property
     def effective_name(self) -> str:

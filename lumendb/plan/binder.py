@@ -48,6 +48,7 @@ from ..sql.ast import (
     GroupingIndicator,
     ListLiteral,
     Subscript,
+    Slice,
     Unnest,
     InList,
     InSubquery,
@@ -100,6 +101,7 @@ from .nodes import (
     IndexRange,
     Join,
     Limit,
+    LateralJoin,
     OutputColumn,
     PlanNode,
     Project,
@@ -110,6 +112,7 @@ from .nodes import (
     Window,
     WindowCall,
     WindowPass,
+    UnnestSource,
 )
 from .nodes import Values
 from .csvsource import load_csv
@@ -634,6 +637,9 @@ class Binder:
         #: 外层查询的 schema 链（由内向外）。相关子查询里的列引用会按
         #: 当前查询优先、外层由近到远的顺序解析。
         self.outer_schemas: list[Schema] = list(outer_schemas or ())
+        #: LATERAL 派生表绑定期间，同 FROM 中先前数据源的 schema；由
+        #: _bind_lateral/_bind_table_ref 暂设置并在绑定结束后恢复。
+        self._lateral_outer_schema: Optional[Schema] = None
         #: 正在展开的视图名，用于检测 A -> B -> A 这类循环定义。
         self.view_stack: frozenset[str] = frozenset()
         #: 绑定过程中实际引用到的基础表/视图名，用于视图依赖检查。
@@ -984,10 +990,12 @@ class Binder:
     def _list_literal(self, expr: ListLiteral, schema, allow_agg):
         compiled = [self.compile(item, schema, allow_agg=allow_agg) for item in expr.items]
         fns = [fn for fn, _ in compiled]
-        return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(DataType.TEXT)
+        return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(
+            DataType.TEXT, element=_combine_types([t for _, t in compiled])
+        )
 
     def _subscript(self, expr: Subscript, schema, allow_agg):
-        value_fn, _ = self.compile(expr.value, schema, allow_agg=allow_agg)
+        value_fn, value_type = self.compile(expr.value, schema, allow_agg=allow_agg)
         index_fn, _ = self.compile(expr.index, schema, allow_agg=allow_agg)
 
         def _get(ctx):
@@ -1005,7 +1013,41 @@ class Binder:
                 return seq[pos] if -len(seq) <= pos < len(seq) else None
             raise TypeMismatchError("下标操作只支持列表或字符串")
 
-        return _get, TypeSpec(DataType.TEXT)
+        result_type = value_type.element or TypeSpec(DataType.TEXT)
+        return _get, result_type
+
+    def _slice(self, expr: Slice, schema, allow_agg):
+        value_fn, value_type = self.compile(expr.value, schema, allow_agg=allow_agg)
+        low_fn = self.compile(expr.low, schema, allow_agg=allow_agg)[0] if expr.low else None
+        high_fn = self.compile(expr.high, schema, allow_agg=allow_agg)[0] if expr.high else None
+
+        has_low = expr.low is not None
+        has_high = expr.high is not None
+
+        def _get(ctx):
+            seq = value_fn(ctx)
+            low = low_fn(ctx) if has_low else 1
+            high = high_fn(ctx) if has_high else (len(seq) if seq is not None else 1)
+            if seq is None or low is None or high is None:
+                return None
+            if isinstance(low, bool) or not isinstance(low, (int, float)):
+                raise TypeMismatchError("切片边界必须是整数")
+            if isinstance(high, bool) or not isinstance(high, (int, float)):
+                raise TypeMismatchError("切片边界必须是整数")
+            if not isinstance(seq, (list, tuple, str)):
+                raise TypeMismatchError("切片操作只支持列表或字符串")
+            n = len(seq)
+            lo = int(low)
+            hi = int(high)
+            if lo < 0:
+                lo = n + lo + 1
+            if hi < 0:
+                hi = n + hi + 1
+            start = max(1, min(lo, n + 1))
+            end = max(0, min(hi, n))
+            return seq[start - 1 : end]
+
+        return _get, value_type
 
     def _unnest(self, expr: Unnest, schema, allow_agg):
         fn, _ = self.compile(expr.expr, schema, allow_agg=allow_agg)
@@ -3923,12 +3965,52 @@ class Binder:
         if not refs:
             return Values(rows=[()], columns=[]), Schema([])
 
+        # 第 0 个数据源是独立 UNNEST / LATERAL 时没有左侧累积列，
+        # 交给常规 _bind_table_ref 路径以保留它自己的 JOIN 链。
+        first_dependent = next(
+            (
+                i for i, r in enumerate(refs)
+                if i > 0
+                and (
+                    getattr(r, "unnest_expr", None) is not None
+                    or getattr(r, "lateral", False)
+                )
+            ),
+            None,
+        )
+        if first_dependent is not None:
+            base_refs = refs[:first_dependent]
+            if base_refs:
+                node, schema = self._bind_from(base_refs, where)
+            else:
+                node, schema = Values(rows=[()], columns=[]), Schema([])
+            for ref in refs[first_dependent:]:
+                if getattr(ref, "unnest_expr", None) is not None:
+                    node, schema = self._bind_correlated_unnest(node, schema, ref)
+                elif getattr(ref, "lateral", False):
+                    node, schema = self._bind_lateral(node, schema, ref)
+                else:
+                    sub_node, sub_schema = self._bind_table_ref(ref)
+                    merged = schema.concat(sub_schema)
+                    node = Join(
+                        left=node, right=sub_node, kind="INNER",
+                        columns=[OutputColumn(c.name, c.type) for c in merged.columns],
+                        estimated=join_estimate(self._node_estimate(node), self._node_estimate(sub_node)),
+                    )
+                    schema = merged
+            return node, schema
+
         explicit_chain = None
         if (
             len(refs) == 1
             and getattr(refs[0], "joins", ())
             and all(
                 join.kind == "INNER" and not getattr(join.table, "joins", ())
+                for join in refs[0].joins
+            )
+            and not any(
+                getattr(join.table, "lateral", False)
+                or getattr(join.table, "unnest_expr", None) is not None
                 for join in refs[0].joins
             )
         ):
@@ -4220,6 +4302,8 @@ class Binder:
 
     def _bind_relation(self, ref) -> tuple[PlanNode, Schema]:
         """绑定一个 FROM 数据源；派生表复用 CteScan 执行其子计划。"""
+        if getattr(ref, "unnest_expr", None) is not None:
+            return self._bind_standalone_unnest(ref)
         if getattr(ref, "pivot", None) is not None:
             return self._bind_relation(self._rewrite_pivot(ref))
         if getattr(ref, "unpivot", None) is not None:
@@ -4392,10 +4476,13 @@ class Binder:
     def _bind_derived(self, ref) -> tuple[PlanNode, Schema]:
         # 非 LATERAL 派生表：只能看到外层查询的 schema，不能引用同一
         # FROM 里的兄弟数据源；这与 PostgreSQL 的默认语义一致。
+        outer_schemas = list(self.outer_schemas)
+        if getattr(ref, "lateral", False) and self._lateral_outer_schema is not None:
+            outer_schemas = [self._lateral_outer_schema] + outer_schemas
         binder = Binder(
             self.catalog,
             self.params,
-            outer_schemas=list(self.outer_schemas),
+            outer_schemas=outer_schemas,
             history=self.history,
             as_of_targets=self.as_of_targets,
             clock=self.clock,
@@ -4420,13 +4507,113 @@ class Binder:
             child=plan,
             columns=list(cols),
             estimated=plan.estimated or unknown_estimate(confidence="derived"),
+            no_materialize=getattr(ref, "lateral", False),
         )
         return node, schema
+
+    def _bind_lateral(self, node: PlanNode, schema: Schema, ref) -> tuple[PlanNode, Schema]:
+        """``FROM t, LATERAL (SELECT ...) u``：逐 t 行重算派生表。"""
+        prev = getattr(self, "_lateral_outer_schema", None)
+        self._lateral_outer_schema = schema
+        try:
+            right_node, right_schema = self._bind_derived(ref)
+        finally:
+            self._lateral_outer_schema = prev
+        merged = schema.concat(right_schema)
+        lateral_node = LateralJoin(
+            left=node,
+            right=right_node,
+            kind="INNER",
+            columns=[OutputColumn(c.name, c.type) for c in merged.columns],
+            estimated=join_estimate(self._node_estimate(node), self._node_estimate(right_node)),
+        )
+        return lateral_node, merged
+
+    def _bind_standalone_unnest(self, ref) -> tuple[PlanNode, Schema]:
+        """``FROM UNNEST([1,2,3]) AS u(x)``：单个空行作为 child 展开。"""
+        fn, _ = self.compile(ref.unnest_expr, Schema([]), allow_agg=False)
+        effective = (ref.alias or "unnest").lower()
+        col_name = (
+            (ref.column_aliases or [ref.alias or "unnest"])[0].lower()
+        )
+        col_type = self._unnest_element_type(ref.unnest_expr, Schema([]))
+        child = Values(rows=[()], columns=[], estimated=unknown_estimate())
+        node = UnnestSource(
+            child=child,
+            expr_fn=fn,
+            columns=[OutputColumn(col_name, col_type)],
+            estimated=unknown_estimate(),
+        )
+        return node, Schema([SchemaColumn(effective, col_name, col_type)])
+
+    def _bind_correlated_unnest(
+        self, child: PlanNode, schema: Schema, ref
+    ) -> tuple[PlanNode, Schema]:
+        """``FROM t, UNNEST([t.a, t.b]) AS u(x)``：按已累积左表 schema 编译并逐行展开。"""
+        fn, _ = self.compile(ref.unnest_expr, schema, allow_agg=False)
+        effective = (ref.alias or "unnest").lower()
+        col_name = (
+            (ref.column_aliases or [ref.alias or "unnest"])[0].lower()
+        )
+        col_type = self._unnest_element_type(ref.unnest_expr, schema)
+        node = UnnestSource(
+            child=child,
+            expr_fn=fn,
+            columns=[
+                OutputColumn(c.name, c.type) for c in schema.columns
+            ] + [OutputColumn(col_name, col_type)],
+            estimated=self._node_estimate(child),
+        )
+        return node, schema.concat(
+            Schema([SchemaColumn(effective, col_name, col_type)])
+        )
+
+    def _unnest_element_type(self, expr, schema) -> TypeSpec:
+        """从 UNNEST 的列表参数推断单列输出类型，避免数值列被当成 TEXT。"""
+        items = None
+        if isinstance(expr, ListLiteral):
+            items = expr.items
+        elif isinstance(expr, FunctionCall) and expr.name.lower() in (
+            "list_value",
+            "array_value",
+        ):
+            items = expr.args
+        if not items:
+            return TypeSpec(DataType.TEXT)
+        return _combine_types(
+            [self.compile(item, schema, allow_agg=False)[1] for item in items]
+        )
 
     def _bind_table_ref(self, ref) -> tuple[PlanNode, Schema]:
         node, schema = self._bind_relation(ref)
 
         for join in ref.joins:
+            if getattr(join.table, "unnest_expr", None) is not None:
+                node, schema = self._bind_correlated_unnest(node, schema, join.table)
+                continue
+            if getattr(join.table, "lateral", False):
+                prev = getattr(self, "_lateral_outer_schema", None)
+                self._lateral_outer_schema = schema
+                try:
+                    right_node, right_schema = self._bind_derived(join.table)
+                finally:
+                    self._lateral_outer_schema = prev
+                merged = schema.concat(right_schema)
+                on_fn = None
+                if join.on is not None:
+                    on_fn, _ = self.compile(join.on, merged, allow_agg=False)
+                node = LateralJoin(
+                    left=node,
+                    right=right_node,
+                    kind=join.kind,
+                    on=on_fn,
+                    columns=[OutputColumn(c.name, c.type) for c in merged.columns],
+                    estimated=join_estimate(
+                        self._node_estimate(node), self._node_estimate(right_node)
+                    ),
+                )
+                schema = merged
+                continue
             right_node, right_schema = self._bind_relation(join.table)
             merged = schema.concat(right_schema)
             merged_on = merged
@@ -5052,6 +5239,8 @@ def _children(expr: Expr) -> list[Expr]:
         return list(expr.items)
     if isinstance(expr, Subscript):
         return [expr.value, expr.index]
+    if isinstance(expr, Slice):
+        return [e for e in (expr.value, expr.low, expr.high) if e is not None]
     if isinstance(expr, Unnest):
         return [expr.expr]
     if isinstance(expr, Between):
@@ -5612,9 +5801,34 @@ def _list_length(args):
     return _call, _INT_TYPE
 
 
+def _combine_types(types) -> TypeSpec:
+    """把列表元素的编译期类型合并为一个：忽略未知 NULL，数值按宽度提升，冲突退回 TEXT。"""
+    result: Optional[TypeSpec] = None
+    for typ in types:
+        if typ.unknown:
+            continue
+        if result is None:
+            result = typ
+        elif result.kind == typ.kind:
+            if result.kind == DataType.VARCHAR:
+                result = TypeSpec(
+                    DataType.VARCHAR,
+                    max(result.length or 0, typ.length or 0),
+                )
+        elif result.kind.is_numeric and typ.kind.is_numeric:
+            rank = {DataType.INT: 0, DataType.BIGINT: 1, DataType.FLOAT: 2}
+            winner = result if rank[result.kind] >= rank[typ.kind] else typ
+            result = TypeSpec(winner.kind)
+        else:
+            return TypeSpec(DataType.TEXT)
+    return result or TypeSpec(DataType.TEXT)
+
+
 def _list_value(args):
     fns = [fn for fn, _ in args]
-    return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(DataType.TEXT)
+    return (lambda ctx: [fn(ctx) for fn in fns]), TypeSpec(
+        DataType.TEXT, element=_combine_types([t for _, t in args])
+    )
 
 
 def _list_contains(args):
@@ -5642,7 +5856,7 @@ def _list_contains(args):
 def _list_extract(args):
     if len(args) != 2:
         _scalar_error("LIST_EXTRACT", len(args), 2)
-    seq_fn, _ = args[0]
+    seq_fn, seq_type = args[0]
     idx_fn, _ = args[1]
 
     def _call(ctx):
@@ -5659,7 +5873,27 @@ def _list_extract(args):
         pos = i - 1 if i > 0 else i
         return seq[pos] if -len(seq) <= pos < len(seq) else None
 
-    return _call, TypeSpec(DataType.TEXT)
+    return _call, seq_type.element or TypeSpec(DataType.TEXT)
+
+
+def _list_concat(args):
+    fns = [fn for fn, _ in args]
+    elem = _combine_types([t.element for _, t in args if t.element is not None])
+
+    def _call(ctx):
+        out = []
+        seen = False
+        for fn in fns:
+            v = fn(ctx)
+            if v is None:
+                continue
+            if not isinstance(v, (list, tuple)):
+                raise TypeMismatchError("LIST_CONCAT 的参数必须是列表")
+            seen = True
+            out.extend(v)
+        return out if seen else None
+
+    return _call, TypeSpec(DataType.TEXT, element=elem)
 
 
 _SCALAR_FUNCTIONS.update({
@@ -5688,9 +5922,11 @@ _SCALAR_FUNCTIONS.update({
         "LENGTH", len(args), 1
     ),
     "CARDINALITY": _list_length,
+    "ARRAY_LENGTH": _list_length,
     "LIST_VALUE": _list_value,
     "LIST_CONTAINS": _list_contains,
     "LIST_EXTRACT": _list_extract,
+    "LIST_CONCAT": _list_concat,
 })
 
 
@@ -5742,6 +5978,7 @@ _DISPATCH = {
     RowValue: Binder._row_value,
     ListLiteral: Binder._list_literal,
     Subscript: Binder._subscript,
+    Slice: Binder._slice,
     Unnest: Binder._unnest,
     GroupingIndicator: Binder._grouping_indicator,
     Literal: Binder._literal,
