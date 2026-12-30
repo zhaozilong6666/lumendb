@@ -16,6 +16,7 @@ LumenDB 的类型集合刻意保持小：INT / BIGINT / FLOAT / BOOLEAN / VARCHA
 from __future__ import annotations
 
 import struct
+import datetime
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Tuple
@@ -36,6 +37,9 @@ class DataType(str, Enum):
     VARCHAR = "VARCHAR"
     TEXT = "TEXT"
     ANY = "ANY"
+    DATE = "DATE"
+    TIMESTAMP = "TIMESTAMP"
+    TIME = "TIME"
 
     @property
     def is_numeric(self) -> bool:
@@ -170,6 +174,27 @@ class TypeSpec:
                 "NULL 未知类型只能表示 SQL NULL",
                 detail=f"收到非 NULL 值 {value!r}",
             )
+
+        if kind is DataType.DATE:
+            if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+                return value
+            if isinstance(value, str):
+                return datetime.date.fromisoformat(value)
+            raise TypeMismatchError(f"无法把 {value!r} 解释为 DATE")
+
+        if kind is DataType.TIMESTAMP:
+            if isinstance(value, datetime.datetime):
+                return value
+            if isinstance(value, str):
+                return datetime.datetime.fromisoformat(value)
+            raise TypeMismatchError(f"无法把 {value!r} 解释为 TIMESTAMP")
+
+        if kind is DataType.TIME:
+            if isinstance(value, datetime.time):
+                return value
+            if isinstance(value, str):
+                return datetime.time.fromisoformat(value)
+            raise TypeMismatchError(f"无法把 {value!r} 解释为 TIME")
 
         if kind is DataType.INT:
             if isinstance(value, bool):

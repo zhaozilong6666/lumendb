@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import calendar
 import dataclasses
+import datetime
 import base64
 import hashlib
 import math
@@ -52,6 +54,7 @@ from ..sql.ast import (
     GroupingIndicator,
     ListLiteral,
     StructLiteral,
+    TypedLiteral,
     Subscript,
     Slice,
     Unnest,
@@ -868,6 +871,37 @@ class Binder:
             return _concat, TypeSpec(DataType.TEXT)
 
         if op in ("+", "-", "*", "/", "%"):
+            if op in ("+", "-") and (
+                lt.kind in (DataType.DATE, DataType.TIMESTAMP)
+                or rt.kind in (DataType.DATE, DataType.TIMESTAMP)
+            ):
+                both_dates = (
+                    op == "-"
+                    and lt.kind in (DataType.DATE, DataType.TIMESTAMP)
+                    and rt.kind in (DataType.DATE, DataType.TIMESTAMP)
+                )
+
+                def _date_arith(ctx):
+                    a, b = left_fn(ctx), right_fn(ctx)
+                    if a is None or b is None:
+                        return None
+                    if op == "+":
+                        if isinstance(a, (datetime.date, datetime.datetime)) and isinstance(b, int) and not isinstance(b, bool):
+                            return a + datetime.timedelta(days=b)
+                        if isinstance(b, (datetime.date, datetime.datetime)) and isinstance(a, int) and not isinstance(a, bool):
+                            return b + datetime.timedelta(days=a)
+                    else:
+                        if isinstance(a, (datetime.date, datetime.datetime)) and isinstance(b, int) and not isinstance(b, bool):
+                            return a - datetime.timedelta(days=b)
+                        if isinstance(a, (datetime.date, datetime.datetime)) and isinstance(b, (datetime.date, datetime.datetime)):
+                            return (a - b).days
+                    raise TypeMismatchError(
+                        f"运算符 {op} 不支持 {lt.sql} 与 {rt.sql}",
+                    )
+
+                return _date_arith, (
+                    _INT_TYPE if both_dates else TypeSpec(DataType.DATE)
+                )
             if lt.kind is DataType.ANY or rt.kind is DataType.ANY:
                 pass
             elif lt.unknown or rt.unknown:
@@ -1035,6 +1069,22 @@ class Binder:
             lambda ctx: {k(ctx): v(ctx) for k, v in compiled},
             TypeSpec(DataType.ANY),
         )
+
+    def _typed_literal(self, expr: TypedLiteral, schema, allow_agg):
+        try:
+            if expr.kind == "DATE":
+                return (lambda _ctx: datetime.date.fromisoformat(expr.value)), TypeSpec(
+                    DataType.DATE
+                )
+            if expr.kind == "TIMESTAMP":
+                return (
+                    lambda _ctx: datetime.datetime.fromisoformat(expr.value)
+                ), TypeSpec(DataType.TIMESTAMP)
+            return (lambda _ctx: datetime.time.fromisoformat(expr.value)), TypeSpec(
+                DataType.TIME
+            )
+        except ValueError as exc:
+            raise BinderError(f"非法的 {expr.kind} 字面量 {expr.value!r}") from exc
 
     def _subscript(self, expr: Subscript, schema, allow_agg):
         value_fn, value_type = self.compile(expr.value, schema, allow_agg=allow_agg)
@@ -6081,6 +6131,247 @@ def _struct_extract(args):
     return _call, TypeSpec(DataType.ANY)
 
 
+def _to_datetime(value, name="日期函数"):
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, datetime.date):
+        return datetime.datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise BinderError(f"{name} 的参数必须是日期或时间戳")
+
+
+def _date_field_value(field: str, value, name="DATE_PART"):
+    dt = _to_datetime(value, name)
+    if dt is None:
+        return None
+    field = field.lower()
+    mapped = {
+        "year": dt.year,
+        "month": dt.month,
+        "day": dt.day,
+        "quarter": (dt.month - 1) // 3 + 1,
+        "dayofweek": dt.isoweekday(),
+        "isodow": dt.isoweekday(),
+        "dayofyear": dt.timetuple().tm_yday,
+        "week": dt.isocalendar()[1],
+        "hour": dt.hour,
+        "minute": dt.minute,
+        "second": dt.second,
+        "epoch": float(calendar.timegm(dt.timetuple())),
+    }
+    if field not in mapped:
+        raise BinderError(f"不支持的日期字段 {field!r}")
+    return mapped[field]
+
+
+def _date_part(args):
+    if len(args) != 2:
+        _scalar_error("DATE_PART", len(args), 2)
+    field_fn, _ = args[0]
+    val_fn, _ = args[1]
+
+    def _call(ctx):
+        field, value = field_fn(ctx), val_fn(ctx)
+        if field is None or value is None:
+            return None
+        if not isinstance(value, (datetime.date, datetime.datetime)):
+            legacy_fn, _ = DATE_FUNCTIONS["EXTRACT"](args)
+            return legacy_fn(ctx)
+        return _date_field_value(str(field), value)
+
+    return _call, _INT_TYPE
+
+
+def _date_field(name: str):
+    def _make(args):
+        if len(args) != 1:
+            _scalar_error(name, len(args), 1)
+        val_fn, _ = args[0]
+
+        def _call(ctx):
+            return _date_field_value(name.lower(), val_fn(ctx), name)
+
+        return _call, _FLOAT_TYPE if name == "EPOCH" else _INT_TYPE
+
+    return _make
+
+
+def _date_trunc_dt(args):
+    if len(args) != 2:
+        _scalar_error("DATE_TRUNC", len(args), 2)
+    unit_fn, _ = args[0]
+    val_fn, _ = args[1]
+
+    def _call(ctx):
+        unit, value = unit_fn(ctx), val_fn(ctx)
+        if unit is None or value is None:
+            return None
+        if not isinstance(value, (datetime.date, datetime.datetime)):
+            legacy_fn, _ = DATE_FUNCTIONS["DATE_TRUNC"](args)
+            return legacy_fn(ctx)
+        dt = _to_datetime(value, "DATE_TRUNC")
+        u = str(unit).lower()
+        base = dt.replace(minute=0, second=0, microsecond=0)
+        if u == "year":
+            return base.replace(month=1, day=1, hour=0)
+        if u == "quarter":
+            return base.replace(month=((dt.month - 1) // 3) * 3 + 1, day=1, hour=0)
+        if u == "month":
+            return base.replace(day=1, hour=0)
+        if u == "week":
+            return (base - datetime.timedelta(days=dt.weekday())).replace(hour=0)
+        if u == "day":
+            return base.replace(hour=0)
+        if u == "hour":
+            return base
+        if u == "minute":
+            return dt.replace(second=0, microsecond=0)
+        if u == "second":
+            return dt.replace(microsecond=0)
+        raise BinderError(f"DATE_TRUNC 不支持的粒度 {unit!r}")
+
+    return _call, TypeSpec(DataType.TIMESTAMP)
+
+
+def _date_diff_dt(args):
+    if len(args) != 3:
+        _scalar_error("DATE_DIFF", len(args), 3)
+    unit_fn, _ = args[0]
+    a_fn, _ = args[1]
+    b_fn, _ = args[2]
+
+    def _call(ctx):
+        unit, a, b = unit_fn(ctx), a_fn(ctx), b_fn(ctx)
+        if unit is None or a is None or b is None:
+            return None
+        if not isinstance(a, (datetime.date, datetime.datetime)) or not isinstance(
+            b, (datetime.date, datetime.datetime)
+        ):
+            legacy_fn, _ = DATE_FUNCTIONS["DATE_DIFF"](args)
+            return legacy_fn(ctx)
+        a, b = _to_datetime(a, "DATE_DIFF"), _to_datetime(b, "DATE_DIFF")
+        u = str(unit).lower()
+        if u == "day":
+            return (b - a).days
+        if u == "week":
+            return (b - a).days // 7
+        if u == "month":
+            return (b.year - a.year) * 12 + (b.month - a.month)
+        if u == "year":
+            return b.year - a.year
+        if u == "hour":
+            return int((b - a).total_seconds() // 3600)
+        if u == "minute":
+            return int((b - a).total_seconds() // 60)
+        if u == "second":
+            return int((b - a).total_seconds())
+        raise BinderError(f"DATE_DIFF 不支持的粒度 {unit!r}")
+
+    return _call, _INT_TYPE
+
+
+def _date_add_dt(args):
+    if len(args) != 3:
+        _scalar_error("DATE_ADD", len(args), 3)
+    unit_fn, _ = args[0]
+    n_fn, _ = args[1]
+    val_fn, _ = args[2]
+
+    def _call(ctx):
+        unit, n, value = unit_fn(ctx), n_fn(ctx), val_fn(ctx)
+        if unit is None or n is None or value is None:
+            return None
+        if not isinstance(value, (datetime.date, datetime.datetime)):
+            legacy_fn, _ = DATE_FUNCTIONS["DATE_ADD"](args)
+            return legacy_fn(ctx)
+        n = _int_arg(n, "DATE_ADD")
+        dt = _to_datetime(value, "DATE_ADD")
+        u = str(unit).lower()
+        if u == "day":
+            return dt + datetime.timedelta(days=n)
+        if u == "week":
+            return dt + datetime.timedelta(weeks=n)
+        if u == "hour":
+            return dt + datetime.timedelta(hours=n)
+        if u == "minute":
+            return dt + datetime.timedelta(minutes=n)
+        if u == "second":
+            return dt + datetime.timedelta(seconds=n)
+        if u == "month":
+            total = (dt.year * 12 + dt.month - 1) + n
+            year, month = divmod(total, 12)
+            return dt.replace(year=year, month=month + 1)
+        if u == "year":
+            return dt.replace(year=dt.year + n)
+        raise BinderError(f"DATE_ADD 不支持的粒度 {unit!r}")
+
+    return _call, TypeSpec(DataType.TIMESTAMP)
+
+
+def _strptime(args):
+    if len(args) != 2:
+        _scalar_error("STRPTIME", len(args), 2)
+    s_fn, _ = args[0]
+    fmt_fn, _ = args[1]
+
+    def _call(ctx):
+        s, fmt = s_fn(ctx), fmt_fn(ctx)
+        if s is None or fmt is None:
+            return None
+        return datetime.datetime.strptime(str(s), str(fmt))
+
+    return _call, TypeSpec(DataType.TIMESTAMP)
+
+
+def _strftime(args):
+    if len(args) != 2:
+        _scalar_error("STRFTIME", len(args), 2)
+    val_fn, _ = args[0]
+    fmt_fn, _ = args[1]
+
+    def _call(ctx):
+        value, fmt = val_fn(ctx), fmt_fn(ctx)
+        if value is None or fmt is None:
+            return None
+        return _to_datetime(value, "STRFTIME").strftime(str(fmt))
+
+    return _call, _TEXT_TYPE
+
+
+def _make_date(args):
+    if len(args) != 3:
+        _scalar_error("MAKE_DATE", len(args), 3)
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        vals = [fn(ctx) for fn in fns]
+        if any(v is None for v in vals):
+            return None
+        return datetime.date(*(_int_arg(v, "MAKE_DATE") for v in vals))
+
+    return _call, TypeSpec(DataType.DATE)
+
+
+def _make_timestamp(args):
+    if len(args) != 6:
+        _scalar_error("MAKE_TIMESTAMP", len(args), 6)
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        vals = [fn(ctx) for fn in fns]
+        if any(v is None for v in vals):
+            return None
+        return datetime.datetime(*(_int_arg(v, "MAKE_TIMESTAMP") for v in vals))
+
+    return _call, TypeSpec(DataType.TIMESTAMP)
+
+
 def _array_value(args):
     fns = [fn for fn, _ in args]
     return (lambda ctx: tuple(fn(ctx) for fn in fns)), TypeSpec(
@@ -7060,6 +7351,19 @@ _SCALAR_FUNCTIONS.update({
     "ARRAY_VALUE": _array_value,
     "MAP": _map,
     "STRUCT_EXTRACT": _struct_extract,
+    "DATE_PART": _date_part,
+    "STRPTIME": _strptime,
+    "STRFTIME": _strftime,
+    "MAKE_DATE": _make_date,
+    "MAKE_TIMESTAMP": _make_timestamp,
+    "YEAR": _date_field("YEAR"),
+    "MONTH": _date_field("MONTH"),
+    "DAY": _date_field("DAY"),
+    "QUARTER": _date_field("QUARTER"),
+    "DAYOFWEEK": _date_field("DAYOFWEEK"),
+    "DAYOFYEAR": _date_field("DAYOFYEAR"),
+    "WEEK": _date_field("WEEK"),
+    "EPOCH": _date_field("EPOCH"),
     "TYPEOF": _typeof,
     "LIST_PACK": _list_value,
     "STR_SPLIT": lambda args: _regex_split(args, literal=True),
@@ -7133,12 +7437,21 @@ for _allen_name, _allen_pred in _ALLEN_PREDICATES.items():
     _SCALAR_FUNCTIONS[_allen_name] = _allen(_allen_name, _allen_pred)
 
 _SCALAR_FUNCTIONS.update(DATE_FUNCTIONS)
+# date/datetime 对象（DATE/TIMESTAMP 字面量）优先走 DuckDB 语义，旧微秒/字符串路径继续委托给 DATE_FUNCTIONS。
+_SCALAR_FUNCTIONS.update(
+    {
+        "DATE_TRUNC": _date_trunc_dt,
+        "DATE_DIFF": _date_diff_dt,
+        "DATE_ADD": _date_add_dt,
+    }
+)
 
 
 _DISPATCH = {
     RowValue: Binder._row_value,
     ListLiteral: Binder._list_literal,
     StructLiteral: Binder._struct_literal,
+    TypedLiteral: Binder._typed_literal,
     Subscript: Binder._subscript,
     Slice: Binder._slice,
     Unnest: Binder._unnest,

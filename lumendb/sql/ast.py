@@ -38,6 +38,17 @@ class Literal(Expr):
         return repr(self.value) if isinstance(self.value, float) else str(self.value)
 
 
+@dataclass
+class TypedLiteral(Expr):
+    """``DATE '...'`` / ``TIMESTAMP '...'`` / ``TIME '...'`` 字面量。"""
+
+    kind: str
+    value: str
+
+    def render(self) -> str:
+        return f"{self.kind} '{self.value}'"
+
+
 @dataclass(frozen=True)
 class DefaultValue(Expr):
     """``SET col = DEFAULT``：执行时取目录里的列默认值，仅用于 DML 赋值。"""

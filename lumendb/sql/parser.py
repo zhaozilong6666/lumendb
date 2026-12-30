@@ -34,6 +34,7 @@ from .ast import (
     Describe,
     MergeInto,
     MergeWhen,
+    TypedLiteral,
     CheckSpec,
     Cte,
     ForeignKeySpec,
@@ -125,6 +126,9 @@ _TYPE_NAMES = {
     "FLOAT": DataType.FLOAT,
     "DOUBLE": DataType.FLOAT,
     "REAL": DataType.FLOAT,
+    "DATE": DataType.DATE,
+    "TIMESTAMP": DataType.TIMESTAMP,
+    "TIME": DataType.TIME,
 }
 
 _COMPARISON_OPS = frozenset({"<>", "!=", "<=", ">=", "=", "<", ">"})
@@ -2643,6 +2647,51 @@ class Parser:
 
     def _parse_primary_atom(self):
         tok = self._cur
+
+        # DuckDB 类型化字面量：DATE '2024-03-15' / TIMESTAMP '...' / TIME '...'
+        if (
+            tok.value.upper() in ("DATE", "TIMESTAMP", "TIME")
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].kind == "string"
+        ):
+            kind = self._advance().value.upper()
+            return TypedLiteral(kind, self._advance().value)
+
+        if tok.value.upper() == "CURRENT_DATE":
+            import datetime as _dt
+
+            self._advance()
+            return TypedLiteral("DATE", _dt.date.today().isoformat())
+
+        # EXTRACT(field FROM expr) 等价 DATE_PART('field', expr)
+        if tok.value.upper() == "EXTRACT" and self._peek_punct("lparen"):
+            nxt = self._tokens[self._i + 2]
+            if (
+                nxt.kind == "ident"
+                and self._i + 3 < len(self._tokens)
+                and self._tokens[self._i + 3].is_keyword("FROM")
+            ):
+                self._advance()
+                self._expect_punct("lparen", "(")
+                field = self._parse_ident("日期字段").upper()
+                self._expect_kw("FROM")
+                value = self._parse_expr()
+                self._expect_punct("rparen", ")")
+                return FunctionCall("DATE_PART", (Literal(field), value))
+            if (
+                nxt.kind == "ident"
+                and self._i + 3 < len(self._tokens)
+                and self._tokens[self._i + 3].value == ","
+            ):
+                self._advance()
+                self._expect_punct("lparen", "(")
+                field = self._advance().value.upper()
+                self._expect_punct("comma", ",")
+                value = self._parse_expr()
+                self._expect_punct("rparen", ")")
+                return FunctionCall("EXTRACT", (Literal(field), value))
+            name = self._advance().value
+            return self._parse_function_call(name)
 
         # DuckDB 新 lambda 语法：lambda x[, i]: expr
         if (
