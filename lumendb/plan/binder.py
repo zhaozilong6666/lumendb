@@ -6244,6 +6244,87 @@ def _regex_replace(args):
     return _call, TypeSpec(DataType.TEXT)
 
 
+def _regex_extract_all(args):
+    if len(args) != 2:
+        _scalar_error("REGEXP_EXTRACT_ALL", len(args), 2)
+    str_fn, _ = args[0]
+    pat_fn, _ = args[1]
+
+    def _call(ctx):
+        s, pattern = str_fn(ctx), pat_fn(ctx)
+        if s is None or pattern is None:
+            return None
+        rx = _regex_compile(str(pattern), "REGEXP_EXTRACT_ALL")
+        return [m.group(0) or "" for m in rx.finditer(str(s))]
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.TEXT))
+
+
+def _regex_split(args, literal: bool):
+    name = "STRING_SPLIT" if literal else "REGEXP_SPLIT_TO_ARRAY"
+    if len(args) != 2:
+        _scalar_error(name, len(args), 2)
+    str_fn, _ = args[0]
+    sep_fn, _ = args[1]
+
+    def _call(ctx):
+        s, sep = str_fn(ctx), sep_fn(ctx)
+        if s is None or sep is None:
+            return None
+        if literal:
+            return str(s).split(str(sep))
+        return _regex_compile(str(sep), name).split(str(s))
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.TEXT))
+
+
+def _array_to_string(args):
+    if len(args) != 2:
+        _scalar_error("ARRAY_TO_STRING", len(args), 2)
+    seq_fn, seq_type = args[0]
+    sep_fn, _ = args[1]
+
+    def _call(ctx):
+        seq, sep = seq_fn(ctx), sep_fn(ctx)
+        if seq is None or sep is None:
+            return None
+        if not isinstance(seq, (list, tuple)):
+            raise TypeMismatchError("ARRAY_TO_STRING 的第一个参数必须是列表")
+        return str(sep).join("" if v is None else str(v) for v in seq if v is not None)
+
+    return _call, TypeSpec(DataType.TEXT)
+
+
+def _list_aggregate(args):
+    if len(args) != 2:
+        _scalar_error("LIST_AGGREGATE", len(args), 2)
+    seq_fn, seq_type = args[0]
+    name_fn, _ = args[1]
+    elem = seq_type.element or TypeSpec(DataType.TEXT)
+
+    def _call(ctx):
+        seq, op = seq_fn(ctx), name_fn(ctx)
+        if seq is None or op is None:
+            return None
+        if not isinstance(seq, (list, tuple)):
+            raise TypeMismatchError("LIST_AGGREGATE 的第一个参数必须是列表")
+        values = [v for v in seq if v is not None]
+        name = str(op).lower()
+        if name == "count":
+            return len(values)
+        if name == "sum":
+            return sum(values) if values else None
+        if name == "avg":
+            return sum(values) / len(values) if values else None
+        if name == "min":
+            return min(values) if values else None
+        if name == "max":
+            return max(values) if values else None
+        raise BinderError(f"LIST_AGGREGATE 不支持聚合函数 {op}")
+
+    return _call, elem
+
+
 _SCALAR_FUNCTIONS.update({
     "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
     "LN": _numeric("LN", math.log, _FLOAT_TYPE),
@@ -6285,6 +6366,11 @@ _SCALAR_FUNCTIONS.update({
     "REGEXP_FULL_MATCH": lambda args: _regex_matches(args, full=True),
     "REGEXP_EXTRACT": _regex_extract,
     "REGEXP_REPLACE": _regex_replace,
+    "REGEXP_EXTRACT_ALL": _regex_extract_all,
+    "REGEXP_SPLIT_TO_ARRAY": lambda args: _regex_split(args, literal=False),
+    "STRING_SPLIT": lambda args: _regex_split(args, literal=True),
+    "ARRAY_TO_STRING": _array_to_string,
+    "LIST_AGGREGATE": _list_aggregate,
 })
 
 
