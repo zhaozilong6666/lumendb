@@ -32,6 +32,7 @@ from .ast import (
     CreateView,
     CreateMacro,
     Describe,
+    Summarize,
     MergeInto,
     MergeWhen,
     TypedLiteral,
@@ -321,6 +322,9 @@ class Parser:
             return Query(self._parse_query_expression())
         if kw == "VALUES":
             return Query(self._parse_values_query())
+        if kw == "SUMMARIZE":
+            self._advance()
+            return Summarize(self._parse_ident("表名"))
         if kw in ("DESCRIBE", "DESC"):
             self._advance()
             if self._match_punct("lparen"):

@@ -68,6 +68,7 @@ from ..sql.ast import (
     CreateView,
     CreateMacro,
     Describe,
+    Summarize,
     MergeInto,
     DefaultValue,
     Delete,
@@ -373,6 +374,8 @@ class Executor:
                 return self._create_macro(stmt)
             if isinstance(stmt, Describe):
                 return self._describe(stmt, txn)
+            if isinstance(stmt, Summarize):
+                return self._summarize(stmt, txn)
             if isinstance(stmt, MergeInto):
                 return self._merge(stmt, txn)
             if isinstance(stmt, DropView):
@@ -2141,6 +2144,95 @@ class Executor:
             columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
             rows=[(affected,)],
             tag=f"MERGE {affected}",
+        )
+
+    def _summarize(self, stmt: Summarize, txn: Transaction) -> Result:
+        """DuckDB 兼容的 SUMMARIZE：每列 12 项统计摘要。"""
+        import math
+        import statistics
+        from decimal import Decimal
+
+        table = self._catalog.get_table(stmt.table)
+        heap = HeapFile(self._bp, table, self._txns)
+        all_rows = [tuple(values) for _rid, values in heap.scan(txn)]
+        total = len(all_rows)
+
+        def _type_name(t: TypeSpec) -> str:
+            if t.unknown:
+                return "INTEGER"
+            if t.element is not None:
+                return f"{_type_name(t.element)}[]"
+            return {
+                "INT": "INTEGER",
+                "TEXT": "VARCHAR",
+                "FLOAT": "DOUBLE",
+            }.get(t.kind.value, t.kind.value)
+
+        rows = []
+        for idx, col in enumerate(table.columns):
+            values = [
+                row[idx]
+                for row in all_rows
+                if row[idx] is not None
+            ]
+            numeric = col.type.kind.is_numeric
+            n = len(values)
+            count = total
+            null_pct = Decimal(
+                f"{(total - n) / total * 100:.2f}" if total else "0.00"
+            )
+            if not total:
+                null_pct = None
+            approx_unique = len(set(values))
+            if values and numeric:
+                ordered = sorted(values)
+                vmin, vmax = str(ordered[0]), str(ordered[-1])
+                avg = str(sum(ordered) / n)
+                std = str(statistics.stdev(ordered)) if n > 1 else None
+
+                def _quantile(p: float):
+                    pos = max(0.0, min(float(n - 1), p * n - 0.5))
+                    lo, hi = math.floor(pos), math.ceil(pos)
+                    val = ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
+                    if col.type.kind in (DataType.INT, DataType.BIGINT):
+                        return str(int(round(val)))
+                    return str(val)
+
+                q25, q50, q75 = _quantile(0.25), _quantile(0.5), _quantile(0.75)
+            elif values:
+                ordered = sorted(values, key=str)
+                if col.type.kind is DataType.BOOLEAN:
+                    vmin = "false" if False in ordered else "true"
+                    vmax = "true" if True in ordered else "false"
+                else:
+                    vmin, vmax = str(ordered[0]), str(ordered[-1])
+                avg = std = q25 = q50 = q75 = None
+            else:
+                vmin = vmax = avg = std = q25 = q50 = q75 = None
+            rows.append(
+                (
+                    col.name,
+                    _type_name(col.type),
+                    vmin,
+                    vmax,
+                    approx_unique,
+                    avg,
+                    std,
+                    q25,
+                    q50,
+                    q75,
+                    count,
+                    null_pct,
+                )
+            )
+        names = (
+            "column_name", "column_type", "min", "max", "approx_unique",
+            "avg", "std", "q25", "q50", "q75", "count", "null_percentage",
+        )
+        return Result(
+            columns=[ColumnMeta(name, TypeSpec(DataType.ANY)) for name in names],
+            rows=rows,
+            tag=f"SUMMARIZE {len(rows)}",
         )
 
     def _describe(self, stmt: Describe, txn: Transaction) -> Result:

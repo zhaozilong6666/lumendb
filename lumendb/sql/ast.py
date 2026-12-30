@@ -1090,6 +1090,16 @@ class Describe(Statement):
 
 
 @dataclass
+class Summarize(Statement):
+    """``SUMMARIZE table``：DuckDB 的 12 列列统计。"""
+
+    table: str
+
+    def render(self) -> str:
+        return f"SUMMARIZE {self.table}"
+
+
+@dataclass
 class MergeWhen:
     """``MERGE INTO`` 的一条 ``WHEN [NOT] MATCHED [AND cond] THEN ...`` 子句。"""
 
