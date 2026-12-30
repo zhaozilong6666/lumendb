@@ -2225,6 +2225,12 @@ class Parser:
                 self._expect_kw("JOIN")
                 kind = "INNER"
                 cross = True
+            elif self._match_kw("SEMI"):
+                self._expect_kw("JOIN")
+                kind = "SEMI"
+            elif self._match_kw("ANTI"):
+                self._expect_kw("JOIN")
+                kind = "ANTI"
             if kind is None and not natural:
                 return ref
             if natural and cross:

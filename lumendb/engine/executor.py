@@ -1301,6 +1301,20 @@ class Executor:
         if node.kind in ("RIGHT", "FULL"):
             yield from self._outer_join(node, txn)
             return
+        if node.kind in ("SEMI", "ANTI"):
+            right_rows = list(self._execute(node.right, txn))
+            for left in self._execute(node.left, txn):
+                matched = False
+                for right in right_rows:
+                    combined = tuple(left) + tuple(right)
+                    if node.on is None or _truthy(node.on(EvalContext(combined))):
+                        matched = True
+                        break
+                if (matched and node.kind == "SEMI") or (
+                    not matched and node.kind == "ANTI"
+                ):
+                    yield left
+            return
         if node.hash_keys and node.kind in ("INNER", "LEFT"):
             yield from self._hash_join(node, txn)
             return

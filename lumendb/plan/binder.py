@@ -4909,6 +4909,10 @@ class Binder:
             on_fn = None
             if on_ast is not None:
                 on_fn, _ = self.compile(on_ast, merged_on if coalesce_cols else merged, allow_agg=False)
+            if join.kind in ("SEMI", "ANTI"):
+                # SEMI/ANTI 只输出左表列，ON/USING 仍可引用两侧列。
+                coalesce_cols = []
+                merged = schema
             hash_keys, hash_labels = ((), ())
             if join.kind in ("INNER", "LEFT"):
                 hash_keys, hash_labels = self._equi_keys(
@@ -6742,6 +6746,7 @@ _SCALAR_FUNCTIONS.update({
     "CARDINALITY": _list_length,
     "ARRAY_LENGTH": _list_length,
     "LEN": _list_length,
+    "CURRENT_SCHEMA": lambda args: (lambda ctx: "main", _TEXT_TYPE),
     "LIST_TRANSFORM": _list_lambda("LIST_TRANSFORM", arity=2),
     "LIST_APPLY": _list_lambda("LIST_APPLY", arity=2),
     "LIST_FILTER": _list_lambda("LIST_FILTER", arity=2, filter_=True),
