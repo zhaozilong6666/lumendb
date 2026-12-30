@@ -1057,6 +1057,34 @@ class Describe(Statement):
 
 
 @dataclass
+class MergeWhen:
+    """``MERGE INTO`` 的一条 ``WHEN [NOT] MATCHED [AND cond] THEN ...`` 子句。"""
+
+    matched: bool
+    action: str
+    condition: Optional[Expr] = None
+    assignments: Optional[list] = None
+    columns: Optional[list[str]] = None
+    values: Optional[list] = None
+    default_values: bool = False
+
+
+@dataclass
+class MergeInto(Statement):
+    """DuckDB 风格的 ``MERGE INTO target USING source ON ...`` 语句。"""
+
+    target: str
+    target_alias: Optional[str]
+    source: "str | Statement"
+    source_alias: Optional[str]
+    on: Expr
+    whens: list[MergeWhen]
+
+    def render(self) -> str:
+        return f"MERGE INTO {self.target} USING ... ({len(self.whens)} WHEN)"
+
+
+@dataclass
 class ShowStorage(Statement):
     """``SHOW STORAGE [FROM table]``：文件级空间账，只读。"""
 

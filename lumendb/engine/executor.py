@@ -68,6 +68,7 @@ from ..sql.ast import (
     CreateView,
     CreateMacro,
     Describe,
+    MergeInto,
     DefaultValue,
     Delete,
     DropIndex,
@@ -372,6 +373,8 @@ class Executor:
                 return self._create_macro(stmt)
             if isinstance(stmt, Describe):
                 return self._describe(stmt, txn)
+            if isinstance(stmt, MergeInto):
+                return self._merge(stmt, txn)
             if isinstance(stmt, DropView):
                 return self._drop_view(stmt, txn)
             if isinstance(stmt, AlterTableAddColumn):
@@ -2018,6 +2021,127 @@ class Executor:
             updates[name.lower()] = deps
             column_updates[name.lower()] = column_deps
         self._catalog.update_view_dependencies(txn, updates, column_updates)
+
+    def _merge(self, stmt: MergeInto, txn: Transaction) -> Result:
+        """DuckDB 兼容的 MERGE INTO：按 WHEN 子句顺序处理匹配/未匹配源行。"""
+        from ..sql.ast import Query, Select, CompoundSelect
+
+        target = self._catalog.get_table(stmt.target)
+        self._snapshot_table_state(target, txn)
+        heap = HeapFile(self._bp, target, self._txns)
+        target_alias = stmt.target_alias or target.name
+        target_cols = [
+            SchemaColumn(target_alias, c.name, c.type) for c in target.columns
+        ]
+        if isinstance(stmt.source, str):
+            source = self._catalog.get_table(stmt.source)
+            source_qualifier = stmt.source_alias or source.name
+            source_cols = [
+                SchemaColumn(source_qualifier, c.name, c.type)
+                for c in source.columns
+            ]
+            source_rows = [
+                tuple(values) for _rid, values in HeapFile(
+                    self._bp, source, self._txns
+                ).scan(txn)
+            ]
+        else:
+            src = stmt.source
+            if isinstance(src, (Select, CompoundSelect)):
+                src = Query(src)
+            plan, out_cols = self.binder.bind_query(src)
+            source_qualifier = stmt.source_alias or ""
+            source_cols = [
+                SchemaColumn(source_qualifier, c.name, c.type) for c in out_cols
+            ]
+            source_rows = [tuple(r) for r in self._execute(plan, txn)]
+
+        schema = Schema(target_cols + source_cols, default_qualifier=target_alias)
+        on_fn, _ = self.binder.compile(stmt.on, schema, allow_agg=False)
+        compiled = []
+        for w in stmt.whens:
+            cond_fn = (
+                self.binder.compile(w.condition, schema, allow_agg=False)[0]
+                if w.condition is not None
+                else None
+            )
+            assignments = None
+            if w.action == "UPDATE":
+                assignments = [
+                    (target.column_index(name), fn)
+                    for name, expr in (w.assignments or [])
+                    for fn in [self.binder.compile(expr, schema, allow_agg=False)[0]]
+                ]
+            values = None
+            if w.action == "INSERT" and not w.default_values:
+                values = [
+                    self.binder.compile(expr, schema, allow_agg=False)[0]
+                    for expr in (w.values or [])
+                ]
+            compiled.append((w, cond_fn, assignments, values))
+
+        target_rows = [
+            (rid, tuple(values)) for rid, values in heap.scan(txn)
+        ]
+        handled: set = set()
+        affected = 0
+        for svals in source_rows:
+            hits = [
+                (rid, tvals)
+                for rid, tvals in target_rows
+                if rid not in handled
+                and _truthy(on_fn(EvalContext(tvals + svals)))
+            ]
+            if hits:
+                for rid, tvals in hits:
+                    ctx = EvalContext(tvals + svals)
+                    for w, cond_fn, assignments, _values in compiled:
+                        if not w.matched:
+                            continue
+                        if cond_fn is not None and not _truthy(cond_fn(ctx)):
+                            continue
+                        if w.action == "UPDATE":
+                            new_values = list(tvals)
+                            for index, fn in assignments or []:
+                                new_values[index] = fn(ctx)
+                            self._rewrite_row(
+                                target, heap, txn, rid, tvals, new_values
+                            )
+                        elif w.action == "DELETE":
+                            self._lock_row(target, rid, txn)
+                            txn.touched_tables.add(target.name)
+                            heap.delete(txn, rid)
+                        handled.add(rid)
+                        affected += 1
+                        break
+            else:
+                ctx = EvalContext((None,) * len(target.columns) + svals)
+                for w, cond_fn, _assignments, values in compiled:
+                    if w.matched:
+                        continue
+                    if cond_fn is not None and not _truthy(cond_fn(ctx)):
+                        continue
+                    raw = [] if w.default_values else [fn(ctx) for fn in values or []]
+                    prepared = self._prepare_values(target, w.columns, raw)
+                    self._insert_row(
+                        target,
+                        heap,
+                        txn,
+                        prepared,
+                        do_nothing=False,
+                        on_conflict_update=False,
+                        conflict_index=None,
+                        assignment_fns=[],
+                        conflict_where_fn=None,
+                        ret_fns=[],
+                    )
+                    affected += 1
+                    break
+        return Result(
+            columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
+            rows=[(affected,)],
+            tag=f"MERGE {affected}",
+        )
 
     def _describe(self, stmt: Describe, txn: Transaction) -> Result:
         """DuckDB 兼容的 DESCRIBE：6 列 (column_name, column_type, null, key, default, extra)。"""

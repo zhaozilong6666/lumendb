@@ -32,6 +32,8 @@ from .ast import (
     CreateView,
     CreateMacro,
     Describe,
+    MergeInto,
+    MergeWhen,
     CheckSpec,
     Cte,
     ForeignKeySpec,
@@ -336,6 +338,8 @@ class Parser:
             return self._parse_update()
         if kw == "DELETE":
             return self._parse_delete()
+        if kw == "MERGE":
+            return self._parse_merge()
         if kw in ("BEGIN", "START"):
             self._advance()
             if kw == "START":
@@ -1451,6 +1455,109 @@ class Parser:
         if self._match_kw("DEFAULT"):
             return DefaultValue()
         return self._parse_expr()
+
+    def _parse_merge(self) -> MergeInto:
+        self._expect_kw("MERGE")
+        self._expect_kw("INTO")
+        target = self._parse_ident("目标表名")
+        target_alias = None
+        if self._match_kw("AS"):
+            target_alias = self._parse_ident("目标表别名")
+        elif self._cur.kind == "ident":
+            target_alias = self._advance().value
+        self._expect_kw("USING")
+        if self._match_punct("lparen"):
+            source = self._parse_query_expression()
+            self._expect_punct("rparen", ")")
+        else:
+            source = self._parse_ident("源表名")
+        source_alias = None
+        if self._match_kw("AS"):
+            source_alias = self._parse_ident("源表别名")
+        elif self._cur.kind == "ident":
+            source_alias = self._advance().value
+        self._expect_kw("ON")
+        on = self._parse_expr()
+        whens: list[MergeWhen] = []
+        while self._match_kw("WHEN"):
+            if self._match_kw("MATCHED"):
+                matched = True
+            elif self._match_kw("NOT"):
+                self._expect_kw("MATCHED")
+                matched = False
+            else:
+                raise self._error("WHEN 之后期望 MATCHED 或 NOT MATCHED")
+            condition = self._parse_expr() if self._match_kw("AND") else None
+            self._expect_kw("THEN")
+            if self._match_kw("UPDATE"):
+                self._expect_kw("SET")
+                assignments: list[tuple[str, object]] = []
+                while True:
+                    col = self._parse_ident("列名")
+                    if self._cur.is_op("="):
+                        self._advance()
+                    else:
+                        raise self._error("赋值处期望 =")
+                    assignments.append((col, self._parse_assignment_expr()))
+                    if not self._match_punct("comma"):
+                        break
+                whens.append(
+                    MergeWhen(
+                        matched=matched,
+                        action="UPDATE",
+                        condition=condition,
+                        assignments=assignments,
+                    )
+                )
+            elif self._match_kw("DELETE"):
+                whens.append(
+                    MergeWhen(matched=matched, action="DELETE", condition=condition)
+                )
+            elif self._match_kw("INSERT"):
+                columns = None
+                if self._match_punct("lparen"):
+                    columns = []
+                    while True:
+                        columns.append(self._parse_ident("列名"))
+                        if not self._match_punct("comma"):
+                            break
+                    self._expect_punct("rparen", ")")
+                default_values = False
+                values = None
+                if self._match_kw("DEFAULT"):
+                    self._expect_kw("VALUES")
+                    default_values = True
+                else:
+                    self._expect_kw("VALUES")
+                    self._expect_punct("lparen", "(")
+                    values = []
+                    while True:
+                        values.append(self._parse_expr())
+                        if not self._match_punct("comma"):
+                            break
+                    self._expect_punct("rparen", ")")
+                whens.append(
+                    MergeWhen(
+                        matched=matched,
+                        action="INSERT",
+                        condition=condition,
+                        columns=columns,
+                        values=values,
+                        default_values=default_values,
+                    )
+                )
+            else:
+                raise self._error("THEN 之后期望 UPDATE / DELETE / INSERT")
+        if not whens:
+            raise self._error("MERGE INTO 至少需要一个 WHEN 子句")
+        return MergeInto(
+            target=target,
+            target_alias=target_alias,
+            source=source,
+            source_alias=source_alias,
+            on=on,
+            whens=whens,
+        )
 
     def _parse_update(self) -> Update:
         self._expect_kw("UPDATE")
