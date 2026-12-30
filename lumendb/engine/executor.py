@@ -2394,6 +2394,8 @@ class Executor:
         self._persist_catalog(txn)
         return Result(
             affected=len(source_rows),
+            columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
+            rows=[(len(source_rows),)],
             tag=f"CREATE TABLE AS SELECT ({len(source_rows)} rows)",
         )
 
