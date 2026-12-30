@@ -5896,6 +5896,120 @@ def _list_concat(args):
     return _call, TypeSpec(DataType.TEXT, element=elem)
 
 
+def _require_list(value, name):
+    if not isinstance(value, (list, tuple)):
+        raise TypeMismatchError(f"{name} 的第一个参数必须是列表")
+    return value
+
+
+def _list_sort(args):
+    if len(args) != 1:
+        _scalar_error("LIST_SORT", len(args), 1)
+    seq_fn, seq_type = args[0]
+
+    def _call(ctx):
+        seq = seq_fn(ctx)
+        if seq is None:
+            return None
+        return sorted(
+            _require_list(seq, "LIST_SORT"),
+            key=lambda v: (
+                v is None,
+                0 if isinstance(v, (int, float)) and not isinstance(v, bool) else 1,
+                v if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v),
+            ),
+        )
+
+    return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
+
+
+def _list_reverse(args):
+    if len(args) != 1:
+        _scalar_error("LIST_REVERSE", len(args), 1)
+    seq_fn, seq_type = args[0]
+
+    def _call(ctx):
+        seq = seq_fn(ctx)
+        if seq is None:
+            return None
+        return list(reversed(_require_list(seq, "LIST_REVERSE")))
+
+    return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
+
+
+def _list_distinct(args):
+    if len(args) != 1:
+        _scalar_error("LIST_DISTINCT", len(args), 1)
+    seq_fn, seq_type = args[0]
+
+    def _call(ctx):
+        seq = seq_fn(ctx)
+        if seq is None:
+            return None
+        out = []
+        for v in _require_list(seq, "LIST_DISTINCT"):
+            if v is not None and not any(v == seen for seen in out):
+                out.append(v)
+        return out
+
+    return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
+
+
+def _list_slice(args):
+    if len(args) != 3:
+        _scalar_error("LIST_SLICE", len(args), 3)
+    seq_fn, seq_type = args[0]
+    start_fn, _ = args[1]
+    end_fn, _ = args[2]
+
+    def _call(ctx):
+        seq, start, end = seq_fn(ctx), start_fn(ctx), end_fn(ctx)
+        if seq is None or start is None or end is None:
+            return None
+        seq = _require_list(seq, "LIST_SLICE")
+        if any(isinstance(x, bool) or not isinstance(x, int) for x in (start, end)):
+            raise TypeMismatchError("LIST_SLICE 的边界必须是整数")
+        n = len(seq)
+        low = n + start + 1 if start < 0 else start
+        high = n + end + 1 if end < 0 else end
+        low, high = max(1, low), min(n, high)
+        return list(seq[low - 1 : high]) if low <= high else []
+
+    return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
+
+
+def _list_append(args):
+    if len(args) != 2:
+        _scalar_error("LIST_APPEND", len(args), 2)
+    seq_fn, seq_type = args[0]
+    item_fn, item_type = args[1]
+    elem = _combine_types([t for t in (seq_type.element, item_type) if t is not None])
+
+    def _call(ctx):
+        seq, item = seq_fn(ctx), item_fn(ctx)
+        if seq is None:
+            return [item]
+        return [*seq, item]
+
+    return _call, TypeSpec(DataType.TEXT, element=elem)
+
+
+def _list_prepend(args):
+    if len(args) != 2:
+        _scalar_error("LIST_PREPEND", len(args), 2)
+    item_fn, item_type = args[0]
+    seq_fn, seq_type = args[1]
+    elem = _combine_types([t for t in (item_type, seq_type.element) if t is not None])
+
+    def _call(ctx):
+        item, seq = item_fn(ctx), seq_fn(ctx)
+        if seq is None:
+            return [item]
+        return [item, *seq]
+
+    return _call, TypeSpec(DataType.TEXT, element=elem)
+
+
 _SCALAR_FUNCTIONS.update({
     "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
     "LN": _numeric("LN", math.log, _FLOAT_TYPE),
@@ -5927,6 +6041,12 @@ _SCALAR_FUNCTIONS.update({
     "LIST_CONTAINS": _list_contains,
     "LIST_EXTRACT": _list_extract,
     "LIST_CONCAT": _list_concat,
+    "LIST_SORT": _list_sort,
+    "LIST_REVERSE": _list_reverse,
+    "LIST_DISTINCT": _list_distinct,
+    "LIST_SLICE": _list_slice,
+    "LIST_APPEND": _list_append,
+    "LIST_PREPEND": _list_prepend,
 })
 
 

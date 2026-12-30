@@ -140,6 +140,35 @@ LIST_TYPE_QUERIES = [
     "SELECT LIST_CONCAT([1, 2], [3])[3] + 1",
 ]
 
+LIST_FUNCTION_QUERIES = [
+    "SELECT LIST_SORT([3, 1, 2])",
+    "SELECT LIST_SORT([3, NULL, 1, 2])",
+    "SELECT LIST_SORT([])",
+    "SELECT LIST_SORT(NULL)",
+    "SELECT LIST_REVERSE([1, 2, 3])",
+    "SELECT LIST_REVERSE([])",
+    "SELECT LIST_REVERSE(NULL)",
+    "SELECT LIST_DISTINCT([1, 2, 2, 3])",
+    "SELECT LIST_DISTINCT([3, NULL, 3, NULL, 1])",
+    "SELECT LIST_DISTINCT([])",
+    "SELECT LIST_DISTINCT(NULL)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], 2, 3)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], -2, 3)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], 2, 100)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], 0, 2)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], 3, 2)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], NULL, 2)",
+    "SELECT LIST_SLICE([1, 2, 3, 4], 2, NULL)",
+    "SELECT LIST_APPEND([1, 2], 3)",
+    "SELECT LIST_APPEND([1, 2], NULL)",
+    "SELECT LIST_APPEND(NULL, 3)",
+    "SELECT LIST_PREPEND(0, [1, 2])",
+    "SELECT LIST_PREPEND(NULL, [1, 2])",
+    "SELECT LIST_PREPEND(0, NULL)",
+    "SELECT LIST_SORT([1, 2])[2] + 1",
+    "SELECT LIST_APPEND([1, 2], 3)[3] * 2",
+]
+
 
 def _oracle_pair():
     root = Path(tempfile.mkdtemp())
@@ -172,6 +201,35 @@ def test_list_concat_rejects_non_list():
             duck.execute("SELECT LIST_CONCAT(1, [2])")
         with pytest.raises(Exception):
             lum.execute_one("SELECT LIST_CONCAT(1, [2])")
+    finally:
+        duck.close()
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "SELECT LIST_SORT([3, 1, 2], TRUE)",
+        "SELECT LIST_SLICE([1, 2, 3, 4], 2)",
+    ],
+)
+def test_list_functions_reject_bad_arity(q):
+    """DuckDB 与 LumenDB 都拒绝 LIST_SORT 的布尔第二参数和 LIST_SLICE 的两参数形式。"""
+    lum, duck = _oracle_pair()
+    try:
+        with pytest.raises(Exception):
+            duck.execute(q)
+        with pytest.raises(Exception):
+            lum.execute_one(q)
+    finally:
+        duck.close()
+
+
+@pytest.mark.parametrize("q", LIST_FUNCTION_QUERIES)
+def test_list_functions_match_duckdb(q):
+    """LIST_SORT/REVERSE/DISTINCT/SLICE/APPEND/PREPEND 对齐 DuckDB（含 NULL/负边界）。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
     finally:
         duck.close()
 
