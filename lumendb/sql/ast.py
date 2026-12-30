@@ -49,6 +49,18 @@ class TypedLiteral(Expr):
         return f"{self.kind} '{self.value}'"
 
 
+@dataclass
+class IntervalLiteral(Expr):
+    """``INTERVAL 3 DAY`` / ``INTERVAL '1 day 2 hours'`` 字面量。"""
+
+    raw: str
+    unit: Optional[str] = None
+    negative: bool = False
+
+    def render(self) -> str:
+        return f"INTERVAL '{self.raw}'"
+
+
 @dataclass(frozen=True)
 class DefaultValue(Expr):
     """``SET col = DEFAULT``：执行时取目录里的列默认值，仅用于 DML 赋值。"""

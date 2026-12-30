@@ -55,6 +55,7 @@ from ..sql.ast import (
     ListLiteral,
     StructLiteral,
     TypedLiteral,
+    IntervalLiteral,
     Subscript,
     Slice,
     Unnest,
@@ -871,6 +872,10 @@ class Binder:
             return _concat, TypeSpec(DataType.TEXT)
 
         if op in ("+", "-", "*", "/", "%"):
+            if op in ("+", "-", "*") and (
+                _contains_interval(expr.left) or _contains_interval(expr.right)
+            ):
+                return _interval_arith(op, left_fn, right_fn), TypeSpec(DataType.ANY)
             if op in ("+", "-") and (
                 lt.kind in (DataType.DATE, DataType.TIMESTAMP)
                 or rt.kind in (DataType.DATE, DataType.TIMESTAMP)
@@ -1085,6 +1090,10 @@ class Binder:
             )
         except ValueError as exc:
             raise BinderError(f"非法的 {expr.kind} 字面量 {expr.value!r}") from exc
+
+    def _interval_literal(self, expr: IntervalLiteral, schema, allow_agg):
+        value = _interval_value(expr)
+        return (lambda _ctx: value), TypeSpec(DataType.ANY)
 
     def _subscript(self, expr: Subscript, schema, allow_agg):
         value_fn, value_type = self.compile(expr.value, schema, allow_agg=allow_agg)
@@ -5554,6 +5563,12 @@ def _contains_window(expr: Expr) -> bool:
     return any(_contains_window(c) for c in _children(expr))
 
 
+def _contains_interval(expr: Expr) -> bool:
+    if isinstance(expr, IntervalLiteral):
+        return True
+    return any(_contains_interval(child) for child in _children(expr))
+
+
 def _children(expr: Expr) -> list[Expr]:
     if isinstance(expr, Lambda):
         return [expr.body]
@@ -6129,6 +6144,132 @@ def _struct_extract(args):
         return obj[key]
 
     return _call, TypeSpec(DataType.ANY)
+
+
+@dataclass(frozen=True)
+class IntervalValue:
+    """按月的 INTERVAL（月数不能换算成固定 timedelta）。"""
+
+    months: int = 0
+    seconds: float = 0.0
+
+
+_INTERVAL_UNITS = {
+    "YEAR": 12 * 30 * 86400,
+    "YEARS": 12 * 30 * 86400,
+    "MONTH": 30 * 86400,
+    "MONTHS": 30 * 86400,
+    "WEEK": 7 * 86400,
+    "WEEKS": 7 * 86400,
+    "DAY": 86400,
+    "DAYS": 86400,
+    "HOUR": 3600,
+    "HOURS": 3600,
+    "MINUTE": 60,
+    "MINUTES": 60,
+    "SECOND": 1,
+    "SECONDS": 1,
+}
+
+
+def _parse_interval(expr: IntervalLiteral):
+    """返回 (months, seconds, has_month_unit)。"""
+    months = 0
+    seconds = 0.0
+    has_month = False
+    if expr.unit is not None:
+        amount = float(expr.raw)
+        if expr.negative:
+            amount = -abs(amount)
+        unit = expr.unit.upper()
+        if unit not in _INTERVAL_UNITS:
+            raise BinderError(f"不支持的 INTERVAL 单位 {expr.unit!r}")
+        if unit in ("YEAR", "YEARS"):
+            months += int(amount * 12)
+            has_month = True
+        elif unit in ("MONTH", "MONTHS"):
+            months += int(amount)
+            has_month = True
+        elif unit in ("WEEK", "WEEKS"):
+            seconds += amount * 7 * 86400
+        else:
+            seconds += amount * _INTERVAL_UNITS[unit]
+        return months, seconds, has_month
+
+    text = expr.raw.strip().lower()
+    pattern = re.compile(r"(-?\d+(?:\.\d+)?)\s*(years?|months?|weeks?|days?|hours?|minutes?|seconds?)")
+    parts = pattern.findall(text)
+    if not parts or re.sub(r"\s+", "", pattern.sub("", text)):
+        raise BinderError(f"非法的 INTERVAL 字面量 {expr.raw!r}")
+    for num, unit in parts:
+        amount = float(num)
+        u = unit.upper()
+        if u.startswith("YEAR"):
+            months += int(amount * 12)
+            has_month = True
+        elif u.startswith("MONTH"):
+            months += int(amount)
+            has_month = True
+        else:
+            seconds += amount * _INTERVAL_UNITS.get(u, _INTERVAL_UNITS.get(u + "S", 0))
+    return months, seconds, has_month
+
+
+def _interval_value(expr: IntervalLiteral):
+    months, seconds, has_month = _parse_interval(expr)
+    if not has_month:
+        return datetime.timedelta(seconds=seconds)
+    return IntervalValue(months=months, seconds=seconds)
+
+
+def _as_interval(value):
+    if isinstance(value, datetime.timedelta):
+        return IntervalValue(0, value.total_seconds())
+    if isinstance(value, IntervalValue):
+        return value
+    return None
+
+
+def _apply_interval(dt: datetime.datetime, iv: IntervalValue, sign: int = 1):
+    if iv.months:
+        total = dt.year * 12 + dt.month - 1 + sign * iv.months
+        year, month = divmod(total, 12)
+        dt = dt.replace(year=year, month=month + 1)
+    if iv.seconds:
+        dt = dt + datetime.timedelta(seconds=sign * iv.seconds)
+    return dt
+
+
+def _interval_arith(op, left_fn, right_fn):
+    def _call(ctx):
+        a, b = left_fn(ctx), right_fn(ctx)
+        if a is None or b is None:
+            return None
+        ia, ib = _as_interval(a), _as_interval(b)
+        if op in ("+", "-") and ia is not None and _as_interval(b) is None and isinstance(b, (datetime.date, datetime.datetime)):
+            if op == "-":
+                raise BinderError("不能从 INTERVAL 减去日期")
+            return _apply_interval(_to_datetime(b), ia)
+        if op in ("+", "-") and ib is not None and ia is None and isinstance(a, (datetime.date, datetime.datetime)):
+            return _apply_interval(_to_datetime(a), ib, 1 if op == "+" else -1)
+        if op in ("+", "-") and ia is not None and ib is not None:
+            sign = 1 if op == "+" else -1
+            return datetime.timedelta(
+                days=(ia.months + sign * ib.months) * 30
+                + (ia.seconds + sign * ib.seconds) / 86400,
+            )
+        if op == "*":
+            if ia is not None and isinstance(b, (int, float)) and not isinstance(b, bool):
+                return datetime.timedelta(
+                    days=int(ia.months * b) * 30 + ia.seconds * b / 86400
+                )
+            if ib is not None and isinstance(a, (int, float)) and not isinstance(a, bool):
+                return datetime.timedelta(
+                    days=int(ib.months * a) * 30 + ib.seconds * a / 86400
+                )
+        raise TypeMismatchError(f"运算符 {op} 不支持 INTERVAL 与这些操作数")
+
+    return _call
 
 
 def _to_datetime(value, name="日期函数"):
@@ -7452,6 +7593,7 @@ _DISPATCH = {
     ListLiteral: Binder._list_literal,
     StructLiteral: Binder._struct_literal,
     TypedLiteral: Binder._typed_literal,
+    IntervalLiteral: Binder._interval_literal,
     Subscript: Binder._subscript,
     Slice: Binder._slice,
     Unnest: Binder._unnest,

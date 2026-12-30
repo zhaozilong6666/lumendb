@@ -35,6 +35,7 @@ from .ast import (
     MergeInto,
     MergeWhen,
     TypedLiteral,
+    IntervalLiteral,
     CheckSpec,
     Cte,
     ForeignKeySpec,
@@ -2662,6 +2663,21 @@ class Parser:
 
             self._advance()
             return TypedLiteral("DATE", _dt.date.today().isoformat())
+
+        # INTERVAL 3 DAY / INTERVAL '1 day 2 hours'
+        if tok.value.upper() == "INTERVAL" and self._i + 1 < len(self._tokens):
+            nxt = self._tokens[self._i + 1]
+            if nxt.kind == "string":
+                self._advance()
+                return IntervalLiteral(self._advance().value)
+            if nxt.kind in ("number", "int", "float"):
+                self._advance()
+                raw = self._advance().value
+                negative = raw.startswith("-")
+                if self._i < len(self._tokens):
+                    unit = self._advance().value.upper()
+                    return IntervalLiteral(raw, unit=unit, negative=negative)
+                raise self._error("INTERVAL 之后期望时间单位")
 
         # EXTRACT(field FROM expr) 等价 DATE_PART('field', expr)
         if tok.value.upper() == "EXTRACT" and self._peek_punct("lparen"):
