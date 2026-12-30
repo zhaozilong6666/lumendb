@@ -648,6 +648,8 @@ class Binder:
         #: _bind_lateral/_bind_table_ref 暂设置并在绑定结束后恢复。
         self._lateral_outer_schema: Optional[Schema] = None
         self._lambda_params: set[str] = set()
+        #: 用户自定义标量宏（CREATE MACRO），跨语句在同一个 Executor 内共享。
+        self.macros: dict = {}
         #: 正在展开的视图名，用于检测 A -> B -> A 这类循环定义。
         self.view_stack: frozenset[str] = frozenset()
         #: 绑定过程中实际引用到的基础表/视图名，用于视图依赖检查。
@@ -1158,6 +1160,16 @@ class Binder:
 
     def _function(self, expr: FunctionCall, schema, allow_agg):
         name = expr.name.upper()
+        decl = self.macros.get(name.lower())
+        if decl is not None:
+            if len(expr.args) != len(decl.params):
+                raise BinderError(
+                    f"宏 {name} 需要 {len(decl.params)} 个参数",
+                    detail=f"实际传入 {len(expr.args)} 个",
+                )
+            binds = {p.lower(): a for p, a in zip(decl.params, expr.args)}
+            body = self._expand_macro(decl.body, binds)
+            return self.compile(body, schema, allow_agg=allow_agg)
         if expr.filter is not None and name not in AGGREGATE_FUNCTIONS:
             raise NotSupportedError("FILTER 子句只能用于聚合函数")
         if expr.order_by and name not in AGGREGATE_FUNCTIONS:
@@ -5251,6 +5263,18 @@ class Binder:
                 otherwise=new[tail] if expr.otherwise is not None else None,
             )
         return expr
+
+    def _expand_macro(self, expr: Expr, binds: dict) -> Expr:
+        """把宏定义体中的参数 ColumnRef 替换为调用处的实参表达式。"""
+        if (
+            isinstance(expr, ColumnRef)
+            and expr.table is None
+            and expr.name.lower() in binds
+        ):
+            return binds[expr.name.lower()]
+        return self._map_expr_children(
+            expr, lambda child: self._expand_macro(child, binds)
+        )
 
     def _rewrite_group_refs(
         self,

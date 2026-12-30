@@ -725,6 +725,16 @@ class CreateView(Statement):
 
 
 @dataclass
+class CreateMacro(Statement):
+    """CREATE [OR REPLACE] MACRO name(params) AS expr。"""
+
+    name: str
+    params: tuple[str, ...]
+    body: Expr
+    or_replace: bool = False
+
+
+@dataclass
 class DropView(Statement):
     name: str
     if_exists: bool = False
@@ -1236,4 +1246,3 @@ class Lambda(Expr):
 
     def render(self) -> str:
         return f"lambda {', '.join(self.params)}: {self.body.render()}"
-

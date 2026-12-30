@@ -66,6 +66,7 @@ from ..sql.ast import (
     CreateTable,
     CreateTableAs,
     CreateView,
+    CreateMacro,
     DefaultValue,
     Delete,
     DropIndex,
@@ -253,6 +254,10 @@ class Executor:
         self._commit_stamp_clock = commit_stamp_clock
         #: 自动保留最近多久的历史（微秒）；0 = 关闭，VACUUM 照旧推进到最新。
         self._history_retention_us = max(0, int(history_retention_us))
+        #: 用户标量宏表（CREATE MACRO），挂在 catalog 上随连接/执行器共享。
+        if not hasattr(self._catalog, "macros"):
+            self._catalog.macros = {}
+        self.macros: dict[str, CreateMacro] = self._catalog.macros
         self._locks = locks if locks is not None else LockManager()
         #: 写并发模式：DML 不拿数据库写者锁，由行/键锁 + 页 latch 保护。
         self._concurrent_dml = concurrent_dml
@@ -362,6 +367,8 @@ class Executor:
                 return self._create_table_as(stmt, txn)
             if isinstance(stmt, CreateView):
                 return self._create_view(stmt, txn)
+            if isinstance(stmt, CreateMacro):
+                return self._create_macro(stmt)
             if isinstance(stmt, DropView):
                 return self._drop_view(stmt, txn)
             if isinstance(stmt, AlterTableAddColumn):
@@ -721,6 +728,7 @@ class Executor:
             clock=self._commit_clock,
         )
         binder.subquery_runner = self._run_subquery
+        binder.macros = self.macros
         return binder
 
     def _run_subquery(
@@ -1993,6 +2001,13 @@ class Executor:
             updates[name.lower()] = deps
             column_updates[name.lower()] = column_deps
         self._catalog.update_view_dependencies(txn, updates, column_updates)
+
+    def _create_macro(self, stmt: CreateMacro) -> Result:
+        key = stmt.name.lower()
+        if key in self.macros and not stmt.or_replace:
+            raise BinderError(f"宏 {stmt.name} 已存在，请使用 CREATE OR REPLACE MACRO")
+        self.macros[key] = stmt
+        return Result(tag="CREATE MACRO", notice=f"宏 {stmt.name} 已创建")
 
     def _create_view(self, stmt: CreateView, txn: Transaction) -> Result:
         if self._catalog.has_table(stmt.name):

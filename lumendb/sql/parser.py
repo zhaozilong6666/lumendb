@@ -30,6 +30,7 @@ from .ast import (
     CreateTable,
     CreateTableAs,
     CreateView,
+    CreateMacro,
     CheckSpec,
     Cte,
     ForeignKeySpec,
@@ -612,6 +613,10 @@ class Parser:
             if unique:
                 raise self._error("UNIQUE 不能用于 CREATE VIEW")
             return self._parse_create_view(or_replace=or_replace)
+        if self._match_kw("MACRO"):
+            if unique:
+                raise self._error("UNIQUE 不能用于 CREATE MACRO")
+            return self._parse_create_macro(or_replace=or_replace)
         if self._match_kw("TRIGGER", "PROCEDURE"):
             raise NotSupportedError("触发器 / 存储过程尚未实现")
         raise self._error("CREATE 之后期望 TABLE、INDEX 或 VIEW")
@@ -880,6 +885,27 @@ class Parser:
             query=query,
             tokens=tokens,
             columns=columns,
+            or_replace=or_replace,
+        )
+
+    def _parse_create_macro(self, or_replace: bool = False) -> CreateMacro:
+        name = self._parse_ident("宏名")
+        self._expect_punct("lparen", "(")
+        params: list[str] = []
+        if not self._cur.is_punct("rparen"):
+            params.append(self._parse_ident("宏参数名"))
+            while self._match_punct("comma"):
+                params.append(self._parse_ident("宏参数名"))
+        self._expect_punct("rparen", ")")
+        self._expect_kw("AS")
+        parenthesized = self._match_punct("lparen")
+        body = self._parse_expr()
+        if parenthesized:
+            self._expect_punct("rparen", ")")
+        return CreateMacro(
+            name=name,
+            params=tuple(params),
+            body=body,
             or_replace=or_replace,
         )
 
