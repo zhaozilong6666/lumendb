@@ -1045,6 +1045,18 @@ class ShowColumns(Statement):
 
 
 @dataclass
+class Describe(Statement):
+    """``DESCRIBE table`` / ``DESCRIBE SELECT ...``：对齐 DuckDB 的 6 列描述。"""
+
+    source: "str | Statement"
+
+    def render(self) -> str:
+        if isinstance(self.source, str):
+            return f"DESCRIBE {self.source}"
+        return f"DESCRIBE ({self.source.render()})"
+
+
+@dataclass
 class ShowStorage(Statement):
     """``SHOW STORAGE [FROM table]``：文件级空间账，只读。"""
 

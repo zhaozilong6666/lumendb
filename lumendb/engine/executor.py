@@ -67,6 +67,7 @@ from ..sql.ast import (
     CreateTableAs,
     CreateView,
     CreateMacro,
+    Describe,
     DefaultValue,
     Delete,
     DropIndex,
@@ -369,6 +370,8 @@ class Executor:
                 return self._create_view(stmt, txn)
             if isinstance(stmt, CreateMacro):
                 return self._create_macro(stmt)
+            if isinstance(stmt, Describe):
+                return self._describe(stmt, txn)
             if isinstance(stmt, DropView):
                 return self._drop_view(stmt, txn)
             if isinstance(stmt, AlterTableAddColumn):
@@ -2015,6 +2018,56 @@ class Executor:
             updates[name.lower()] = deps
             column_updates[name.lower()] = column_deps
         self._catalog.update_view_dependencies(txn, updates, column_updates)
+
+    def _describe(self, stmt: Describe, txn: Transaction) -> Result:
+        """DuckDB 兼容的 DESCRIBE：6 列 (column_name, column_type, null, key, default, extra)。"""
+        def _type_name(t: TypeSpec) -> str:
+            if t.unknown:
+                return "INTEGER"
+            if t.element is not None:
+                return f"{_type_name(t.element)}[]"
+            return {
+                "INT": "INTEGER",
+                "TEXT": "VARCHAR",
+                "FLOAT": "DOUBLE",
+            }.get(t.kind.value, t.kind.value)
+
+        if isinstance(stmt.source, str):
+            table = self._catalog.get_table(stmt.source)
+            rows = [
+                (
+                    col.name,
+                    _type_name(col.type),
+                    "NO" if not col.nullable else "YES",
+                    "PRI" if col.primary_key else None,
+                    repr(col.default) if col.default is not None else None,
+                    None,
+                )
+                for col in table.columns
+            ]
+        else:
+            from ..sql.ast import Query, Select, CompoundSelect
+
+            src = stmt.source
+            if isinstance(src, (Select, CompoundSelect)):
+                src = Query(src)
+            _plan, out_cols = self.binder.bind_query(src)
+            rows = [
+                (c.name, _type_name(c.type), "YES", None, None, None)
+                for c in out_cols
+            ]
+        return Result(
+            columns=[
+                ColumnMeta("column_name", TypeSpec(DataType.TEXT)),
+                ColumnMeta("column_type", TypeSpec(DataType.TEXT)),
+                ColumnMeta("null", TypeSpec(DataType.TEXT)),
+                ColumnMeta("key", TypeSpec(DataType.TEXT)),
+                ColumnMeta("default", TypeSpec(DataType.TEXT)),
+                ColumnMeta("extra", TypeSpec(DataType.TEXT)),
+            ],
+            rows=rows,
+            tag=f"DESCRIBE {len(rows)}",
+        )
 
     def _create_macro(self, stmt: CreateMacro) -> Result:
         key = stmt.name.lower()

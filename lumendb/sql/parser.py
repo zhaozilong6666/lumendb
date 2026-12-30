@@ -31,6 +31,7 @@ from .ast import (
     CreateTableAs,
     CreateView,
     CreateMacro,
+    Describe,
     CheckSpec,
     Cte,
     ForeignKeySpec,
@@ -312,6 +313,15 @@ class Parser:
             return Query(self._parse_query_expression())
         if kw == "VALUES":
             return Query(self._parse_values_query())
+        if kw in ("DESCRIBE", "DESC"):
+            self._advance()
+            if self._match_punct("lparen"):
+                query = self._parse_query_expression()
+                self._expect_punct("rparen", ")")
+                return Describe(query)
+            if self._cur.is_keyword("SELECT", "WITH", "VALUES"):
+                return Describe(self._parse_query_expression())
+            return Describe(self._parse_ident("表名"))
         if kw == "CREATE":
             return self._parse_create()
         if kw == "DROP":
