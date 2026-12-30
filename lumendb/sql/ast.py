@@ -239,9 +239,16 @@ class FunctionCall(Expr):
     filter: Optional[Expr] = None
     #: 窗口函数的 IGNORE/RESPECT NULLS 选项；None 表示未显式指定。
     ignore_nulls: Optional[bool] = None
+    #: 聚合函数内部的 ORDER BY（如 STRING_AGG(s, ',' ORDER BY v)）。
+    order_by: tuple["OrderItem", ...] = ()
 
     def render(self) -> str:
         inner = ", ".join(a.render() for a in self.args)
+        if self.order_by:
+            inner = (
+                f"{inner} ORDER BY "
+                + ", ".join(o.expr.render() for o in self.order_by)
+            )
         if self.ignore_nulls is not None:
             option = "IGNORE NULLS" if self.ignore_nulls else "RESPECT NULLS"
             inner = f"{inner} {option}" if inner else option

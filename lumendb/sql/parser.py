@@ -2463,6 +2463,13 @@ class Parser:
                 else:
                     while self._match_punct("comma"):
                         args.append(self._parse_expr())
+        order_by: list = []
+        if self._match_kw("ORDER"):
+            if not self._match_kw("BY"):
+                raise self._error("ORDER 之后期望 BY")
+            order_by.append(self._parse_order_item())
+            while self._match_punct("comma"):
+                order_by.append(self._parse_order_item())
         ignore_nulls: Optional[bool] = None
         if self._match_word("IGNORE"):
             if not self._match_word("NULLS"):
@@ -2488,6 +2495,7 @@ class Parser:
             over=over,
             filter=filter_expr,
             ignore_nulls=ignore_nulls,
+            order_by=tuple(order_by),
         )
 
     def _parse_window_spec(self) -> "WindowSpec":

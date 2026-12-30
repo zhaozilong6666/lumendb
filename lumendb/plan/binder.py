@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from functools import cmp_to_key
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Iterator, Optional
@@ -119,7 +120,9 @@ STAT_AGGREGATES = frozenset({
     "CORR", "APPROX_QUANTILE",
 })
 
-AGGREGATE_FUNCTIONS = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"}) | STAT_AGGREGATES
+AGGREGATE_FUNCTIONS = frozenset(
+    {"COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "GROUP_CONCAT", "LIST", "ARRAY_AGG"}
+) | STAT_AGGREGATES
 
 #: 不看参数的窗口函数：行号与排名（含分布排名）。
 WINDOW_RANKING = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST"})
@@ -388,6 +391,8 @@ class AggSpec:
     result_type: TypeSpec
     extra: Optional[Callable[[EvalContext], Any]] = None
     filter: Optional[Callable[[EvalContext], Any]] = None
+    #: 聚合内部 ORDER BY：(求值函数, 是否降序, 是否 NULLS FIRST)。
+    order_fns: tuple[tuple[Callable[[EvalContext], Any], bool, Optional[bool]], ...] = ()
 
 
 class _Accumulator:
@@ -395,6 +400,7 @@ class _Accumulator:
         "spec", "count", "total", "best", "seen",
         "mean", "m2", "values", "fraction",
         "mean_y", "m2y", "cxy",
+        "ordered",
     )
 
     def __init__(self, spec: AggSpec) -> None:
@@ -410,16 +416,52 @@ class _Accumulator:
         self.mean_y = 0.0
         self.m2y = 0.0
         self.cxy = 0.0
+        self.ordered: list[tuple[tuple, tuple]] = []
 
     def update(self, ctx: EvalContext) -> None:
         if self.spec.filter is not None and not self.spec.filter(ctx):
             return
+        if self.spec.order_fns:
+            # 有序聚合：先攒 (排序键, 原始行)，结果时排序后回放累加逻辑。
+            key = tuple(
+                _agg_sort_key(fn(ctx), descending, nulls_first)
+                for fn, descending, nulls_first in self.spec.order_fns
+            )
+            self.ordered.append((key, ctx.row))
+            return
+        self._update_value(ctx)
+
+    def _update_value(self, ctx: EvalContext) -> None:
         kind = self.spec.kind
         if kind == "COUNT" and self.spec.arg is None:
             self.count += 1
             return
+        if kind in ("LIST", "ARRAY_AGG"):
+            raw = self.spec.arg(ctx)
+            if self.spec.distinct:
+                if raw in self.seen:
+                    return
+                self.seen.add(raw)
+            self.values.append(raw)
+            return
         value = self.spec.arg(ctx)
         if value is None:
+            return
+        if kind in ("STRING_AGG", "GROUP_CONCAT"):
+            if self.spec.distinct:
+                if value in self.seen:
+                    return
+                self.seen.add(value)
+            delim = self.spec.extra(ctx) if self.spec.extra is not None else ","
+            if delim is None:
+                self.fraction = None  # NULL 分隔符使整个聚合返回 NULL
+                self.count = -1
+                return
+            if self.count < 0:
+                return
+            text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+            self.total = text if self.total is None else f"{self.total}{delim}{text}"
+            self.count += 1
             return
         if self.spec.distinct:
             # MIN/MAX 对重复值不敏感，但仍然去重一次也无害；主要收益在
@@ -470,6 +512,24 @@ class _Accumulator:
 
     def result(self) -> Any:
         kind = self.spec.kind
+        if self.spec.order_fns:
+            order_fns = self.spec.order_fns
+
+            def _cmp(a, b, order_fns=order_fns):
+                for i, (_, descending, _) in enumerate(order_fns):
+                    ka, kb = a[0][i], b[0][i]
+                    if ka < kb:
+                        return 1 if descending else -1
+                    if ka > kb:
+                        return -1 if descending else 1
+                return 0
+
+            for _, row in sorted(self.ordered, key=cmp_to_key(_cmp)):
+                self._update_value(EvalContext(row))
+        if kind in ("LIST", "ARRAY_AGG"):
+            return list(self.values) if self.values else None
+        if kind in ("STRING_AGG", "GROUP_CONCAT"):
+            return None if self.count <= 0 else self.total
         if kind == "COUNT":
             return self.count
         if kind == "SUM":
@@ -514,6 +574,16 @@ class _Accumulator:
                 return ordered[lo]
             return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
         raise NotSupportedError(f"未知聚合函数 {kind}")
+
+
+def _agg_sort_key(value: Any, descending: bool, nulls_first: Optional[bool]):
+    """聚合内部 ORDER BY 的排序键：DuckDB 默认两向均 NULLS LAST。"""
+    if nulls_first is None:
+        nulls_first = False
+    null_rank = 1 if nulls_first == descending else 0
+    if value is None:
+        return (null_rank, None)
+    return (1 - null_rank, value)
 
 
 class AggregateAccumulatorGroup:
@@ -969,6 +1039,8 @@ class Binder:
         name = expr.name.upper()
         if expr.filter is not None and name not in AGGREGATE_FUNCTIONS:
             raise NotSupportedError("FILTER 子句只能用于聚合函数")
+        if expr.order_by and name not in AGGREGATE_FUNCTIONS:
+            raise NotSupportedError("ORDER BY 只能出现在聚合函数内部")
         if expr.over is not None:
             if not self._window_allowed:
                 raise NotSupportedError(
@@ -1241,8 +1313,34 @@ class Binder:
                     "FILTER 条件需要布尔表达式",
                     detail=f"实际类型 {filter_type.sql}",
                 )
+        order_fns = []
+        if expr.order_by:
+            with self._windows_disallowed():
+                for item in expr.order_by:
+                    fn, _ = self.compile(item.expr, schema, allow_agg=False)
+                    order_fns.append((fn, item.descending, item.nulls_first))
         if kind == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], Star):
-            return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT), filter=filter_fn)
+            return AggSpec(kind, None, expr.distinct, TypeSpec(DataType.BIGINT), filter=filter_fn,
+                           order_fns=tuple(order_fns))
+        if kind in ("STRING_AGG", "GROUP_CONCAT"):
+            if len(expr.args) != 2:
+                raise TypeMismatchError(f"{kind} 需要 2 个参数：STRING_AGG(expr, delimiter)")
+            with self._windows_disallowed():
+                arg_fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+                delim_fn, _ = self.compile(expr.args[1], schema, allow_agg=False)
+            return AggSpec(
+                kind, arg_fn, expr.distinct, TypeSpec(DataType.TEXT),
+                extra=delim_fn, filter=filter_fn, order_fns=tuple(order_fns),
+            )
+        if kind in ("LIST", "ARRAY_AGG"):
+            if len(expr.args) != 1:
+                raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
+            with self._windows_disallowed():
+                arg_fn, _ = self.compile(expr.args[0], schema, allow_agg=False)
+            return AggSpec(
+                kind, arg_fn, expr.distinct, TypeSpec(DataType.TEXT),
+                filter=filter_fn, order_fns=tuple(order_fns),
+            )
         if kind in STAT_AGGREGATES:
             nargs = 2 if kind in (
                 "PERCENTILE_CONT", "PERCENTILE_DISC", "CORR", "APPROX_QUANTILE"
@@ -1291,7 +1389,8 @@ class Binder:
                     return p
                 extra = _check_fraction
             return AggSpec(
-                kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra, filter=filter_fn
+                kind, arg_fn, expr.distinct, TypeSpec(DataType.FLOAT), extra, filter=filter_fn,
+                order_fns=tuple(order_fns),
             )
         if len(expr.args) != 1:
             raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
@@ -1319,7 +1418,8 @@ class Binder:
             "MIN": arg_type,
             "MAX": arg_type,
         }[kind]
-        return AggSpec(kind, arg_fn, expr.distinct, result, filter=filter_fn)
+        return AggSpec(kind, arg_fn, expr.distinct, result, filter=filter_fn,
+                       order_fns=tuple(order_fns))
 
     def _cast(self, expr: Cast, schema, allow_agg):
         fn, _ = self.compile(expr.operand, schema, allow_agg=allow_agg)

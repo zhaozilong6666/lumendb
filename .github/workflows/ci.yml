@@ -161,6 +161,7 @@ jobs:
             tests/unit/test_fk_oracle.py \
             tests/unit/test_frame_exclude_oracle.py \
             tests/unit/test_ignore_nulls_oracle.py \
+            tests/unit/test_ordered_aggregate_oracle.py \
             -q 2>&1 | tee oracles.log
 
       - name: Annotate oracle failures
