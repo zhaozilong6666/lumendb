@@ -150,6 +150,7 @@ from ..plan.nodes import (
     Join,
     Limit,
     LateralJoin,
+    AsofJoin,
     GenerateSeries,
     PlanNode,
     Project,
@@ -866,6 +867,41 @@ class Executor:
                         matched = True
                         yield combined
                 if not matched and node.kind == "LEFT":
+                    yield left_row + (None,) * width
+            return
+        if isinstance(node, AsofJoin):
+            assert (
+                node.left is not None
+                and node.right is not None
+                and node.left_key_fn is not None
+                and node.right_key_fn is not None
+            )
+            right_rows = list(self._execute(node.right, txn))
+            width = len(node.right.columns)
+            want_max = node.cmp_op in (">=", ">")
+            for left_row in self._execute(node.left, txn):
+                best = None
+                best_key = None
+                for right_row in right_rows:
+                    ctx = EvalContext(left_row + right_row)
+                    if any(not _truthy(fn(ctx)) for fn in node.eq_fns):
+                        continue
+                    lk, rk = node.left_key_fn(ctx), node.right_key_fn(ctx)
+                    if lk is None or rk is None:
+                        continue
+                    if node.cmp_op == ">=" and not lk >= rk:
+                        continue
+                    if node.cmp_op == ">" and not lk > rk:
+                        continue
+                    if node.cmp_op == "<=" and not lk <= rk:
+                        continue
+                    if node.cmp_op == "<" and not lk < rk:
+                        continue
+                    if best is None or (rk > best_key if want_max else rk < best_key):
+                        best, best_key = right_row, rk
+                if best is not None:
+                    yield left_row + best
+                elif node.kind == "ASOF LEFT":
                     yield left_row + (None,) * width
             return
         if isinstance(node, Aggregate):

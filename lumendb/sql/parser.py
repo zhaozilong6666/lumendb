@@ -2407,6 +2407,13 @@ class Parser:
             elif self._match_kw("ANTI"):
                 self._expect_kw("JOIN")
                 kind = "ANTI"
+            elif self._match_kw("ASOF"):
+                if self._match_kw("LEFT"):
+                    self._match_kw("OUTER")
+                    kind = "ASOF LEFT"
+                else:
+                    kind = "ASOF"
+                self._expect_kw("JOIN")
             if kind is None and not natural:
                 return ref
             if natural and cross:

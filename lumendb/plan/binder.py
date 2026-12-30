@@ -114,6 +114,7 @@ from .nodes import (
     Join,
     Limit,
     LateralJoin,
+    AsofJoin,
     OutputColumn,
     PlanNode,
     Project,
@@ -4946,6 +4947,43 @@ class Binder:
             merged = schema.concat(right_schema)
             merged_on = merged
             on_ast = join.on
+            if join.kind in ("ASOF", "ASOF LEFT"):
+                def _flatten_and(e):
+                    if isinstance(e, BinaryOp) and e.op == "AND":
+                        return _flatten_and(e.left) + _flatten_and(e.right)
+                    return [e]
+
+                ineq = None
+                eqs = []
+                for cond in _flatten_and(on_ast) if on_ast is not None else []:
+                    if isinstance(cond, BinaryOp) and cond.op in (">=", "<=", ">", "<"):
+                        if ineq is not None:
+                            raise BinderError("ASOF JOIN 的 ON 只能包含一个不等式条件")
+                        ineq = cond
+                    else:
+                        eqs.append(cond)
+                if ineq is None:
+                    raise BinderError("ASOF JOIN 的 ON 必须包含 >= / <= / > / < 条件")
+                left_fn, _ = self.compile(ineq.left, merged, allow_agg=False)
+                right_fn, _ = self.compile(ineq.right, merged, allow_agg=False)
+                eq_fns = tuple(
+                    self.compile(e, merged, allow_agg=False)[0] for e in eqs
+                )
+                node = AsofJoin(
+                    left=node,
+                    right=right_node,
+                    kind=join.kind,
+                    left_key_fn=left_fn,
+                    right_key_fn=right_fn,
+                    cmp_op=ineq.op,
+                    eq_fns=eq_fns,
+                    columns=[OutputColumn(c.name, c.type) for c in merged.columns],
+                    estimated=join_estimate(
+                        self._node_estimate(node), self._node_estimate(right_node)
+                    ),
+                )
+                schema = merged
+                continue
             coalesce_cols: list[tuple[int, int, str]] = []
             if join.using_cols is not None or join.natural:
                 left_names = {c.name: i for i, c in enumerate(schema.columns)}

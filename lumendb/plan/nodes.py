@@ -403,6 +403,25 @@ class LateralJoin(PlanNode):
 
 
 @dataclass
+class AsofJoin(PlanNode):
+    """ASOF JOIN：按 ON 中的单个不等式取右表最近匹配行。"""
+
+    left: Optional[PlanNode] = None
+    right: Optional[PlanNode] = None
+    kind: str = "ASOF"
+    left_key_fn: Optional[EvalFn] = None
+    right_key_fn: Optional[EvalFn] = None
+    cmp_op: str = ">="
+    eq_fns: tuple = ()
+
+    def children(self):
+        return [n for n in (self.left, self.right) if n is not None]
+
+    def describe(self) -> str:
+        return f"{self.kind} Join"
+
+
+@dataclass
 class Filter(PlanNode):
     child: Optional[PlanNode] = None
     predicate: Optional[EvalFn] = None
