@@ -23,6 +23,8 @@ QUERIES = [
     "SELECT struct_extract({'a': 1}, 'a')",
     "SELECT {'x': [1, 2]}['x'][2]",
     "SELECT {'a': 1 + 2}['a']",
+    "SELECT ROW(1, 2)",
+    "SELECT ROW(1, 'a', NULL)",
 ]
 
 

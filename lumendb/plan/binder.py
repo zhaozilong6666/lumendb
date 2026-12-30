@@ -6107,6 +6107,13 @@ def _constant_or_null(args):
     return _call, val_type
 
 
+def _row(args):
+    fns = [fn for fn, _ in args]
+    return (lambda ctx: tuple(fn(ctx) for fn in fns)), TypeSpec(
+        DataType.TEXT, element=TypeSpec(DataType.ANY)
+    )
+
+
 def _map(args):
     if len(args) != 2:
         _scalar_error("MAP", len(args), 2)
@@ -7540,6 +7547,7 @@ _SCALAR_FUNCTIONS.update({
     "LIST_UNIQUE": _list_distinct,
     "ARRAY_VALUE": _array_value,
     "MAP": _map,
+    "ROW": _row,
     "STRUCT_EXTRACT": _struct_extract,
     "MAP_KEYS": _map_keys,
     "MAP_VALUES": _map_values,
