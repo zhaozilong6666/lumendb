@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import dataclasses
+import base64
 import hashlib
 import math
 import re
+import urllib.parse
 from functools import cmp_to_key
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -5861,6 +5863,139 @@ def _concat(args):
     return _call, _TEXT_TYPE
 
 
+def _concat_ws(args):
+    if len(args) < 2:
+        raise TypeMismatchError("CONCAT_WS 至少需要 2 个参数")
+    sep_fn, _ = args[0]
+    fns = [fn for fn, _ in args[1:]]
+
+    def _call(ctx):
+        sep = sep_fn(ctx)
+        if sep is None:
+            return None
+        sep = _text_arg(sep, "CONCAT_WS")
+        return sep.join(str(v) for fn in fns if (v := fn(ctx)) is not None)
+
+    return _call, _TEXT_TYPE
+
+
+def _scalar_generate_series(args):
+    if len(args) not in (1, 2, 3):
+        _scalar_error("GENERATE_SERIES", len(args), "1 至 3")
+    if len(args) == 1:
+        start_fn = lambda ctx: 0
+        end_fn = args[0][0]
+        step_fn = None
+    else:
+        start_fn, _ = args[0]
+        end_fn, _ = args[1]
+        step_fn = args[2][0] if len(args) == 3 else None
+
+    def _call(ctx):
+        start, end = start_fn(ctx), end_fn(ctx)
+        step = step_fn(ctx) if step_fn is not None else 1
+        if start is None or end is None or step is None:
+            return None
+        if any(isinstance(x, bool) or not isinstance(x, int) for x in (start, end, step)):
+            raise BinderError("GENERATE_SERIES 的参数必须是整数")
+        if step == 0:
+            return []
+        stop = end + 1 if step > 0 else end - 1
+        return list(range(start, stop, step))
+
+    return _call, TypeSpec(DataType.TEXT, element=_INT_TYPE)
+
+
+def _translate(args):
+    if len(args) != 3:
+        _scalar_error("TRANSLATE", len(args), 3)
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        s, src, dst = (fn(ctx) for fn in fns)
+        if s is None or src is None or dst is None:
+            return None
+        mapping = {c: dst[i] if i < len(dst) else "" for i, c in enumerate(src)}
+        return "".join(mapping.get(c, c) for c in s)
+
+    return _call, _TEXT_TYPE
+
+
+def _constant_or_null(args):
+    if len(args) != 2:
+        _scalar_error("CONSTANT_OR_NULL", len(args), 2)
+    (val_fn, val_type), (cond_fn, _) = args
+
+    def _call(ctx):
+        cond = cond_fn(ctx)
+        return None if cond is None else val_fn(ctx)
+
+    return _call, val_type
+
+
+def _array_value(args):
+    fns = [fn for fn, _ in args]
+    return (lambda ctx: tuple(fn(ctx) for fn in fns)), TypeSpec(
+        DataType.TEXT, element=_combine_types([t for _, t in args])
+    )
+
+
+def _typeof(args):
+    if len(args) != 1:
+        _scalar_error("TYPEOF", len(args), 1)
+    val_fn, _ = args[0]
+
+    def _call(ctx):
+        v = val_fn(ctx)
+        if v is None:
+            return "SQLNULL"
+        if isinstance(v, bool):
+            return "BOOLEAN"
+        if isinstance(v, int):
+            return "INTEGER"
+        if isinstance(v, float):
+            return "DOUBLE"
+        if isinstance(v, (list, tuple)):
+            return "INTEGER[]"
+        return "VARCHAR"
+
+    return _call, _TEXT_TYPE
+
+
+def _array_reverse_sort(args):
+    if len(args) not in (1, 2):
+        _scalar_error("ARRAY_REVERSE_SORT", len(args), "1 或 2")
+    seq_fn, _ = args[0]
+
+    def _call(ctx):
+        seq = seq_fn(ctx)
+        if seq is None:
+            return None
+        seq = _require_list(seq, "ARRAY_REVERSE_SORT")
+        return sorted(
+            seq,
+            key=lambda v: (v is None, v if v is not None else 0),
+            reverse=True,
+        )
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.TEXT))
+
+
+def _list_zip(args):
+    if len(args) < 2:
+        _scalar_error("LIST_ZIP", len(args), "至少 2")
+    fns = [fn for fn, _ in args]
+
+    def _call(ctx):
+        seqs = [fn(ctx) for fn in fns]
+        if any(seq is None for seq in seqs):
+            return None
+        seqs = [_require_list(seq, "LIST_ZIP") for seq in seqs]
+        return [tuple(row) for row in zip(*seqs)]
+
+    return _call, TypeSpec(DataType.TEXT, element=TypeSpec(DataType.TEXT))
+
+
 def _nullif(args):
     if len(args) != 2:
         raise TypeMismatchError("NULLIF 需要 2 个参数")
@@ -6425,6 +6560,8 @@ _SCALAR_FUNCTIONS.update({
     "REPLACE": _replace,
     "TRIM": _trim,
     "CONCAT": _concat,
+    "CONCAT_WS": _concat_ws,
+    "GENERATE_SERIES": _scalar_generate_series,
     "NULLIF": _nullif,
     "GREATEST": _extremum("GREATEST", max),
     "LEAST": _extremum("LEAST", min),
@@ -6660,11 +6797,56 @@ _SCALAR_FUNCTIONS.update({
     "INSTR": _instr,
     "MD5": _hash("MD5", "md5"),
     "SHA256": _hash("SHA256", "sha256"),
+    "SHA1": _hash("SHA1", "sha1"),
     "LIST_SUM": _list_agg_shortcut("LIST_SUM", sum),
     "LIST_AVG": _list_agg_shortcut("LIST_AVG", lambda v: sum(v) / len(v), _FLOAT_TYPE),
     "LIST_MIN": _list_agg_shortcut("LIST_MIN", min),
     "LIST_MAX": _list_agg_shortcut("LIST_MAX", max),
     "IFNULL": _ifnull,
+    "ARRAY_CAT": _list_concat,
+    "ARRAY_CONCAT": _list_concat,
+    "LIST_CAT": _list_concat,
+    "ARRAY_CONTAINS": _list_contains,
+    "ARRAY_HAS": _list_contains,
+    "LIST_HAS": _list_contains,
+    "ARRAY_EXTRACT": _list_extract,
+    "LIST_ELEMENT": _list_extract,
+    "ARRAY_POSITION": _list_position,
+    "LIST_INDEXOF": _list_position,
+    "ARRAY_REVERSE": _list_reverse,
+    "ARRAY_SORT": _list_sort,
+    "ARRAY_REVERSE_SORT": _array_reverse_sort,
+    "ARRAY_UNIQUE": _list_distinct,
+    "LIST_UNIQUE": _list_distinct,
+    "ARRAY_VALUE": _array_value,
+    "TYPEOF": _typeof,
+    "LIST_PACK": _list_value,
+    "STR_SPLIT": lambda args: _regex_split(args, literal=True),
+    "SPLIT": lambda args: _regex_split(args, literal=True),
+    "STRING_TO_ARRAY": lambda args: _regex_split(args, literal=True),
+    "STR_SPLIT_REGEX": _string_split_regex,
+    "CHAR_LENGTH": _one_arg("CHAR_LENGTH", lambda v: len(str(v)), _INT_TYPE, require_str=True),
+    "CHARACTER_LENGTH": _one_arg("CHARACTER_LENGTH", lambda v: len(str(v)), _INT_TYPE, require_str=True),
+    "POW": _numeric("POW", lambda a, b: float(a ** b), _FLOAT_TYPE, nargs=2),
+    "ASCII": _one_arg("ASCII", lambda v: ord(v[0]) if v else None, _INT_TYPE, require_str=True),
+    "CHR": _one_arg("CHR", chr, _TEXT_TYPE),
+    "TRANSLATE": _translate,
+    "REGEXP_ESCAPE": _one_arg(
+        "REGEXP_ESCAPE", lambda v: re.sub(r"([.\\+*?\[\]^$(){}|])", r"\\\1", v), _TEXT_TYPE
+    ),
+    "PI": lambda args: (lambda ctx: math.pi, _FLOAT_TYPE) if not args else _scalar_error("PI", len(args), 0),
+    "DEGREES": _one_arg("DEGREES", math.degrees, _FLOAT_TYPE, require_num=True),
+    "RADIANS": _one_arg("RADIANS", math.radians, _FLOAT_TYPE, require_num=True),
+    "SIGNBIT": _one_arg("SIGNBIT", lambda v: math.copysign(1.0, float(v)) < 0, TypeSpec(DataType.BOOLEAN), require_num=True),
+    "BIT_LENGTH": _one_arg("BIT_LENGTH", lambda v: len(v.encode("utf-8")) * 8, _INT_TYPE, require_str=True),
+    "TO_BASE64": _one_arg("TO_BASE64", lambda v: base64.b64encode(v.encode("utf-8")).decode(), _TEXT_TYPE, require_str=True),
+    "BASE64": _one_arg("BASE64", lambda v: base64.b64encode(v.encode("utf-8")).decode(), _TEXT_TYPE, require_str=True),
+    "TO_HEX": _one_arg("TO_HEX", lambda v: v.encode("utf-8").hex(), _TEXT_TYPE, require_str=True),
+    "HEX": _one_arg("HEX", lambda v: v.encode("utf-8").hex(), _TEXT_TYPE, require_str=True),
+    "URL_ENCODE": _one_arg("URL_ENCODE", lambda v: urllib.parse.quote(v, safe=""), _TEXT_TYPE, require_str=True),
+    "CONSTANT_OR_NULL": _constant_or_null,
+    "LIST_ZIP": _list_zip,
+    "ARRAY_ZIP": _list_zip,
 })
 
 
