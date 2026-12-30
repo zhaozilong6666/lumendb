@@ -1135,6 +1135,7 @@ def test_watchdog_restart_baselines_missing_heartbeat(tmp_path):
 
         node.stop_election_watchdog()
         node.on_leader_lost = lambda: fired.append("restart")
+        node.election_timeout = 0.6
         node.start_election_watchdog()
         node.heartbeat(0, "leader", 0, commit_lsn=0)
         time.sleep(0.12)

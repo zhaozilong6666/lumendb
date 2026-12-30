@@ -1521,6 +1521,29 @@ class Binder:
             value = fn(ctx)
             if value is None:
                 return None
+            if target.element is not None:
+                if not isinstance(value, (list, tuple)):
+                    if expr.try_cast:
+                        return None
+                    raise TypeMismatchError(f"无法把 {value!r} 转换成 {target.sql}")
+                elem = target.element
+                out = []
+                for item in value:
+                    if item is None:
+                        out.append(None)
+                        continue
+                    try:
+                        if elem.kind in (DataType.TEXT, DataType.VARCHAR) and not isinstance(item, str):
+                            out.append("true" if item is True else "false" if item is False else str(item))
+                        else:
+                            out.append(elem.coerce(item))
+                    except (ValueError, TypeMismatchError) as exc:
+                        if expr.try_cast:
+                            return None
+                        raise TypeMismatchError(
+                            f"无法把 {item!r} 转换成 {elem.sql}", detail=str(exc)
+                        ) from exc
+                return out
             if target.kind in (DataType.TEXT, DataType.VARCHAR) and not isinstance(value, str):
                 # 显式 CAST 允许数值/布尔转文本；coerce 只接收字符串。
                 value = ("true" if value else "false") if isinstance(value, bool) else str(value)
@@ -2413,6 +2436,12 @@ class Binder:
                 excluded = {name.lower() for name in item.expr.exclude}
                 renamed = {old: new for old, new in item.expr.rename}
                 replaced = {name: expr for expr, name in item.expr.replace}
+                available = {out_schema.columns[i].name.lower() for i in indices}
+                for name in item.expr.exclude:
+                    if name.lower() not in available:
+                        raise BinderError(
+                            f"Column {name} in EXCLUDE list not found in FROM clause"
+                        )
                 for index in indices:
                     col = out_schema.columns[index]
                     key = col.name.lower()
@@ -4539,7 +4568,7 @@ class Binder:
             plan, cols = binder.bind_select(ref.query)
         self.source_dependencies.update(binder.source_dependencies)
         self.column_dependencies.update(binder.column_dependencies)
-        effective = (ref.alias or ref.name).lower()
+        effective = (ref.alias or ref.name or "").lower()
         schema = Schema(
             [
                 SchemaColumn(effective, col.name, col.type)
@@ -6015,6 +6044,27 @@ def _nullif(args):
     return _call, result_type
 
 
+def _if(args):
+    if len(args) != 3:
+        _scalar_error("IF", len(args), 3)
+    cond_fn, cond_type = args[0]
+    if cond_type.kind != DataType.BOOLEAN and not cond_type.unknown:
+        if cond_type.kind in (DataType.INT, DataType.BIGINT):
+            test = lambda ctx: _int_arg(cond_fn(ctx), "IF") != 0
+        else:
+            raise TypeMismatchError("IF 的条件必须是布尔值")
+    else:
+        test = _bool_test(cond_fn)
+    true_fn, true_type = args[1]
+    false_fn, false_type = args[2]
+    result_type = _merge_branch_types(true_type, false_type) or TypeSpec(DataType.TEXT)
+
+    def _call(ctx):
+        return true_fn(ctx) if test(ctx) else false_fn(ctx)
+
+    return _call, result_type
+
+
 def _extremum(name: str, pick):
     def build(args):
         if len(args) < 2:
@@ -6563,6 +6613,7 @@ _SCALAR_FUNCTIONS.update({
     "CONCAT_WS": _concat_ws,
     "GENERATE_SERIES": _scalar_generate_series,
     "NULLIF": _nullif,
+    "IF": _if,
     "GREATEST": _extremum("GREATEST", max),
     "LEAST": _extremum("LEAST", min),
     "LENGTH": lambda args: _list_length(args) if len(args) == 1 else _scalar_error(

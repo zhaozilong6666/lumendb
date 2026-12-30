@@ -1253,9 +1253,15 @@ class Parser:
             length = num
         if data_type == DataType.VARCHAR and length is None:
             if allow_bare_varchar:
-                return TypeSpec(DataType.TEXT)
-            raise self._error("VARCHAR 需要指定长度，例如 VARCHAR(64)")
-        return TypeSpec(data_type, length)
+                base = TypeSpec(DataType.TEXT)
+            else:
+                raise self._error("VARCHAR 需要指定长度，例如 VARCHAR(64)")
+        else:
+            base = TypeSpec(data_type, length)
+        if self._match_punct("lbracket"):
+            self._expect_punct("rbracket", "]")
+            return TypeSpec(DataType.TEXT, element=base)
+        return base
 
     def _parse_create_index(self, unique: bool = False) -> CreateIndex:
         if_not_exists = False
@@ -2440,26 +2446,34 @@ class Parser:
 
     def _parse_primary(self):
         expr = self._parse_primary_atom()
-        while self._cur.is_punct("lbracket"):
-            self._advance()
-            low = None
-            high = None
-            is_slice = False
-            if not self._cur.is_punct("colon"):
-                low = self._parse_expr()
-            if self._match_punct("colon"):
-                is_slice = True
-                if not self._cur.is_punct("rbracket"):
-                    high = self._parse_expr()
-            self._expect_punct("rbracket", "]")
-            expr = Slice(expr, low, high) if is_slice else Subscript(expr, low)
+        while True:
+            if self._cur.is_punct("lbracket"):
+                self._advance()
+                low = None
+                high = None
+                is_slice = False
+                if not self._cur.is_punct("colon"):
+                    low = self._parse_expr()
+                if self._match_punct("colon"):
+                    is_slice = True
+                    if not self._cur.is_punct("rbracket"):
+                        high = self._parse_expr()
+                self._expect_punct("rbracket", "]")
+                expr = Slice(expr, low, high) if is_slice else Subscript(expr, low)
+            elif self._cur.is_punct("colon") and self._peek_punct("colon"):
+                self._advance()
+                self._advance()
+                target = self._parse_type(allow_bare_varchar=True)
+                expr = Cast(expr, target, try_cast=False)
+            else:
+                break
         return expr
 
     def _parse_primary_atom(self):
         tok = self._cur
 
-        # LEFT 是 JOIN 关键字，但在函数调用位置它是字符串函数。
-        if tok.value.upper() == "LEFT" and self._peek_punct("lparen"):
+        # LEFT 是 JOIN 关键字、IF 是条件关键字；函数调用位置仍按内建函数解析。
+        if tok.value.upper() in ("LEFT", "IF") and self._peek_punct("lparen"):
             name = self._advance().value
             return self._parse_function_call(name)
 
