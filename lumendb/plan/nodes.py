@@ -368,6 +368,22 @@ class UnnestSource(PlanNode):
 
 
 @dataclass
+class GenerateSeries(PlanNode):
+    """FROM GENERATE_SERIES：对 child 每行求值整数区间并逐值展开成多行。"""
+
+    child: Optional[PlanNode] = None
+    start_fn: Optional[Callable[[EvalContext], Any]] = None
+    end_fn: Optional[Callable[[EvalContext], Any]] = None
+    step_fn: Optional[Callable[[EvalContext], Any]] = None
+
+    def children(self):
+        return [self.child] if self.child else []
+
+    def describe(self) -> str:
+        return "GenerateSeries"
+
+
+@dataclass
 class LateralJoin(PlanNode):
     """逐左行重算右侧计划的 LATERAL 连接（支持 INNER/LEFT）。"""
 

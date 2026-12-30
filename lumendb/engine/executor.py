@@ -145,6 +145,7 @@ from ..plan.nodes import (
     Join,
     Limit,
     LateralJoin,
+    GenerateSeries,
     PlanNode,
     Project,
     RecursiveCte,
@@ -885,6 +886,34 @@ class Executor:
                     raise NotSupportedError(
                         "FROM UNNEST 的参数必须是列表或数组"
                     )
+            return
+        if isinstance(node, GenerateSeries):
+            assert (
+                node.child is not None
+                and node.start_fn is not None
+                and node.end_fn is not None
+            )
+            for row in self._execute(node.child, txn):
+                ctx = EvalContext(row, parent=_CURRENT_OUTER.get())
+                start, end = node.start_fn(ctx), node.end_fn(ctx)
+                step = (
+                    node.step_fn(ctx)
+                    if node.step_fn is not None
+                    else 1
+                )
+                if start is None or end is None or step is None:
+                    continue
+                if any(
+                    isinstance(x, bool) or not isinstance(x, int)
+                    for x in (start, end, step)
+                ):
+                    raise BinderError("GENERATE_SERIES 的参数必须是整数")
+                if step == 0:
+                    raise BinderError("GENERATE_SERIES 的步长不能为 0")
+                value = start
+                while (value <= end) if step > 0 else (value >= end):
+                    yield row + (value,)
+                    value += step
             return
         if isinstance(node, Distinct):
             assert node.child is not None

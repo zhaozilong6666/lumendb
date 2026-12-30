@@ -67,6 +67,7 @@ from ..sql.ast import (
     Select,
     SelectItem,
     TableRef,
+    ValuesQuery,
     render_expr,
     UnaryOp,
 )
@@ -97,6 +98,7 @@ from .nodes import (
     Distinct,
     EvalContext,
     Filter,
+    GenerateSeries,
     IndexInLookup,
     IndexLookup,
     IndexRange,
@@ -2162,6 +2164,8 @@ class Binder:
         递归绑定）都有自己的表。进入时保存外层表、挂上本层解析好的表，
         退出时恢复——这样内层 WINDOW w 不会污染外层同名引用。
         """
+        if isinstance(select, ValuesQuery):
+            return self._bind_values(select.rows)
         saved = self._named_windows
         self._named_windows = self._resolve_named_windows(
             getattr(select, "windows", ())
@@ -2170,6 +2174,33 @@ class Binder:
             return self._bind_select_impl(select)
         finally:
             self._named_windows = saved
+
+    def _bind_values(self, rows) -> tuple[PlanNode, list[OutputColumn]]:
+        """绑定 VALUES 行构造：逐行编译表达式并合并每列类型。"""
+        if not rows:
+            return Values(rows=[], columns=[]), []
+        width = len(rows[0])
+        for row in rows:
+            if len(row) != width:
+                raise BinderError("VALUES 的每一行必须有相同数量的列")
+        compiled = [
+            [self.compile(item, Schema([]), allow_agg=False) for item in row]
+            for row in rows
+        ]
+        cols = [
+            OutputColumn(
+                f"col{i}",
+                _combine_types([row[i][1] for row in compiled]),
+            )
+            for i in range(width)
+        ]
+        values = Values(
+            rows=[
+                tuple(fn(EvalContext(())) for fn, _ in row) for row in compiled
+            ],
+            columns=cols,
+        )
+        return values, cols
 
     def _resolve_named_windows(self, windows) -> dict[str, Any]:
         """把 SELECT 的 ``WINDOW w AS (...)`` 列表建成 name -> spec 表。
@@ -3974,6 +4005,7 @@ class Binder:
                 if i > 0
                 and (
                     getattr(r, "unnest_expr", None) is not None
+                    or getattr(r, "generate_series", None) is not None
                     or getattr(r, "lateral", False)
                 )
             ),
@@ -3988,6 +4020,10 @@ class Binder:
             for ref in refs[first_dependent:]:
                 if getattr(ref, "unnest_expr", None) is not None:
                     node, schema = self._bind_correlated_unnest(node, schema, ref)
+                elif getattr(ref, "generate_series", None) is not None:
+                    node, schema = self._bind_correlated_generate_series(
+                        node, schema, ref
+                    )
                 elif getattr(ref, "lateral", False):
                     node, schema = self._bind_lateral(node, schema, ref)
                 else:
@@ -4012,6 +4048,7 @@ class Binder:
             and not any(
                 getattr(join.table, "lateral", False)
                 or getattr(join.table, "unnest_expr", None) is not None
+                or getattr(join.table, "generate_series", None) is not None
                 for join in refs[0].joins
             )
         ):
@@ -4305,6 +4342,8 @@ class Binder:
         """绑定一个 FROM 数据源；派生表复用 CteScan 执行其子计划。"""
         if getattr(ref, "unnest_expr", None) is not None:
             return self._bind_standalone_unnest(ref)
+        if getattr(ref, "generate_series", None) is not None:
+            return self._bind_standalone_generate_series(ref)
         if getattr(ref, "pivot", None) is not None:
             return self._bind_relation(self._rewrite_pivot(ref))
         if getattr(ref, "unpivot", None) is not None:
@@ -4605,10 +4644,98 @@ class Binder:
             [self.compile(item, schema, allow_agg=False)[1] for item in items]
         )
 
+    def _series_names(self, ref) -> tuple[str, str]:
+        effective = (ref.alias or "generate_series").lower()
+        col_name = (ref.column_aliases or [effective])[0].lower()
+        return effective, col_name
+
+    def _bind_standalone_generate_series(
+        self, ref, schema: Optional[Schema] = None
+    ) -> tuple[PlanNode, Schema]:
+        """``FROM GENERATE_SERIES(a, b[, s])``：单个空行作为 child 展开。"""
+        start, end, step = ref.generate_series
+        if schema is not None:
+            # 侧向 JOIN：左行由 LateralJoin 放进 _CURRENT_OUTER，编译成外层引用。
+            prev_outer = self.outer_schemas
+            self.outer_schemas = [schema] + list(prev_outer)
+            try:
+                start_fn, _ = self.compile(start, Schema([]), allow_agg=False)
+                end_fn, _ = self.compile(end, Schema([]), allow_agg=False)
+                step_fn, _ = (
+                    self.compile(step, Schema([]), allow_agg=False)
+                    if step
+                    else (None, None)
+                )
+            finally:
+                self.outer_schemas = prev_outer
+        else:
+            start_fn, _ = self.compile(start, Schema([]), allow_agg=False)
+            end_fn, _ = self.compile(end, Schema([]), allow_agg=False)
+            step_fn, _ = (
+                self.compile(step, Schema([]), allow_agg=False) if step else (None, None)
+            )
+        effective, col_name = self._series_names(ref)
+        child = Values(rows=[()], columns=[], estimated=unknown_estimate())
+        node = GenerateSeries(
+            child=child,
+            start_fn=start_fn,
+            end_fn=end_fn,
+            step_fn=step_fn,
+            columns=[OutputColumn(col_name, _INT_TYPE)],
+            estimated=unknown_estimate(),
+        )
+        return node, Schema([SchemaColumn(effective, col_name, _INT_TYPE)])
+
+    def _bind_correlated_generate_series(
+        self, child: PlanNode, schema: Schema, ref
+    ) -> tuple[PlanNode, Schema]:
+        """``FROM t, GENERATE_SERIES(1, t.id)``：按已累积左表 schema 逐行展开。"""
+        start, end, step = ref.generate_series
+        start_fn, _ = self.compile(start, schema, allow_agg=False)
+        end_fn, _ = self.compile(end, schema, allow_agg=False)
+        step_fn, _ = (
+            self.compile(step, schema, allow_agg=False) if step else (None, None)
+        )
+        effective, col_name = self._series_names(ref)
+        columns = [OutputColumn(c.name, c.type) for c in schema.columns] + [
+            OutputColumn(col_name, _INT_TYPE)
+        ]
+        node = GenerateSeries(
+            child=child,
+            start_fn=start_fn,
+            end_fn=end_fn,
+            step_fn=step_fn,
+            columns=columns,
+            estimated=self._node_estimate(child),
+        )
+        return node, schema.concat(
+            Schema([SchemaColumn(effective, col_name, _INT_TYPE)])
+        )
+
     def _bind_table_ref(self, ref) -> tuple[PlanNode, Schema]:
         node, schema = self._bind_relation(ref)
 
         for join in ref.joins:
+            if getattr(join.table, "generate_series", None) is not None:
+                right_node, right_schema = self._bind_standalone_generate_series(
+                    join.table, schema
+                )
+                merged = schema.concat(right_schema)
+                on_fn = None
+                if join.on is not None:
+                    on_fn, _ = self.compile(join.on, merged, allow_agg=False)
+                node = LateralJoin(
+                    left=node,
+                    right=right_node,
+                    kind=join.kind,
+                    on=on_fn,
+                    columns=[OutputColumn(c.name, c.type) for c in merged.columns],
+                    estimated=join_estimate(
+                        self._node_estimate(node), self._node_estimate(right_node)
+                    ),
+                )
+                schema = merged
+                continue
             if getattr(join.table, "unnest_expr", None) is not None:
                 node, schema = self._bind_correlated_unnest(node, schema, join.table)
                 continue

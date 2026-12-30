@@ -59,6 +59,7 @@ from .ast import (
     OrderItem,
     ParamRef,
     Query,
+    ValuesQuery,
     Reindex,
     ReleaseSavepoint,
     Rollback,
@@ -307,6 +308,8 @@ class Parser:
         kw = tok.keyword
         if kw == "SELECT":
             return Query(self._parse_query_expression())
+        if kw == "VALUES":
+            return Query(self._parse_values_query())
         if kw == "CREATE":
             return self._parse_create()
         if kw == "DROP":
@@ -1487,7 +1490,11 @@ class Parser:
         ``INTERSECT`` 的优先级高于 ``UNION`` / ``EXCEPT``；同一优先级内
         从左到右结合。尾部 ORDER BY / LIMIT 只作用于整个表达式。
         """
-        node = self._parse_intersect_chain()
+        node = (
+            self._parse_values_query()
+            if self._cur.is_keyword("VALUES")
+            else self._parse_intersect_chain()
+        )
         while True:
             tok = self._cur
             if not tok.is_keyword("UNION", "EXCEPT"):
@@ -1517,6 +1524,26 @@ class Parser:
         node.offset = offset
         node.with_ties = with_ties
         return node
+
+    def _parse_values_query(self) -> ValuesQuery:
+        """解析 ``VALUES (expr, ...), (...) [UNION ALL VALUES ...]``。"""
+        rows: list[list[Expr]] = []
+        while True:
+            self._expect_word("VALUES")
+            while True:
+                self._expect_punct("lparen", "(")
+                items = [self._parse_expr()]
+                while self._match_punct("comma"):
+                    items.append(self._parse_expr())
+                self._expect_punct("rparen", ")")
+                rows.append(items)
+                if not self._match_punct("comma"):
+                    break
+            if not (self._cur.is_keyword("UNION") and self._peek_word("ALL")):
+                break
+            self._advance()
+            self._expect_kw("ALL")
+        return ValuesQuery(rows=rows)
 
     def _parse_intersect_chain(self) -> Select | CompoundSelect:
         node = self._parse_select_core()
@@ -1810,7 +1837,10 @@ class Parser:
     ]:
         """解析一个 FROM 数据源：普通表、``(SELECT ...) AS alias`` 或 ``read_csv('path')``。"""
         if self._match_punct("lparen"):
-            if self._cur.is_keyword("WITH"):
+            is_values = self._cur.is_keyword("VALUES")
+            if is_values:
+                query = self._parse_values_query()
+            elif self._cur.is_keyword("WITH"):
                 query = self._parse_with()
                 if not isinstance(query, Query):
                     raise NotSupportedError(
@@ -1825,7 +1855,9 @@ class Parser:
             elif self._cur.kind == "ident" and not self._join_clause_ahead():
                 alias = self._advance().value
             if alias is None:
-                if not (
+                if is_values:
+                    alias = "values"
+                elif not (
                     self._cur.value.upper() in ("PIVOT", "UNPIVOT")
                     and self._peek_punct("lparen")
                 ):
@@ -1935,6 +1967,37 @@ class Parser:
         return TableRef(
             name="", alias=alias, column_aliases=col_aliases, unnest_expr=expr,
             ordinality=ordinality,
+        )
+
+    def _parse_generate_series_ref(self) -> Optional[TableRef]:
+        """解析 FROM GENERATE_SERIES(start, end[, step]) [AS] alias(col)。"""
+        if not (
+            self._cur.value.upper() == "GENERATE_SERIES"
+            and self._peek_punct("lparen")
+        ):
+            return None
+        self._advance()
+        self._expect_punct("lparen", "(")
+        args = [self._parse_expr()]
+        while self._match_punct("comma"):
+            args.append(self._parse_expr())
+        self._expect_punct("rparen", ")")
+        if len(args) not in (2, 3):
+            raise self._error("GENERATE_SERIES 需要 2 或 3 个参数")
+        alias = "generate_series"
+        if self._cur.is_keyword("AS"):
+            self._advance()
+            alias = self._parse_ident("GENERATE_SERIES 别名")
+        elif self._cur.kind == "ident" and not self._join_clause_ahead():
+            alias = self._advance().value
+        col_aliases = self._parse_column_aliases()
+        if col_aliases and len(col_aliases) != 1:
+            raise self._error("GENERATE_SERIES 只输出 1 列，列别名只能有 1 个")
+        return TableRef(
+            name="",
+            alias=alias,
+            column_aliases=col_aliases,
+            generate_series=(args[0], args[1], args[2] if len(args) == 3 else None),
         )
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
@@ -2073,7 +2136,7 @@ class Parser:
             )
 
     def _parse_table_ref(self) -> TableRef:
-        ref = self._parse_unnest_ref()
+        ref = self._parse_unnest_ref() or self._parse_generate_series_ref()
         lateral = False
         if ref is None and self._cur.value.upper() == "LATERAL" and self._peek_punct("lparen"):
             self._advance()
@@ -2125,7 +2188,7 @@ class Parser:
                 raise self._error("NATURAL 不能与 CROSS JOIN 连用")
             if kind is None:
                 kind = "INNER"
-            right = self._parse_unnest_ref()
+            right = self._parse_unnest_ref() or self._parse_generate_series_ref()
             right_lateral = False
             if right is None and self._cur.value.upper() == "LATERAL" and self._peek_punct("lparen"):
                 self._advance()

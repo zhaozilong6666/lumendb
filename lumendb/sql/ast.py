@@ -514,6 +514,8 @@ class TableRef:
     unpivot: Optional["UnpivotSpec"] = None
     #: ``UNNEST(<list_expr>) [AS] alias(col)``；None 表示普通数据源。
     unnest_expr: Optional[Expr] = None
+    #: ``GENERATE_SERIES(start, end[, step]) [AS] alias(col)``；None 表示普通数据源。
+    generate_series: Optional[tuple[Expr, Expr, Optional[Expr]]] = None
     #: ``LATERAL (SELECT ...)``：派生表可见同 FROM 中先前的数据源。
     lateral: bool = False
     #: ``UNNEST(...) WITH ORDINALITY``：追加 1-based 位置列。
@@ -902,6 +904,13 @@ class Query(Statement):
     select: Select
     ctes: list["Cte"] = field(default_factory=list)
     recursive: bool = False
+
+
+@dataclass
+class ValuesQuery(Statement):
+    """``VALUES (expr, ...), (...)`` 行构造，可作为顶层查询或 FROM 数据源。"""
+
+    rows: list[list[Expr]] = field(default_factory=list)
 
 
 @dataclass
