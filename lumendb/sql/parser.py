@@ -35,6 +35,7 @@ from .ast import (
     Summarize,
     MergeInto,
     MergeWhen,
+    Copy,
     TypedLiteral,
     IntervalLiteral,
     CheckSpec,
@@ -350,6 +351,8 @@ class Parser:
             return self._parse_delete()
         if kw == "MERGE":
             return self._parse_merge()
+        if kw == "COPY":
+            return self._parse_copy()
         if kw in ("BEGIN", "START"):
             self._advance()
             if kw == "START":
@@ -1465,6 +1468,52 @@ class Parser:
         if self._match_kw("DEFAULT"):
             return DefaultValue()
         return self._parse_expr()
+
+    def _parse_copy(self) -> Copy:
+        self._expect_kw("COPY")
+        table = self._parse_ident("表名")
+        if self._match_kw("TO"):
+            direction = "TO"
+        else:
+            self._expect_kw("FROM")
+            direction = "FROM"
+        if self._cur.kind != "string":
+            raise self._error("COPY 只接受字符串字面量路径")
+        path = self._advance().value
+        header, delimiter, quote = True, ",", '"'
+        if self._match_punct("lparen"):
+            while True:
+                if self._match_word("HEADER"):
+                    self._match_op("=")
+                    if self._match_kw("TRUE"):
+                        header = True
+                    elif self._match_kw("FALSE"):
+                        header = False
+                    else:
+                        header = True
+                elif self._match_word("DELIMITER"):
+                    self._match_op("=")
+                    if self._cur.kind != "string":
+                        raise self._error("DELIMITER 需要字符串字面量")
+                    delimiter = self._advance().value
+                elif self._match_word("QUOTE"):
+                    self._match_op("=")
+                    if self._cur.kind != "string":
+                        raise self._error("QUOTE 需要字符串字面量")
+                    quote = self._advance().value
+                else:
+                    raise self._error("COPY 选项只支持 HEADER / DELIMITER / QUOTE")
+                if not self._match_punct("comma"):
+                    break
+            self._expect_punct("rparen", ")")
+        return Copy(
+            direction=direction,
+            table=table,
+            path=path,
+            header=header,
+            delimiter=delimiter,
+            quote=quote,
+        )
 
     def _parse_merge(self) -> MergeInto:
         self._expect_kw("MERGE")

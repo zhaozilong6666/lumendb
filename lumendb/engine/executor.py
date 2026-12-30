@@ -70,6 +70,7 @@ from ..sql.ast import (
     Describe,
     Summarize,
     MergeInto,
+    Copy,
     DefaultValue,
     Delete,
     DropIndex,
@@ -378,6 +379,8 @@ class Executor:
                 return self._summarize(stmt, txn)
             if isinstance(stmt, MergeInto):
                 return self._merge(stmt, txn)
+            if isinstance(stmt, Copy):
+                return self._copy(stmt, txn)
             if isinstance(stmt, DropView):
                 return self._drop_view(stmt, txn)
             if isinstance(stmt, AlterTableAddColumn):
@@ -2024,6 +2027,72 @@ class Executor:
             updates[name.lower()] = deps
             column_updates[name.lower()] = column_deps
         self._catalog.update_view_dependencies(txn, updates, column_updates)
+
+    def _copy(self, stmt: Copy, txn: Transaction) -> Result:
+        """DuckDB 兼容的 COPY table TO/FROM CSV，返回传输行数。"""
+        import csv
+        from pathlib import Path
+
+        table = self._catalog.get_table(stmt.table)
+        path = Path(stmt.path)
+        if stmt.direction == "TO":
+            self._snapshot_table_state(table, txn)
+            heap = HeapFile(self._bp, table, self._txns)
+            rows = [tuple(values) for _rid, values in heap.scan(txn)]
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(
+                    handle,
+                    delimiter=stmt.delimiter,
+                    quotechar=stmt.quote,
+                    quoting=csv.QUOTE_MINIMAL,
+                    lineterminator="\n",
+                )
+                if stmt.header:
+                    writer.writerow([c.name for c in table.columns])
+                for row in rows:
+                    writer.writerow(["" if v is None else v for v in row])
+            return Result(
+                columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
+                rows=[(len(rows),)],
+                tag=f"COPY {len(rows)}",
+            )
+
+        self._snapshot_table_state(table, txn)
+        heap = HeapFile(self._bp, table, self._txns)
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(
+                handle, delimiter=stmt.delimiter, quotechar=stmt.quote
+            )
+            raw_rows = list(reader)
+        if stmt.header and raw_rows:
+            raw_rows = raw_rows[1:]
+        count = 0
+        for row in raw_rows:
+            if len(row) != len(table.columns):
+                raise BinderError(
+                    f"COPY 第 {count + 1} 行列数不匹配：期望 {len(table.columns)}，实际 {len(row)}"
+                )
+            prepared = self._prepare_values(
+                table, None, [None if cell == "" else cell for cell in row]
+            )
+            self._insert_row(
+                table,
+                heap,
+                txn,
+                prepared,
+                do_nothing=False,
+                on_conflict_update=False,
+                conflict_index=None,
+                assignment_fns=[],
+                conflict_where_fn=None,
+                ret_fns=[],
+            )
+            count += 1
+        return Result(
+            columns=[ColumnMeta("count", TypeSpec(DataType.BIGINT))],
+            rows=[(count,)],
+            tag=f"COPY {count}",
+        )
 
     def _merge(self, stmt: MergeInto, txn: Transaction) -> Result:
         """DuckDB 兼容的 MERGE INTO：按 WHEN 子句顺序处理匹配/未匹配源行。"""

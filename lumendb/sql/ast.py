@@ -1128,6 +1128,21 @@ class MergeInto(Statement):
 
 
 @dataclass
+class Copy(Statement):
+    """``COPY table TO/FROM 'path' [(HEADER, DELIMITER ',', QUOTE '"')]``。"""
+
+    direction: str
+    table: str
+    path: str
+    header: bool = True
+    delimiter: str = ","
+    quote: str = '"'
+
+    def render(self) -> str:
+        return f"COPY {self.table} {self.direction} '{self.path}'"
+
+
+@dataclass
 class ShowStorage(Statement):
     """``SHOW STORAGE [FROM table]``：文件级空间账，只读。"""
 
