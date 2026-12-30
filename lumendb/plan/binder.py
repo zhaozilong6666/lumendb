@@ -6512,6 +6512,20 @@ def _date_diff_dt(args):
 
 
 def _date_add_dt(args):
+    if len(args) == 2:
+        val_fn, _ = args[0]
+        iv_fn, _ = args[1]
+
+        def _call(ctx):
+            value, raw = val_fn(ctx), iv_fn(ctx)
+            if value is None or raw is None:
+                return None
+            iv = _as_interval(raw)
+            if iv is None:
+                raise BinderError("DATE_ADD 的第二个参数必须是 INTERVAL")
+            return _apply_interval(_to_datetime(value, "DATE_ADD"), iv)
+
+        return _call, TypeSpec(DataType.TIMESTAMP)
     if len(args) != 3:
         _scalar_error("DATE_ADD", len(args), 3)
     unit_fn, _ = args[0]

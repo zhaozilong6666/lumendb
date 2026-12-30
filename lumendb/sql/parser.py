@@ -2726,13 +2726,15 @@ class Parser:
 
         # INTERVAL 3 DAY / INTERVAL '1 day 2 hours'
         if tok.value.upper() == "INTERVAL" and self._i + 1 < len(self._tokens):
-            nxt = self._tokens[self._i + 1]
-            if nxt.kind == "string":
-                self._advance()
+            self._advance()
+            if self._cur.kind == "string":
                 return IntervalLiteral(self._advance().value)
-            if nxt.kind in ("number", "int", "float"):
+            sign = ""
+            if self._cur.kind == "op" and self._cur.value == "-":
+                sign = "-"
                 self._advance()
-                raw = self._advance().value
+            if self._cur.kind in ("number", "int", "float"):
+                raw = sign + self._advance().value
                 negative = raw.startswith("-")
                 if self._i < len(self._tokens):
                     unit = self._advance().value.upper()
