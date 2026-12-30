@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 import re
 from functools import cmp_to_key
@@ -6371,6 +6372,212 @@ _SCALAR_FUNCTIONS.update({
     "STRING_SPLIT": lambda args: _regex_split(args, literal=True),
     "ARRAY_TO_STRING": _array_to_string,
     "LIST_AGGREGATE": _list_aggregate,
+})
+
+
+def _text_arg(value, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeMismatchError(f"{name} 需要字符串参数")
+    return value
+
+
+def _int_arg(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeMismatchError(f"{name} 的索引/次数参数必须是整数")
+    return value
+
+
+def _split_part(args):
+    if len(args) != 3:
+        _scalar_error("SPLIT_PART", len(args), 3)
+    s_fn, sep_fn, idx_fn = (a[0] for a in args)
+
+    def _call(ctx):
+        s, sep, idx = s_fn(ctx), sep_fn(ctx), idx_fn(ctx)
+        if s is None or sep is None or idx is None:
+            return None
+        s, sep, idx = _text_arg(s, "SPLIT_PART"), _text_arg(sep, "SPLIT_PART"), _int_arg(idx, "SPLIT_PART")
+        parts = list(s) if sep == "" else s.split(sep)
+        if idx > 0:
+            return parts[idx - 1] if idx <= len(parts) else ""
+        if idx < 0:
+            return parts[idx] if idx >= -len(parts) else ""
+        return ""
+
+    return _call, _TEXT_TYPE
+
+
+def _string_split_regex(args):
+    if len(args) != 2:
+        _scalar_error("STRING_SPLIT_REGEX", len(args), 2)
+    s_fn, pat_fn = (a[0] for a in args)
+
+    def _call(ctx):
+        s, pat = s_fn(ctx), pat_fn(ctx)
+        if s is None:
+            return None
+        s = _text_arg(s, "STRING_SPLIT_REGEX")
+        if pat is None:
+            return [s]
+        rx = _regex_compile(_text_arg(pat, "STRING_SPLIT_REGEX"), "STRING_SPLIT_REGEX")
+        return rx.split(s)
+
+    return _call, TypeSpec(DataType.TEXT, element=_TEXT_TYPE)
+
+
+def _string_predicate(name: str, fn):
+    def _make(args):
+        if len(args) != 2:
+            _scalar_error(name, len(args), 2)
+        a_fn, b_fn = (a[0] for a in args)
+
+        def _call(ctx):
+            a, b = a_fn(ctx), b_fn(ctx)
+            if a is None or b is None:
+                return None
+            return fn(_text_arg(a, name), _text_arg(b, name))
+
+        return _call, TypeSpec(DataType.BOOLEAN)
+
+    return _make
+
+
+def _str_slice_fun(name: str, is_left: bool):
+    def _make(args):
+        if len(args) != 2:
+            _scalar_error(name, len(args), 2)
+        s_fn, n_fn = (a[0] for a in args)
+
+        def _call(ctx):
+            s, n = s_fn(ctx), n_fn(ctx)
+            if s is None or n is None:
+                return None
+            s, n = _text_arg(s, name), _int_arg(n, name)
+            size = len(s)
+            if is_left:
+                return "" if n <= -size else s[:max(0, min(size, size + n if n < 0 else n))]
+            if n == 0:
+                return ""
+            return s[-n:] if n > 0 else s[min(size, -n):]
+
+        return _call, _TEXT_TYPE
+
+    return _make
+
+
+def _repeat(args):
+    if len(args) != 2:
+        _scalar_error("REPEAT", len(args), 2)
+    s_fn, n_fn = (a[0] for a in args)
+
+    def _call(ctx):
+        s, n = s_fn(ctx), n_fn(ctx)
+        if s is None or n is None:
+            return None
+        s, n = _text_arg(s, "REPEAT"), _int_arg(n, "REPEAT")
+        return s * n if n > 0 else ""
+
+    return _call, _TEXT_TYPE
+
+
+def _reverse(args):
+    if len(args) != 1:
+        _scalar_error("REVERSE", len(args), 1)
+    s_fn = args[0][0]
+
+    def _call(ctx):
+        s = s_fn(ctx)
+        return None if s is None else _text_arg(s, "REVERSE")[::-1]
+
+    return _call, _TEXT_TYPE
+
+
+def _instr(args):
+    if len(args) != 2:
+        _scalar_error("INSTR", len(args), 2)
+    s_fn, sub_fn = (a[0] for a in args)
+
+    def _call(ctx):
+        s, sub = s_fn(ctx), sub_fn(ctx)
+        if s is None or sub is None:
+            return None
+        s, sub = _text_arg(s, "INSTR"), _text_arg(sub, "INSTR")
+        return 1 if sub == "" else s.find(sub) + 1
+
+    return _call, _INT_TYPE
+
+
+def _hash(name: str, algo: str):
+    def _make(args):
+        if len(args) != 1:
+            _scalar_error(name, len(args), 1)
+        s_fn = args[0][0]
+
+        def _call(ctx):
+            s = s_fn(ctx)
+            if s is None:
+                return None
+            return hashlib.new(algo, _text_arg(s, name).encode("utf-8")).hexdigest()
+
+        return _call, _TEXT_TYPE
+
+    return _make
+
+
+def _list_agg_shortcut(name: str, fn, result_type: TypeSpec | None = None):
+    def _make(args):
+        if len(args) != 1:
+            _scalar_error(name, len(args), 1)
+        seq_fn, seq_type = args[0]
+        elem = seq_type.element or TypeSpec(DataType.TEXT)
+        out_type = result_type or elem
+
+        def _call(ctx):
+            seq = seq_fn(ctx)
+            if seq is None:
+                return None
+            if not isinstance(seq, (list, tuple)):
+                raise TypeMismatchError(f"{name} 的参数必须是列表")
+            values = [v for v in seq if v is not None]
+            if not values:
+                return None
+            if name in ("LIST_SUM", "LIST_AVG"):
+                if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
+                    raise TypeMismatchError(f"{name} 需要数值列表")
+            try:
+                return fn(values)
+            except TypeError as exc:
+                raise TypeMismatchError(f"{name} 的元素类型不兼容") from exc
+
+        return _call, out_type
+
+    return _make
+
+
+def _ifnull(args):
+    if len(args) != 2:
+        _scalar_error("IFNULL", len(args), 2)
+    return _coalesce(args)
+
+
+_SCALAR_FUNCTIONS.update({
+    "SPLIT_PART": _split_part,
+    "STRING_SPLIT_REGEX": _string_split_regex,
+    "CONTAINS": _string_predicate("CONTAINS", lambda a, b: b in a),
+    "STARTS_WITH": _string_predicate("STARTS_WITH", lambda a, b: a.startswith(b)),
+    "ENDS_WITH": _string_predicate("ENDS_WITH", lambda a, b: a.endswith(b)),
+    "LEFT": _str_slice_fun("LEFT", is_left=True),
+    "RIGHT": _str_slice_fun("RIGHT", is_left=False),
+    "REPEAT": _repeat,
+    "REVERSE": _reverse,
+    "INSTR": _instr,
+    "MD5": _hash("MD5", "md5"),
+    "SHA256": _hash("SHA256", "sha256"),
+    "LIST_SUM": _list_agg_shortcut("LIST_SUM", sum),
+    "LIST_AVG": _list_agg_shortcut("LIST_AVG", lambda v: sum(v) / len(v), _FLOAT_TYPE),
+    "LIST_MIN": _list_agg_shortcut("LIST_MIN", min),
+    "LIST_MAX": _list_agg_shortcut("LIST_MAX", max),
+    "IFNULL": _ifnull,
 })
 
 

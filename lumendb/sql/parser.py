@@ -2448,6 +2448,11 @@ class Parser:
     def _parse_primary_atom(self):
         tok = self._cur
 
+        # LEFT 是 JOIN 关键字，但在函数调用位置它是字符串函数。
+        if tok.value.upper() == "LEFT" and self._peek_punct("lparen"):
+            name = self._advance().value
+            return self._parse_function_call(name)
+
         if (
             tok.value.upper() == "ARRAY"
             and self._i + 1 < len(self._tokens)
