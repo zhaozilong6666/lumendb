@@ -375,6 +375,8 @@ class GenerateSeries(PlanNode):
     start_fn: Optional[Callable[[EvalContext], Any]] = None
     end_fn: Optional[Callable[[EvalContext], Any]] = None
     step_fn: Optional[Callable[[EvalContext], Any]] = None
+    ordinality: bool = False
+    exclusive_end: bool = False
 
     def children(self):
         return [self.child] if self.child else []

@@ -515,7 +515,9 @@ class TableRef:
     #: ``UNNEST(<list_expr>) [AS] alias(col)``；None 表示普通数据源。
     unnest_expr: Optional[Expr] = None
     #: ``GENERATE_SERIES(start, end[, step]) [AS] alias(col)``；None 表示普通数据源。
-    generate_series: Optional[tuple[Expr, Expr, Optional[Expr]]] = None
+    generate_series: Optional[tuple[Optional[Expr], Expr, Optional[Expr]]] = None
+    #: ``RANGE(...)`` 与 ``GENERATE_SERIES(...)`` 的默认列名不同。
+    series_kind: Optional[str] = None
     #: ``LATERAL (SELECT ...)``：派生表可见同 FROM 中先前的数据源。
     lateral: bool = False
     #: ``UNNEST(...) WITH ORDINALITY``：追加 1-based 位置列。

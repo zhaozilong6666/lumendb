@@ -4645,10 +4645,15 @@ class Binder:
             [self.compile(item, schema, allow_agg=False)[1] for item in items]
         )
 
-    def _series_names(self, ref) -> tuple[str, str]:
-        effective = (ref.alias or "generate_series").lower()
-        col_name = (ref.column_aliases or [effective])[0].lower()
-        return effective, col_name
+    def _series_names(self, ref) -> tuple[str, str, str]:
+        effective = (ref.alias or getattr(ref, "series_kind", "generate_series")).lower()
+        cols = ref.column_aliases or []
+        default_col = (
+            "range" if getattr(ref, "series_kind", None) == "range" else effective
+        )
+        col_name = cols[0].lower() if cols else default_col
+        ord_name = cols[1].lower() if len(cols) > 1 else "ordinality"
+        return effective, col_name, ord_name
 
     def _bind_standalone_generate_series(
         self, ref, schema: Optional[Schema] = None
@@ -4660,7 +4665,11 @@ class Binder:
             prev_outer = self.outer_schemas
             self.outer_schemas = [schema] + list(prev_outer)
             try:
-                start_fn, _ = self.compile(start, Schema([]), allow_agg=False)
+                start_fn = (
+                    (lambda ctx: 0)
+                    if start is None
+                    else self.compile(start, Schema([]), allow_agg=False)[0]
+                )
                 end_fn, _ = self.compile(end, Schema([]), allow_agg=False)
                 step_fn, _ = (
                     self.compile(step, Schema([]), allow_agg=False)
@@ -4670,36 +4679,56 @@ class Binder:
             finally:
                 self.outer_schemas = prev_outer
         else:
-            start_fn, _ = self.compile(start, Schema([]), allow_agg=False)
+            start_fn = (
+                (lambda ctx: 0)
+                if start is None
+                else self.compile(start, Schema([]), allow_agg=False)[0]
+            )
             end_fn, _ = self.compile(end, Schema([]), allow_agg=False)
             step_fn, _ = (
                 self.compile(step, Schema([]), allow_agg=False) if step else (None, None)
             )
-        effective, col_name = self._series_names(ref)
+        effective, col_name, ord_name = self._series_names(ref)
+        out_cols = [OutputColumn(col_name, _INT_TYPE)]
+        schema_cols = [SchemaColumn(effective, col_name, _INT_TYPE)]
+        if ref.ordinality:
+            out_cols.append(OutputColumn(ord_name, _INT_TYPE))
+            schema_cols.append(SchemaColumn(effective, ord_name, _INT_TYPE))
         child = Values(rows=[()], columns=[], estimated=unknown_estimate())
         node = GenerateSeries(
             child=child,
             start_fn=start_fn,
             end_fn=end_fn,
             step_fn=step_fn,
-            columns=[OutputColumn(col_name, _INT_TYPE)],
+            columns=out_cols,
+            ordinality=ref.ordinality,
+            exclusive_end=getattr(ref, "series_kind", None) == "range",
             estimated=unknown_estimate(),
         )
-        return node, Schema([SchemaColumn(effective, col_name, _INT_TYPE)])
+        return node, Schema(schema_cols)
 
     def _bind_correlated_generate_series(
         self, child: PlanNode, schema: Schema, ref
     ) -> tuple[PlanNode, Schema]:
         """``FROM t, GENERATE_SERIES(1, t.id)``：按已累积左表 schema 逐行展开。"""
         start, end, step = ref.generate_series
-        start_fn, _ = self.compile(start, schema, allow_agg=False)
+        start_fn = (
+            (lambda ctx: 0)
+            if start is None
+            else self.compile(start, schema, allow_agg=False)[0]
+        )
         end_fn, _ = self.compile(end, schema, allow_agg=False)
         step_fn, _ = (
             self.compile(step, schema, allow_agg=False) if step else (None, None)
         )
-        effective, col_name = self._series_names(ref)
+        effective, col_name, ord_name = self._series_names(ref)
+        extra_cols = [OutputColumn(col_name, _INT_TYPE)]
+        extra_schema = [SchemaColumn(effective, col_name, _INT_TYPE)]
+        if ref.ordinality:
+            extra_cols.append(OutputColumn(ord_name, _INT_TYPE))
+            extra_schema.append(SchemaColumn(effective, ord_name, _INT_TYPE))
         columns = [OutputColumn(c.name, c.type) for c in schema.columns] + [
-            OutputColumn(col_name, _INT_TYPE)
+            *extra_cols
         ]
         node = GenerateSeries(
             child=child,
@@ -4707,11 +4736,11 @@ class Binder:
             end_fn=end_fn,
             step_fn=step_fn,
             columns=columns,
+            ordinality=ref.ordinality,
+            exclusive_end=getattr(ref, "series_kind", None) == "range",
             estimated=self._node_estimate(child),
         )
-        return node, schema.concat(
-            Schema([SchemaColumn(effective, col_name, _INT_TYPE)])
-        )
+        return node, schema.concat(Schema(extra_schema))
 
     def _bind_table_ref(self, ref) -> tuple[PlanNode, Schema]:
         node, schema = self._bind_relation(ref)
@@ -6159,6 +6188,57 @@ def _list_prepend(args):
     return _call, TypeSpec(DataType.TEXT, element=elem)
 
 
+def _list_position(args):
+    if len(args) != 2:
+        _scalar_error("LIST_POSITION", len(args), 2)
+    seq_fn, _ = args[0]
+    item_fn, _ = args[1]
+
+    def _call(ctx):
+        seq, item = seq_fn(ctx), item_fn(ctx)
+        if seq is None:
+            return None
+        seq = _require_list(seq, "LIST_POSITION")
+        for pos, value in enumerate(seq, 1):
+            if value == item and isinstance(value, bool) == isinstance(item, bool):
+                return pos
+        return None
+
+    return _call, _INT_TYPE
+
+
+def _array_pop(args, from_front: bool):
+    name = "ARRAY_POP_FRONT" if from_front else "ARRAY_POP_BACK"
+    if len(args) != 1:
+        _scalar_error(name, len(args), 1)
+    seq_fn, seq_type = args[0]
+
+    def _call(ctx):
+        seq = seq_fn(ctx)
+        if seq is None:
+            return None
+        seq = _require_list(seq, name)
+        return list(seq[1:]) if from_front else list(seq[:-1])
+
+    return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
+
+
+def _array_push_front(args):
+    if len(args) != 2:
+        _scalar_error("ARRAY_PUSH_FRONT", len(args), 2)
+    seq_fn, seq_type = args[0]
+    item_fn, item_type = args[1]
+    elem = _combine_types([t for t in (seq_type.element, item_type) if t is not None])
+
+    def _call(ctx):
+        seq, item = seq_fn(ctx), item_fn(ctx)
+        if seq is None:
+            return [item]
+        return [item, *_require_list(seq, "ARRAY_PUSH_FRONT")]
+
+    return _call, TypeSpec(DataType.TEXT, element=elem)
+
+
 def _regex_compile(pattern: str, name: str, options: str = ""):
     flags = 0
     for ch in options:
@@ -6363,6 +6443,13 @@ _SCALAR_FUNCTIONS.update({
     "LIST_SLICE": _list_slice,
     "LIST_APPEND": _list_append,
     "LIST_PREPEND": _list_prepend,
+    "LIST_POSITION": _list_position,
+    "ARRAY_POP_BACK": lambda args: _array_pop(args, from_front=False),
+    "ARRAY_POP_FRONT": lambda args: _array_pop(args, from_front=True),
+    "ARRAY_PUSH_BACK": _list_append,
+    "ARRAY_PUSH_FRONT": _array_push_front,
+    "ARRAY_SLICE": _list_slice,
+    "ARRAY_DISTINCT": _list_distinct,
     "REGEXP_MATCHES": lambda args: _regex_matches(args, full=False),
     "REGEXP_FULL_MATCH": lambda args: _regex_matches(args, full=True),
     "REGEXP_EXTRACT": _regex_extract,

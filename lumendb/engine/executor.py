@@ -911,8 +911,14 @@ class Executor:
                 if step == 0:
                     raise BinderError("GENERATE_SERIES 的步长不能为 0")
                 value = start
-                while (value <= end) if step > 0 else (value >= end):
-                    yield row + (value,)
+                pos = 0
+                if node.exclusive_end:
+                    cond = (lambda v: v < end) if step > 0 else (lambda v: v > end)
+                else:
+                    cond = (lambda v: v <= end) if step > 0 else (lambda v: v >= end)
+                while cond(value):
+                    pos += 1
+                    yield row + ((value, pos) if node.ordinality else (value,))
                     value += step
             return
         if isinstance(node, Distinct):

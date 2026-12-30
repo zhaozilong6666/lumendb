@@ -1970,11 +1970,9 @@ class Parser:
         )
 
     def _parse_generate_series_ref(self) -> Optional[TableRef]:
-        """解析 FROM GENERATE_SERIES(start, end[, step]) [AS] alias(col)。"""
-        if not (
-            self._cur.value.upper() == "GENERATE_SERIES"
-            and self._peek_punct("lparen")
-        ):
+        """解析 FROM GENERATE_SERIES / RANGE(...) [WITH ORDINALITY] [AS] alias(col[, ord])。"""
+        func = self._cur.value.upper()
+        if func not in ("GENERATE_SERIES", "RANGE") or not self._peek_punct("lparen"):
             return None
         self._advance()
         self._expect_punct("lparen", "(")
@@ -1982,22 +1980,34 @@ class Parser:
         while self._match_punct("comma"):
             args.append(self._parse_expr())
         self._expect_punct("rparen", ")")
-        if len(args) not in (2, 3):
-            raise self._error("GENERATE_SERIES 需要 2 或 3 个参数")
-        alias = "generate_series"
+        if func == "RANGE" and len(args) == 1:
+            series = (None, args[0], None)
+        elif len(args) in (2, 3):
+            series = (args[0], args[1], args[2] if len(args) == 3 else None)
+        else:
+            raise self._error(f"{func} 需要 {'1、2 或 3' if func == 'RANGE' else '2 或 3'} 个参数")
+        ordinality = False
+        if self._cur.is_keyword("WITH") and self._peek_word("ORDINALITY"):
+            self._advance()
+            self._expect_word("ORDINALITY")
+            ordinality = True
+        alias = func.lower()
         if self._cur.is_keyword("AS"):
             self._advance()
-            alias = self._parse_ident("GENERATE_SERIES 别名")
+            alias = self._parse_ident(f"{func} 别名")
         elif self._cur.kind == "ident" and not self._join_clause_ahead():
             alias = self._advance().value
         col_aliases = self._parse_column_aliases()
-        if col_aliases and len(col_aliases) != 1:
-            raise self._error("GENERATE_SERIES 只输出 1 列，列别名只能有 1 个")
+        max_cols = 2 if ordinality else 1
+        if col_aliases and len(col_aliases) > max_cols:
+            raise self._error(f"{func} 最多输出 {max_cols} 列")
         return TableRef(
             name="",
             alias=alias,
             column_aliases=col_aliases,
-            generate_series=(args[0], args[1], args[2] if len(args) == 3 else None),
+            generate_series=series,
+            ordinality=ordinality,
+            series_kind=func.lower(),
         )
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:
