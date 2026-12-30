@@ -2448,6 +2448,21 @@ class Parser:
     def _parse_primary_atom(self):
         tok = self._cur
 
+        if (
+            tok.value.upper() == "ARRAY"
+            and self._i + 1 < len(self._tokens)
+            and self._tokens[self._i + 1].is_punct("lbracket")
+        ):
+            self._advance()
+            self._expect_punct("lbracket", "[")
+            items: list = []
+            if not self._cur.is_punct("rbracket"):
+                items.append(self._parse_expr())
+                while self._match_punct("comma"):
+                    items.append(self._parse_expr())
+            self._expect_punct("rbracket", "]")
+            return ListLiteral(tuple(items))
+
         if tok.kind == "int":
             self._advance()
             return Literal(int(tok.value))
