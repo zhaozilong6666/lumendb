@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 from functools import cmp_to_key
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -4537,14 +4538,25 @@ class Binder:
             (ref.column_aliases or [ref.alias or "unnest"])[0].lower()
         )
         col_type = self._unnest_element_type(ref.unnest_expr, Schema([]))
+        columns = [OutputColumn(col_name, col_type)]
+        schema_cols = [SchemaColumn(effective, col_name, col_type)]
+        if ref.ordinality:
+            ord_name = (
+                ref.column_aliases[1].lower()
+                if ref.column_aliases and len(ref.column_aliases) > 1
+                else "ordinality"
+            )
+            columns.append(OutputColumn(ord_name, _INT_TYPE))
+            schema_cols.append(SchemaColumn(effective, ord_name, _INT_TYPE))
         child = Values(rows=[()], columns=[], estimated=unknown_estimate())
         node = UnnestSource(
             child=child,
             expr_fn=fn,
-            columns=[OutputColumn(col_name, col_type)],
+            columns=columns,
+            ordinality=ref.ordinality,
             estimated=unknown_estimate(),
         )
-        return node, Schema([SchemaColumn(effective, col_name, col_type)])
+        return node, Schema(schema_cols)
 
     def _bind_correlated_unnest(
         self, child: PlanNode, schema: Schema, ref
@@ -4556,17 +4568,26 @@ class Binder:
             (ref.column_aliases or [ref.alias or "unnest"])[0].lower()
         )
         col_type = self._unnest_element_type(ref.unnest_expr, schema)
+        columns = [OutputColumn(c.name, c.type) for c in schema.columns] + [
+            OutputColumn(col_name, col_type)
+        ]
+        schema_cols = [SchemaColumn(effective, col_name, col_type)]
+        if ref.ordinality:
+            ord_name = (
+                ref.column_aliases[1].lower()
+                if ref.column_aliases and len(ref.column_aliases) > 1
+                else "ordinality"
+            )
+            columns.append(OutputColumn(ord_name, _INT_TYPE))
+            schema_cols.append(SchemaColumn(effective, ord_name, _INT_TYPE))
         node = UnnestSource(
             child=child,
             expr_fn=fn,
-            columns=[
-                OutputColumn(c.name, c.type) for c in schema.columns
-            ] + [OutputColumn(col_name, col_type)],
+            columns=columns,
+            ordinality=ref.ordinality,
             estimated=self._node_estimate(child),
         )
-        return node, schema.concat(
-            Schema([SchemaColumn(effective, col_name, col_type)])
-        )
+        return node, schema.concat(Schema(schema_cols))
 
     def _unnest_element_type(self, expr, schema) -> TypeSpec:
         """从 UNNEST 的列表参数推断单列输出类型，避免数值列被当成 TEXT。"""
@@ -6010,6 +6031,92 @@ def _list_prepend(args):
     return _call, TypeSpec(DataType.TEXT, element=elem)
 
 
+def _regex_compile(pattern: str, name: str, options: str = ""):
+    flags = 0
+    for ch in options:
+        if ch == "i":
+            flags |= re.IGNORECASE
+        elif ch == "s":
+            flags |= re.DOTALL
+        elif ch == "m":
+            flags |= re.MULTILINE
+        elif ch == "g":
+            continue
+        else:
+            raise BinderError(f"{name} 不支持正则选项 '{ch}'")
+    try:
+        return re.compile(pattern, flags)
+    except re.error as exc:
+        raise BinderError(f"{name} 的正则模式无效: {exc}") from exc
+
+
+def _regex_matches(args, full: bool):
+    name = "REGEXP_FULL_MATCH" if full else "REGEXP_MATCHES"
+    if len(args) != 2:
+        _scalar_error(name, len(args), 2)
+    str_fn, _ = args[0]
+    pat_fn, _ = args[1]
+
+    def _call(ctx):
+        s, pattern = str_fn(ctx), pat_fn(ctx)
+        if s is None or pattern is None:
+            return None
+        rx = _regex_compile(str(pattern), name)
+        return bool(rx.fullmatch(str(s))) if full else bool(rx.search(str(s)))
+
+    return _call, TypeSpec(DataType.BOOLEAN)
+
+
+def _regex_extract(args):
+    if len(args) not in (2, 3):
+        _scalar_error("REGEXP_EXTRACT", len(args), "2 或 3")
+    str_fn, _ = args[0]
+    pat_fn, _ = args[1]
+    group_fn = args[2][0] if len(args) == 3 else None
+
+    def _call(ctx):
+        s, pattern = str_fn(ctx), pat_fn(ctx)
+        if s is None or pattern is None:
+            return None
+        group = 0 if group_fn is None else group_fn(ctx)
+        if group is None:
+            return None
+        if isinstance(group, bool) or not isinstance(group, int) or group < 0:
+            raise TypeMismatchError("REGEXP_EXTRACT 的分组编号必须是非负整数")
+        rx = _regex_compile(str(pattern), "REGEXP_EXTRACT")
+        m = rx.search(str(s))
+        if m is None or group > rx.groups:
+            return ""
+        return m.group(group) or ""
+
+    return _call, TypeSpec(DataType.TEXT)
+
+
+def _regex_replace(args):
+    if len(args) not in (3, 4):
+        _scalar_error("REGEXP_REPLACE", len(args), "3 或 4")
+    str_fn, _ = args[0]
+    pat_fn, _ = args[1]
+    repl_fn, _ = args[2]
+    opt_fn = args[3][0] if len(args) == 4 else None
+
+    def _call(ctx):
+        s, pattern, repl = str_fn(ctx), pat_fn(ctx), repl_fn(ctx)
+        if s is None or pattern is None or repl is None:
+            return None
+        options = "" if opt_fn is None else opt_fn(ctx)
+        if options is None:
+            return None
+        rx = _regex_compile(str(pattern), "REGEXP_REPLACE", str(options))
+        count = 0 if "g" in str(options) else 1
+        try:
+            return rx.sub(str(repl), str(s), count=count)
+        except re.error as exc:
+            raise BinderError(f"REGEXP_REPLACE 的替换串无效: {exc}") from exc
+
+    return _call, TypeSpec(DataType.TEXT)
+
+
 _SCALAR_FUNCTIONS.update({
     "SQRT": _numeric("SQRT", math.sqrt, _FLOAT_TYPE),
     "LN": _numeric("LN", math.log, _FLOAT_TYPE),
@@ -6047,6 +6154,10 @@ _SCALAR_FUNCTIONS.update({
     "LIST_SLICE": _list_slice,
     "LIST_APPEND": _list_append,
     "LIST_PREPEND": _list_prepend,
+    "REGEXP_MATCHES": lambda args: _regex_matches(args, full=False),
+    "REGEXP_FULL_MATCH": lambda args: _regex_matches(args, full=True),
+    "REGEXP_EXTRACT": _regex_extract,
+    "REGEXP_REPLACE": _regex_replace,
 })
 
 

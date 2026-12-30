@@ -252,3 +252,58 @@ def test_list_element_type_and_concat_match_duckdb(q):
         assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
     finally:
         duck.close()
+
+
+ORDINALITY_QUERIES = [
+    "SELECT * FROM UNNEST([10, 20, 30]) WITH ORDINALITY",
+    "SELECT * FROM UNNEST([10, 20, 30]) WITH ORDINALITY AS t(x, ord)",
+    "SELECT * FROM UNNEST([10, 20, 30]) WITH ORDINALITY AS t",
+    "SELECT * FROM UNNEST([10, 20, 30]) WITH ORDINALITY AS t(x)",
+    "SELECT * FROM UNNEST([]) WITH ORDINALITY AS t(x, ord)",
+    "SELECT x, ord FROM UNNEST([10, 20]) WITH ORDINALITY AS t(x, ord) WHERE ord > 1",
+    "SELECT t.id, u.x, u.ord FROM t, UNNEST([t.a, t.b]) WITH ORDINALITY AS u(x, ord) ORDER BY t.id, u.ord",
+    "SELECT t.id, u.x, u.ord FROM t LEFT JOIN UNNEST([t.a, t.b]) WITH ORDINALITY AS u(x, ord) ON t.id > 0 ORDER BY t.id, u.ord",
+    "SELECT t.id, v.x, v.ord FROM t, LATERAL (SELECT * FROM UNNEST([t.a, t.b]) WITH ORDINALITY AS u(x, ord)) v(x, ord) ORDER BY t.id, v.ord",
+]
+
+
+REGEXP_QUERIES = [
+    "SELECT regexp_matches('abc123', '[0-9]+')",
+    "SELECT regexp_matches('abc', '^b')",
+    "SELECT regexp_matches(NULL, 'a')",
+    "SELECT regexp_matches('abc', NULL)",
+    "SELECT regexp_full_match('abc123', '[a-z]+[0-9]+')",
+    "SELECT regexp_full_match('abc123', '[0-9]+')",
+    "SELECT regexp_extract('abc123', '([a-z]+)([0-9]+)', 2)",
+    "SELECT regexp_extract('abc123', '([a-z]+)([0-9]+)', 0)",
+    "SELECT regexp_extract('abc123', '([a-z]+)([0-9]+)', 5)",
+    "SELECT regexp_extract('abc123', '[0-9]+')",
+    "SELECT regexp_extract('abc', 'z', 1)",
+    "SELECT regexp_extract(NULL, 'a')",
+    "SELECT regexp_replace('abc123', '[0-9]+', 'X')",
+    "SELECT regexp_replace('abc123', '([a-z]+)([0-9]+)', '\\2-\\1')",
+    "SELECT regexp_replace('a1b2', '[0-9]', 'X', 'g')",
+    "SELECT regexp_replace('a1b2', '[0-9]', 'X')",
+    "SELECT regexp_replace(NULL, 'a', 'X')",
+    "SELECT regexp_replace('abc', 'b', NULL)",
+]
+
+
+@pytest.mark.parametrize("q", ORDINALITY_QUERIES)
+def test_unnest_ordinality_match_duckdb(q):
+    """UNNEST ... WITH ORDINALITY 的 1-based 位置列与关联展开对齐 DuckDB。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
+    finally:
+        duck.close()
+
+
+@pytest.mark.parametrize("q", REGEXP_QUERIES)
+def test_regexp_functions_match_duckdb(q):
+    """REGEXP_MATCHES/FULL_MATCH/EXTRACT/REPLACE 对齐 DuckDB。"""
+    lum, duck = _oracle_pair()
+    try:
+        assert _norm(lum.execute_one(q).rows) == _norm(duck.execute(q).fetchall()), q
+    finally:
+        duck.close()

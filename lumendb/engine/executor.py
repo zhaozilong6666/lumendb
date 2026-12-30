@@ -879,8 +879,8 @@ class Executor:
                 if seq is None:
                     raise BinderError("UNNEST requires a single list or array as input")
                 if isinstance(seq, (list, tuple)):
-                    for item in seq:
-                        yield row + (item,)
+                    for pos, item in enumerate(seq, 1):
+                        yield row + ((item, pos) if node.ordinality else (item,))
                 else:
                     raise NotSupportedError(
                         "FROM UNNEST 的参数必须是列表或数组"

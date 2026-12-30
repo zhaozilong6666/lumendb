@@ -516,6 +516,8 @@ class TableRef:
     unnest_expr: Optional[Expr] = None
     #: ``LATERAL (SELECT ...)``：派生表可见同 FROM 中先前的数据源。
     lateral: bool = False
+    #: ``UNNEST(...) WITH ORDINALITY``：追加 1-based 位置列。
+    ordinality: bool = False
 
     @property
     def effective_name(self) -> str:

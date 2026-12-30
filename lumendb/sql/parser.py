@@ -1917,6 +1917,11 @@ class Parser:
         self._expect_punct("lparen", "(")
         expr = self._parse_expr()
         self._expect_punct("rparen", ")")
+        ordinality = False
+        if self._cur.is_keyword("WITH") and self._peek_word("ORDINALITY"):
+            self._advance()
+            self._expect_word("ORDINALITY")
+            ordinality = True
         alias = "unnest"
         if self._cur.is_keyword("AS"):
             self._advance()
@@ -1924,10 +1929,12 @@ class Parser:
         elif self._cur.kind == "ident" and not self._join_clause_ahead():
             alias = self._advance().value
         col_aliases = self._parse_column_aliases()
-        if col_aliases and len(col_aliases) != 1:
-            raise self._error("UNNEST 表函数只输出 1 列，列别名只能有 1 个")
+        max_cols = 2 if ordinality else 1
+        if col_aliases and len(col_aliases) > max_cols:
+            raise self._error(f"UNNEST 表函数最多输出 {max_cols} 列")
         return TableRef(
-            name="", alias=alias, column_aliases=col_aliases, unnest_expr=expr
+            name="", alias=alias, column_aliases=col_aliases, unnest_expr=expr,
+            ordinality=ordinality,
         )
 
     def _parse_as_of_clause(self, ref: TableRef) -> None:

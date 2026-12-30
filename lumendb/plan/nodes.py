@@ -358,6 +358,7 @@ class UnnestSource(PlanNode):
 
     child: Optional[PlanNode] = None
     expr_fn: Optional[Callable[[EvalContext], Any]] = None
+    ordinality: bool = False
 
     def children(self):
         return [self.child] if self.child else []
