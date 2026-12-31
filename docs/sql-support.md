@@ -680,6 +680,16 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 - delta 用 `CREATE TABLE __mv_delta_N AS SELECT * FROM (VALUES …)` 快照新行，
   非标量（datetime 等）列类型触发回退重算。
 
+## 自动统计的零成本 NDV 刷新
+
+autostats 跨过阈值时，若表的写入路径分段元数据仍覆盖全部活行
+（会话内创建、期间无 UPDATE/DELETE/MERGE/upsert），会做一次**零扫描**
+的 `n_distinct`/`null_frac` 刷新（min/max 多样性 + 字典规模反演的混合
+估计，见 `docs/literature.md` 的 arXiv:2603.24606 卡）；否则回退全量
+ANALYZE。元数据估计的 `n_distinct` 不参与 xBound 硬下界
+（`stats_sample_rows` 置哨兵 1 保持保守），改动账照常清零。
+重开库后元数据不跨会话，首次 autostats 触发回退全量 ANALYZE。
+
 ## 明确不支持（会报 `NotSupportedError`）
 
 | 语法 | 原因 |

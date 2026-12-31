@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 from ..catalog.catalog import Catalog
 from ..storage.commit_ledger import format_commit_time
 from ..catalog.diff import diff_catalogs
+from ..catalog.ndv import ColumnSegments, estimate_column
 from ..catalog.migration import MANUAL_PREFIX, REVIEW_PREFIX, render_migration
 from ..catalog.schema import (
     CheckDef,
@@ -317,6 +318,9 @@ class Executor:
         self._mv_fallback_count = 0
         #: 引擎内部维护 MV 表时置 True，放行只读守卫。
         self._mv_internal_write = False
+        #: 写入路径虚拟分段元数据（零成本 NDV，arXiv:2603.24606）：
+        #: table -> {"valid": bool, "columns": [ColumnSegments]}
+        self._ndv_stats: dict[str, dict] = {}
         self.binder = self._new_binder()
 
     # ------------------------------------------------------------------
@@ -384,10 +388,14 @@ class Executor:
             if isinstance(stmt, Update):
                 result = self._update(stmt, txn)
                 self._mv_after_dml(txn, stmt.table, "change")
+                if result.affected:
+                    self._ndv_invalidate(stmt.table)
                 return result
             if isinstance(stmt, Delete):
                 result = self._delete(stmt, txn)
                 self._mv_after_dml(txn, stmt.table, "change")
+                if result.affected:
+                    self._ndv_invalidate(stmt.table)
                 return result
             if isinstance(stmt, CreateTable):
                 return self._create_table(stmt, txn)
@@ -404,6 +412,8 @@ class Executor:
             if isinstance(stmt, MergeInto):
                 result = self._merge(stmt, txn)
                 self._mv_after_dml(txn, stmt.target, "change")
+                if result.affected:
+                    self._ndv_invalidate(stmt.target)
                 return result
             if isinstance(stmt, Copy):
                 return self._copy(stmt, txn)
@@ -2786,6 +2796,91 @@ class Executor:
             self._mv_internal_write = False
         self._mv_append_rows(txn, name, rows)
 
+    # ------------------------------------------------------------------
+    # 零成本 NDV（arXiv:2603.24606）：写入路径虚拟分段元数据。
+    # 每个插入行 O(1) 摊销登记；封段后只留 (rows, nulls, size, min, max)
+    # 元数据。UPDATE/DELETE/upsert 使元数据失效（段不再等价于行的划分）。
+    # ------------------------------------------------------------------
+
+    def _ndv_observe(self, table_name: str, values: tuple) -> None:
+        key = table_name.lower()
+        entry = self._ndv_stats.get(key)
+        if entry is None:
+            table = self._catalog.get_table(table_name)
+            if table.row_count_hint != 1:
+                # 漏斗回调时 heap.insert 已把本行计入 row_count_hint：
+                # ==1 表示这是全表第一行（段元数据从此覆盖全部活行）。
+                # 重开库有存量行 / 删除后又插入等场景 hint != 1，不可用。
+                self._ndv_stats[key] = {"valid": False}
+                return
+            entry = {
+                "valid": True,
+                "columns": [ColumnSegments() for _ in table.columns],
+            }
+            self._ndv_stats[key] = entry
+        if not entry["valid"]:
+            return
+        columns = entry["columns"]
+        if len(values) != len(columns):
+            entry["valid"] = False
+            return
+        for seg, value in zip(columns, values):
+            seg.observe(value)
+
+    def _ndv_invalidate(self, table_name: str) -> None:
+        entry = self._ndv_stats.get((table_name or "").lower())
+        if entry is not None:
+            entry["valid"] = False
+
+    def _ndv_refresh_stats(self, table: TableDef) -> bool:
+        """用分段元数据刷新 n_distinct/null_frac；成功返回 True（零扫描）。"""
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry["valid"]:
+            return False
+        columns = entry["columns"]
+        for seg in columns:
+            seg.seal_open()
+        if not all(seg.usable for seg in columns):
+            return False
+        # 各列观察的是同一批漏斗回调，total_rows 取任意列即可（不能求和）
+        total_rows = columns[0].total_rows
+        if total_rows <= 0:
+            return False
+        for seg, column in zip(columns, table.columns):
+            is_integer = bool(seg.segments) and all(
+                isinstance(s.min, int)
+                and not isinstance(s.min, bool)
+                and isinstance(s.max, int)
+                and not isinstance(s.max, bool)
+                for s in seg.segments
+            )
+            est = estimate_column(
+                seg.segments,
+                seg.total_rows,
+                seg.total_nulls,
+                is_integer=is_integer,
+                is_text=column.type.is_string,
+            )
+            if est is None:
+                return False
+            key = column.name.lower()
+            stats = table.column_stats.get(key)
+            if stats is None:
+                stats = ColumnStats()
+                table.column_stats[key] = stats
+            stats.n_distinct = est.ndv
+            stats.null_frac = (
+                est.total_nulls / est.total_rows if est.total_rows else 0.0
+            )
+        table.row_count_hint = total_rows
+        table.stats_rows = total_rows
+        # 哨兵 1：xBound 硬下界要求 stats_sample_rows==0 且改动账清零才
+        # 启用；估计的 n_distinct 可能高估（混合取 max），不进硬下界，
+        # 保持保守。改动账照常清零，遵守 autostats 契约。
+        table.stats_sample_rows = max(1, table.stats_sample_rows)
+        table.rows_modified_since_analyze = 0
+        return True
+
     def _create_table_as(
         self, stmt: CreateTableAs, txn: Transaction
     ) -> Result:
@@ -4342,6 +4437,11 @@ class Executor:
             return  # 从未分析过：首次 ANALYZE 由用户显式触发
         threshold = max(50, int(base * 0.10))
         if table.rows_modified_since_analyze < threshold:
+            return
+        # 零成本 NDV（arXiv:2603.24606）：写入路径虚拟分段元数据覆盖全表
+        # 且无 UPDATE/DELETE/upsert 破坏时，只刷 n_distinct/null_frac，
+        # 不做堆扫描；否则回退全量 ANALYZE。
+        if self._ndv_refresh_stats(table):
             return
         # 只重扫跨过阈值的那张表；全库 ANALYZE 是运维动作，不该被自动触发
         # 顺带做掉。
@@ -6136,6 +6236,7 @@ class Executor:
                     if ret_fns
                     else None
                 )
+                self._ndv_invalidate(table.name)
                 return 1, returning_row
             # 冲突目标上没有可更新行：按普通插入处理，其它唯一索引冲突
             # 会在 _check_constraints 中抛出来。
@@ -6150,6 +6251,7 @@ class Executor:
             updated_rids.add(rid)
         if self._mv_pending is not None and self._mv_pending["eligible"]:
             self._mv_pending["rows"].append(tuple(prepared))
+        self._ndv_observe(table.name, prepared)
         for idx in table.indexes.values():
             tree = self._tree_for(table, idx)
             key = self._key_for(table, idx, prepared)
