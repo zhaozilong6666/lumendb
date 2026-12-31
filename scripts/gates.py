@@ -89,6 +89,7 @@ ORACLE_TESTS = (
     "tests/unit/test_o3_join_tree_oracle.py",
     "tests/stress/test_essn_serializability_oracle.py",
     "tests/stress/test_iblt_self_sizing_reconciliation_oracle.py",
+    "tests/unit/test_combined_semantics_equivalence_bound_oracle.py",
 )
 
 
