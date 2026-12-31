@@ -98,7 +98,7 @@ TYPE_ERRORS = [
     "a = TRUE",
     "a = '3'",
     "a = b + 'x'",
-    "CAST(3.5 AS INT) = 3",
+    "CAST(3.5 AS BOOLEAN) = TRUE",
     "a > 'abc'",
 ]
 

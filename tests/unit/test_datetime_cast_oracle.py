@@ -164,13 +164,11 @@ def test_documented_dialect_differences():
         assert duck.execute(
             "SELECT date_diff('month', DATE '2020-01-31', DATE '2020-02-01')"
         ).fetchall() == [(1,)]
-        # CAST 严格性：FLOAT→INT、TEXT→BOOLEAN 需绕行
-        with pytest.raises(TypeMismatchError):
-            lum.execute_one("SELECT CAST(1.5 AS INT)")
+        # 显式 FLOAT→INT 按最近偶数舍入（对齐 DuckDB/PG），TEXT→BOOLEAN 仍严格
+        assert lum.execute_one("SELECT CAST(1.5 AS INT)").rows == [(2,)]
         with pytest.raises(TypeMismatchError):
             lum.execute_one("SELECT CAST(TRUE AS INT)")
-        with pytest.raises(TypeMismatchError):
-            lum.execute_one("SELECT CAST('3.5' AS INT)")
+        assert lum.execute_one("SELECT CAST('3.5' AS INT)").rows == [(4,)]
         with pytest.raises(TypeMismatchError):
             lum.execute_one("SELECT CAST('true' AS BOOLEAN)")
         with pytest.raises(TypeMismatchError):

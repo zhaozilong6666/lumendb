@@ -750,6 +750,10 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 | `FLOAT` | IEEE754 double |
 
 隐式转换只允许 `INT → BIGINT`、`INT → FLOAT`。其余需要显式 `CAST`，否则报类型错误。
+显式 `CAST(FLOAT AS INT/BIGINT)` 与 `TRY_CAST` 按 IEEE 最近偶数舍入
+（对齐 DuckDB 的 `DOUBLE → INT` 与 PostgreSQL `rint()`）；含小数点或指数的
+字符串也先按浮点解析再舍入。隐式 `FLOAT → INT` 仍被禁止，范围越界在显式
+CAST 下报错、`TRY_CAST` 下返回 `NULL`。
 `NULL` 字面量是 `unknown` 类型：它可以被 `UNION` / `CASE` / `COALESCE` 的另一侧
 吸收，`SELECT NULL + 1` 也会返回 `NULL` 而不是报类型错误；单独 `SELECT NULL`
 或 `CREATE TABLE AS SELECT NULL` 时，输出/落表类型会归一成 `TEXT`。

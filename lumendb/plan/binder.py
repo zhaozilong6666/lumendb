@@ -1735,6 +1735,23 @@ class Binder:
             if target.kind in (DataType.TEXT, DataType.VARCHAR) and not isinstance(value, str):
                 # 显式 CAST 允许数值/布尔转文本；coerce 只接收字符串。
                 value = ("true" if value else "false") if isinstance(value, bool) else str(value)
+            if isinstance(value, float) and target.kind in (DataType.INT, DataType.BIGINT):
+                # 显式 FLOAT（IEEE double）→整数按最近偶数（banker's rounding）
+                # 对齐 DuckDB 的 DOUBLE→INT 与 PostgreSQL rint()；隐式转换仍
+                # 禁止 FLOAT→INT，避免静默丢精度。
+                if not math.isfinite(value):
+                    raise TypeMismatchError(f"无法把 {value!r} 转换成 {target.sql}")
+                value = int(round(value))
+            elif isinstance(value, str) and target.kind in (DataType.INT, DataType.BIGINT):
+                # DuckDB 把含小数点/指数的字符串先解释成浮点再舍入；
+                # 纯整数字符串仍走 coerce 的严格解析与范围检查。
+                if "." in value or "e" in value.lower():
+                    try:
+                        parsed = float(value)
+                        if math.isfinite(parsed):
+                            value = int(round(parsed))
+                    except ValueError:
+                        pass
             try:
                 return target.coerce(value)
             except (ValueError, TypeMismatchError) as exc:
