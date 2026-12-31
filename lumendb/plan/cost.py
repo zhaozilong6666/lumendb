@@ -261,7 +261,7 @@ def choose_build_side(left: CostEstimate, right: CostEstimate) -> str:
 def join_size_lower_bound(
     column_stats: Sequence[object], *, integer_keys: bool = True
 ) -> int:
-    """可证明的同键连接基数下界（xBound 硬 ℓ₀ + 最小度界）。
+    """可证明的同键连接基数下界（xBound 硬 ℓ₀ + 重排 + 最小度界）。
 
     文献依据：Stoian et al., *The Case for Cardinality Lower Bounds*
     (arXiv:2601.13117) 的 Eq.(5)/(6) 与 Ineq.(2)。输入是同一连接键上
@@ -272,10 +272,13 @@ def join_size_lower_bound(
 
     1. 令 ``U`` 为所有表键域并集的上界，即整数 zonemap 跨度
        ``max(max_i) - min(min_i) + 1``。由并集界，公共键数
-       ``m = |∩ K_i| >= Σ|K_i| - (n-1)|U| >= Σ n_distinct_i - (n-1) span``。
+        ``m = |∩ K_i| >= Σ|K_i| - (n-1)|U| >= Σ n_distinct_i - (n-1) span``。
        每个公共键在每张表至少出现 1 行，所以连接行数 ``>= m``。
     2. 任取其中 m 个公共键；第 i 张表在每个键上的频次都 ``>= min_freq_i``，
        故这些键贡献的连接行数 ``>= m · Π min_freq_i``。
+    3. 对其中两张表取各自 m 个最小度，按重排不等式（升序 × 降序）得到
+       ``Σ a_asc[i] · b_desc[i]``，再乘以其余各表的 ``min_freq``；这就是
+       任意键对齐下连接行数的严格下界（xBound Fig.3 / Ineq.1）。
 
     两者同时成立，取最大值即为严格下界。它只被用作估算的**下裁剪**，
     不改变实际执行语义。
@@ -287,6 +290,7 @@ def join_size_lower_bound(
     maxs = []
     distinct_sum = 0
     min_deg_product = 1
+    prefixes = []
     for stats in column_stats:
         nd = getattr(stats, "n_distinct", 0)
         lo = getattr(stats, "min_value", None)
@@ -312,8 +316,27 @@ def join_size_lower_bound(
         maxs.append(hi_i)
         distinct_sum += nd
         min_deg_product *= mf
+        prefixes.append(getattr(stats, "degree_prefix", []))
     span = max(maxs) - min(mins) + 1
     overlap = max(0, distinct_sum - (n - 1) * span)
     if overlap <= 0:
         return 0
-    return max(overlap, overlap * min_deg_product)
+    bound = max(overlap, overlap * min_deg_product)
+    # 重排下界：挑两条覆盖 overlap 的最短度前缀（升序）；其余表用 min_freq。
+    valid = [
+        (idx, p) for idx, p in enumerate(prefixes)
+        if len(p) >= overlap
+        and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in p[:overlap])
+        and all(p[i] <= p[i + 1] for i in range(overlap - 1))
+    ]
+    if len(valid) >= 2:
+        valid.sort(key=lambda item: len(item[1]))
+        (i1, p1), (i2, p2) = valid[0], valid[1]
+        asc, desc_prefix = p1[:overlap], p2[:overlap]
+        others = 1
+        for idx, stats in enumerate(column_stats):
+            if idx not in (i1, i2):
+                others *= getattr(stats, "min_freq", 1)
+        rearranged = sum(asc[i] * desc_prefix[overlap - 1 - i] for i in range(overlap))
+        bound = max(bound, rearranged * others)
+    return bound

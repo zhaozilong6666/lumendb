@@ -23,10 +23,10 @@ from lumendb.plan.cost import join_size_lower_bound
 QUERY = "SELECT COUNT(*) FROM a, b, c WHERE a.k = b.k AND b.k = c.k"
 
 
-def _collect_stats(db: Database, key: str = "k"):
+def _collect_stats(db: Database, key: str = "k", tables: tuple[str, ...] = ("a", "b", "c")):
     return [
         db.catalog.get_table(t).column_stats[key]
-        for t in ("a", "b", "c")
+        for t in tables
     ]
 
 
@@ -113,4 +113,63 @@ def test_negative_controls_tampered_stats_break_soundness(tmp_path):
     assert join_size_lower_bound(tampered2) > actual
     # 缺最小频次统计（抽样或旧统计格式）必须保守为 0
     assert join_size_lower_bound([replace(s, min_freq=0) for s in stats]) == 0
+    db.close()
+
+
+def test_rearrangement_lower_bound_soundness_fuzz(tmp_path):
+    """60 组互补偏斜分布验证重排不等式下界 <= 真实连接行数。"""
+    import random
+    from dataclasses import replace
+
+    rng = random.Random(20270101)
+    for case in range(60):
+        db = Database(tmp_path / f"fuzz{case}")
+        keys = 6 + case % 5
+        db.execute_one("CREATE TABLE a(id INT, k INT)")
+        db.execute_one("CREATE TABLE b(id INT, k INT)")
+        for k in range(keys):
+            # 互补偏斜：a 高基数在前半，b 高基数在后半
+            da = 1 + (rng.randrange(8) if k < keys // 2 else rng.randrange(1, 9))
+            db_count = 1 + (rng.randrange(1, 9) if k < keys // 2 else rng.randrange(8))
+            for i in range(da):
+                db.execute_one(f"INSERT INTO a VALUES ({k * 20 + i}, {k})")
+            for i in range(db_count):
+                db.execute_one(f"INSERT INTO b VALUES ({k * 20 + i}, {k})")
+        db.execute_one("ANALYZE")
+        actual = db.execute_one(
+            "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k"
+        ).rows[0][0]
+        stats = _collect_stats(db, tables=("a", "b"))
+        assert all(len(s.degree_prefix) > 0 for s in stats)
+        lb = join_size_lower_bound(stats)
+        assert lb <= actual, (case, lb, actual)
+        old = join_size_lower_bound([replace(s, degree_prefix=[]) for s in stats])
+        assert lb >= old
+        db.close()
+
+
+def test_rearrangement_beats_min_degree_bound(tmp_path):
+    """互补偏斜下重排界严格优于 m·Πmin_freq 界。"""
+    from dataclasses import replace
+
+    db = Database(tmp_path / "db")
+    db.execute_one("CREATE TABLE a(id INT, k INT)")
+    db.execute_one("CREATE TABLE b(id INT, k INT)")
+    # 8 个公共键：a 的度 [1]*4+[10]*4，b 反向 [10]*4+[1]*4
+    for k in range(8):
+        da = 1 if k < 4 else 10
+        db_c = 10 if k < 4 else 1
+        for i in range(da):
+            db.execute_one(f"INSERT INTO a VALUES ({k * 20 + i}, {k})")
+        for i in range(db_c):
+            db.execute_one(f"INSERT INTO b VALUES ({k * 20 + i}, {k})")
+    db.execute_one("ANALYZE")
+    stats = _collect_stats(db, tables=("a", "b"))
+    actual = db.execute_one("SELECT COUNT(*) FROM a JOIN b ON a.k = b.k").rows[0][0]
+    old = join_size_lower_bound([
+        replace(s, degree_prefix=[]) for s in stats
+    ])
+    new = join_size_lower_bound(stats)
+    assert old == 8
+    assert new == 4 * 1 * 10 + 4 * 10 * 1 == actual
     db.close()

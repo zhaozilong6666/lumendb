@@ -182,6 +182,8 @@ class ColumnStats:
     max_value: object = None
     #: 最小键频次（ℓ−∞）；只在全量 ANALYZE 时精确统计，抽样时为 0（未知）。
     min_freq: int = 0
+    #: 最小键频次升序前缀（ℓ₀ 重排下界用）；有界保留，避免高基数列撑大目录。
+    degree_prefix: list[int] = field(default_factory=list)
     #: 直方图：每项 ``(lo, hi, count)``。数值列等宽，字符串列等频；
     #: 空表示没有范围统计。
     histogram: list[tuple[object, object, int]] = field(default_factory=list)
@@ -239,6 +241,7 @@ class ColumnStats:
             "min_value": self.min_value,
             "max_value": self.max_value,
             "min_freq": int(self.min_freq),
+            "degree_prefix": [int(v) for v in self.degree_prefix],
             "histogram": [[lo, hi, int(count)] for lo, hi, count in self.histogram],
         }
 
@@ -254,6 +257,7 @@ class ColumnStats:
             min_value=data.get("min_value"),
             max_value=data.get("max_value"),
             min_freq=int(data.get("min_freq", 0)),
+            degree_prefix=[int(v) for v in data.get("degree_prefix", [])],
             histogram=histogram,
         )
 

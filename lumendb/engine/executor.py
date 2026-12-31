@@ -4126,6 +4126,7 @@ class Executor:
                 # 未知，保守置 0，让下游跳过依赖它的下界。
                 if stmt.sample is None and counts:
                     stats.min_freq = min(counts.values())
+                    stats.degree_prefix = sorted(counts.values())[:256]
                 if column.type.is_numeric and n_distinct >= 1:
                     numbers = [
                         float(values[index])
