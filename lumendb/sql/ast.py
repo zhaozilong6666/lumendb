@@ -756,6 +756,8 @@ class CreateView(Statement):
     tokens: list[tuple[str, str]]
     columns: list[str] = field(default_factory=list)
     or_replace: bool = False
+    #: ``CREATE MATERIALIZED VIEW``：物理表 + 写路径维护的物化视图。
+    materialized: bool = False
 
 
 @dataclass
@@ -773,6 +775,8 @@ class DropView(Statement):
     name: str
     if_exists: bool = False
     cascade: bool = False
+    #: ``DROP MATERIALIZED VIEW``：目标是物化视图（物理表 + 注册表）。
+    materialized: bool = False
 
 
 @dataclass

@@ -10,11 +10,13 @@ from __future__ import annotations
 from functools import cmp_to_key
 import heapq
 import math
-from dataclasses import dataclass, field, replace
+from copy import deepcopy
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 import random
 import re
 import time
+import uuid
 import weakref
 from collections import Counter
 from typing import Any, Callable, Iterable, Iterator, Optional
@@ -81,8 +83,11 @@ from ..sql.ast import (
     Explain,
     ForeignKeySpec,
     Insert,
+    ColumnDef,
+    FunctionCall,
     Literal,
     Query,
+    Select,
     Reindex,
     SetConstraints,
     Vacuum,
@@ -131,6 +136,7 @@ _NON_WRITING_STATEMENTS = PURE_READ_STATEMENTS | frozenset(
     {"SetConstraints", "Checkpoint"}
 )
 from ..plan.binder import (
+    AGGREGATE_FUNCTIONS,
     AggregateAccumulatorGroup,
     AggSpec,
     Binder,
@@ -138,6 +144,7 @@ from ..plan.binder import (
     SchemaColumn,
     _Accumulator,
 )
+from ..sql.parser import parse_sql
 from ..plan.nodes import (
     _CURRENT_OUTER,
     Aggregate,
@@ -301,6 +308,15 @@ class Executor:
         #: DDL 改变 schema_version 时整体清空：页号可能被新索引复用。
         self._internal_page_cache: dict[tuple[int, int, int], tuple] = {}
         self._internal_cache_version = -1
+        #: 物化视图注册表（会话级）：name -> {bases, incremental, reason, query}。
+        #: 物理行在真实表里（事务一致、崩溃安全），注册表只存定义与路由。
+        self._mviews: dict[str, dict] = {}
+        #: INSERT 执行期间收集的追加行，供增量 delta 使用；语句边界清空。
+        self._mv_pending: Optional[dict] = None
+        self._mv_delta_seq = 0
+        self._mv_fallback_count = 0
+        #: 引擎内部维护 MV 表时置 True，放行只读守卫。
+        self._mv_internal_write = False
         self.binder = self._new_binder()
 
     # ------------------------------------------------------------------
@@ -362,11 +378,17 @@ class Executor:
             if isinstance(stmt, Query):
                 return self._select(stmt, txn)
             if isinstance(stmt, Insert):
-                return self._insert(stmt, txn)
+                result = self._insert(stmt, txn)
+                self._mv_after_dml(txn, stmt.table, "insert")
+                return result
             if isinstance(stmt, Update):
-                return self._update(stmt, txn)
+                result = self._update(stmt, txn)
+                self._mv_after_dml(txn, stmt.table, "change")
+                return result
             if isinstance(stmt, Delete):
-                return self._delete(stmt, txn)
+                result = self._delete(stmt, txn)
+                self._mv_after_dml(txn, stmt.table, "change")
+                return result
             if isinstance(stmt, CreateTable):
                 return self._create_table(stmt, txn)
             if isinstance(stmt, CreateTableAs):
@@ -380,7 +402,9 @@ class Executor:
             if isinstance(stmt, Summarize):
                 return self._summarize(stmt, txn)
             if isinstance(stmt, MergeInto):
-                return self._merge(stmt, txn)
+                result = self._merge(stmt, txn)
+                self._mv_after_dml(txn, stmt.target, "change")
+                return result
             if isinstance(stmt, Copy):
                 return self._copy(stmt, txn)
             if isinstance(stmt, DropView):
@@ -2420,6 +2444,8 @@ class Executor:
         return Result(tag="DROP MACRO", notice=f"宏 {stmt.name} 已删除")
 
     def _create_view(self, stmt: CreateView, txn: Transaction) -> Result:
+        if stmt.materialized:
+            return self._create_materialized_view(stmt, txn)
         if self._catalog.has_table(stmt.name):
             raise TableAlreadyExistsError(
                 f"对象 {stmt.name!r} 已存在",
@@ -2473,6 +2499,25 @@ class Executor:
         return Result(tag="CREATE VIEW", notice=notice)
 
     def _drop_view(self, stmt: DropView, txn: Transaction) -> Result:
+        if stmt.materialized:
+            key = stmt.name.lower()
+            if key not in self._mviews:
+                if stmt.if_exists:
+                    return Result(
+                        tag="DROP MATERIALIZED VIEW",
+                        notice="物化视图不存在，已跳过",
+                    )
+                raise TableNotFoundError(f"物化视图 {key} 不存在")
+            self._mviews.pop(key)
+            self._mv_internal_write = True
+            try:
+                self._drop_table(DropTable(names=[stmt.name], if_exists=True), txn)
+            finally:
+                self._mv_internal_write = False
+            return Result(
+                tag="DROP MATERIALIZED VIEW",
+                notice=f"已删除物化视图 {key}",
+            )
         try:
             self._catalog.drop_view(txn, stmt.name, stmt.cascade)
         except TableNotFoundError:
@@ -2480,6 +2525,266 @@ class Executor:
                 return Result(tag="DROP VIEW", notice="视图不存在，已跳过")
             raise
         return Result(tag="DROP VIEW")
+
+    # ------------------------------------------------------------------
+    # 物化视图：semiring IVM（arXiv:2606.07795）的可执行子集。
+    # 路由规则对应论文的二分：可插入的合取视图走增量 delta；自连接、
+    # 聚合、DISTINCT、GROUP BY、LIMIT、子查询等形状按论文的条件下界
+    # 回退为事务内全量重算。MV 行存在真实表里（事务一致、崩溃安全）。
+    # ------------------------------------------------------------------
+
+    def _mv_guard(self, table_name: str, op: str) -> None:
+        if self._mv_internal_write:
+            return
+        key = (table_name or "").lower()
+        if key in self._mviews:
+            raise NotSupportedError(
+                f"物化视图 {key} 只读",
+                hint=f"物化视图由引擎维护，不能直接 {op}；"
+                "如需重建请 DROP MATERIALIZED VIEW 后重建",
+            )
+
+    def _mv_insert_pending(self, stmt: Insert, table) -> Optional[dict]:
+        table_name = table.name.lower()
+        affected = [
+            name for name, mv in self._mviews.items() if table_name in mv["bases"]
+        ]
+        if not affected:
+            return None
+        incremental = all(self._mviews[name]["incremental"] for name in affected)
+        return {
+            "table": table_name,
+            "rows": [],
+            # 增量只对 VALUES 且无 upsert 的 INSERT 成立；其余走全量重算
+            "eligible": incremental
+            and stmt.query is None
+            and stmt.on_conflict_update is None,
+        }
+
+    def _mv_after_dml(self, txn, table_name: str, event: str) -> None:
+        pending, self._mv_pending = self._mv_pending, None
+        key = (table_name or "").lower()
+        affected = [
+            (name, mv) for name, mv in self._mviews.items() if key in mv["bases"]
+        ]
+        if not affected:
+            return
+        for name, mv in affected:
+            if (
+                event == "insert"
+                and mv["incremental"]
+                and pending is not None
+                and pending["eligible"]
+                and pending["rows"]
+            ):
+                try:
+                    self._mv_apply_delta(txn, name, mv, key, pending["rows"])
+                    continue
+                except Exception:
+                    pass  # 增量路径失败一律退回全量重算，MV 永不陈旧
+            self._mv_fallback_count += 1
+            self._mv_recompute(txn, name, mv)
+
+    def _mv_shape(self, query, tokens) -> tuple[frozenset, bool, str]:
+        """分析定义形状：返回 (基表集, 是否可增量, 回退原因)。"""
+        if not isinstance(query, (Query, Select)):
+            return frozenset(), False, "UNION 等复合定义"
+        # 解析器会把 FROM (SELECT ...) 折叠成普通表名，丢失内层语义；
+        # 含括号子查询/VALUES 数据源的定义一律回退
+        text = " ".join(value for _kind, value in (tokens or []))
+        if re.search(r"\b(?:from|join)\s*\(", text, re.IGNORECASE):
+            return frozenset(), False, "定义含子查询/VALUES 数据源"
+        sel = query.select if isinstance(query, Query) else query
+        bases_list: list[str] = []
+        for ref in sel.from_:
+            bases_list.append(ref.name.lower())
+            for j in ref.joins:
+                bases_list.append(j.table.name.lower())
+        bases = frozenset(bases_list)
+        if not bases_list:
+            return bases, False, "无基表"
+        if len(bases_list) != len(bases):
+            return bases, False, "自连接"
+        flags: list[str] = []
+        if isinstance(query, Query) and query.ctes:
+            flags.append("CTE")
+        if getattr(sel, "group_by", None) or getattr(sel, "group_by_all", False):
+            flags.append("GROUP BY")
+        if getattr(sel, "having", None):
+            flags.append("HAVING")
+        if getattr(sel, "distinct", False) or getattr(sel, "distinct_on", None):
+            flags.append("DISTINCT")
+        if getattr(sel, "limit", None) is not None or getattr(sel, "offset", None) is not None:
+            flags.append("LIMIT/OFFSET")
+        if getattr(sel, "windows", None) or getattr(sel, "qualify", None):
+            flags.append("窗口")
+        if getattr(sel, "with_ties", False):
+            flags.append("WITH TIES")
+        exprs = [it.expr for it in sel.items]
+        if sel.where is not None:
+            exprs.append(sel.where)
+        for ref in sel.from_:
+            for j in ref.joins:
+                if j.on is not None:
+                    exprs.append(j.on)
+        has_agg = False
+        has_sub = False
+        for expr in exprs:
+            a, s = self._mv_scan_expr(expr)
+            has_agg = has_agg or a
+            has_sub = has_sub or s
+        if has_agg:
+            flags.append("聚合")
+        if has_sub:
+            flags.append("子查询")
+        if flags:
+            return bases, False, "、".join(flags)
+        return bases, True, ""
+
+    def _mv_scan_expr(self, node) -> tuple[bool, bool]:
+        """泛型遍历表达式树：返回 (含聚合, 含子查询)。"""
+        has_agg = False
+        has_sub = False
+        stack = [node]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur is None or isinstance(cur, (str, int, float, bool, bytes)):
+                continue
+            key = id(cur)
+            if key in seen:
+                continue
+            seen.add(key)
+            if isinstance(cur, FunctionCall):
+                if cur.over is None and cur.name.upper() in AGGREGATE_FUNCTIONS:
+                    has_agg = True
+            if isinstance(cur, (Query, Select)):
+                has_sub = True
+                continue
+            if hasattr(cur, "__dataclass_fields__"):
+                for f in fields(cur):
+                    value = getattr(cur, f.name, None)
+                    if isinstance(value, (list, tuple)):
+                        stack.extend(value)
+                    else:
+                        stack.append(value)
+        return has_agg, has_sub
+
+    def _create_materialized_view(self, stmt: CreateView, txn: Transaction) -> Result:
+        name = stmt.name.lower()
+        if (
+            name in self._mviews
+            or self._catalog.has_table(name)
+            or self._catalog.has_view(name)
+        ):
+            raise TableAlreadyExistsError(
+                f"对象 {stmt.name!r} 已存在",
+                hint="物化视图与表/视图共享命名空间，先 DROP MATERIALIZED VIEW",
+            )
+        binder = self._new_binder()
+        if isinstance(stmt.query, Query):
+            _plan, out_cols = binder.bind_query(stmt.query)
+        else:
+            _plan, out_cols = binder.bind_select(stmt.query)
+        bases, incremental, reason = self._mv_shape(stmt.query, stmt.tokens)
+        if not bases:
+            raise NotSupportedError(
+                "物化视图定义必须引用至少一张基表",
+                hint="无基表的物化视图没有可维护的增量来源",
+            )
+        columns: list[ColumnDef] = []
+        seen: set[str] = set()
+        for i, out in enumerate(out_cols):
+            col_name = out.name.lower()
+            if stmt.columns and i < len(stmt.columns):
+                col_name = stmt.columns[i].lower()
+            if not _IDENT_RE.match(col_name) or col_name in seen:
+                raise BinderError(
+                    "物化视图的输出列名必须是合法且唯一的标识符",
+                    detail=f"第 {i + 1} 列是 {out.name!r}",
+                    hint="给表达式加一个 AS 别名",
+                )
+            seen.add(col_name)
+            columns.append(ColumnDef(name=col_name, type=out.type))
+        self._create_table(CreateTable(name=stmt.name, columns=columns), txn)
+        rows = self._run_query_rows(stmt.query, txn)
+        self._mv_append_rows(txn, name, rows)
+        self._mviews[name] = {
+            "bases": bases,
+            "incremental": incremental,
+            "reason": reason,
+            "query": stmt.query,
+        }
+        if incremental:
+            notice = f"已创建物化视图 {name}（增量维护，基表 {len(bases)} 张）"
+        else:
+            notice = f"已创建物化视图 {name}（回退全量重算：{reason}）"
+        return Result(tag="CREATE MATERIALIZED VIEW", notice=notice)
+
+    def _run_query_rows(self, query, txn) -> list[tuple]:
+        stmt = query if isinstance(query, Query) else Query(select=query)
+        result = self._select(stmt, txn)
+        return [tuple(row) for row in result.rows]
+
+    def _mv_append_rows(self, txn, name: str, rows: list[tuple]) -> None:
+        if not rows:
+            return
+        table = self._catalog.get_table(name)
+        col_list = ", ".join(c.name for c in table.columns)
+        chunk = 500
+        self._mv_internal_write = True
+        try:
+            for start in range(0, len(rows), chunk):
+                part = rows[start : start + chunk]
+                values = ", ".join(
+                    "(" + ", ".join(Literal(v).render() for v in row) + ")"
+                    for row in part
+                )
+                sql = f"INSERT INTO {name} ({col_list}) VALUES {values}"
+                for parsed in parse_sql(sql):
+                    self.run(parsed, txn)
+        finally:
+            self._mv_internal_write = False
+
+    def _mv_swap_base(self, query, base_table: str, temp: str) -> None:
+        sel = query.select if isinstance(query, Query) else query
+        for ref in sel.from_:
+            if ref.name.lower() == base_table:
+                ref.name = temp
+            for j in ref.joins:
+                if j.table.name.lower() == base_table:
+                    j.table.name = temp
+
+    def _mv_apply_delta(self, txn, name, mv, base_table: str, rows: list[tuple]) -> None:
+        self._mv_delta_seq += 1
+        delta_table = f"__mv_delta_{self._mv_delta_seq}"
+        base = self._catalog.get_table(base_table)
+        col_list = ", ".join(c.name for c in base.columns)
+        values = ", ".join(
+            "(" + ", ".join(Literal(v).render() for v in row) + ")" for row in rows
+        )
+        for parsed in parse_sql(
+            f"CREATE TABLE {delta_table} AS SELECT * FROM (VALUES {values}) AS t({col_list})"
+        ):
+            self.run(parsed, txn)
+        try:
+            delta_query = deepcopy(mv["query"])
+            self._mv_swap_base(delta_query, base_table, delta_table)
+            delta_rows = self._run_query_rows(delta_query, txn)
+            self._mv_append_rows(txn, name, delta_rows)
+        finally:
+            for parsed in parse_sql(f"DROP TABLE {delta_table}"):
+                self.run(parsed, txn)
+
+    def _mv_recompute(self, txn, name, mv) -> None:
+        rows = self._run_query_rows(mv["query"], txn)
+        self._mv_internal_write = True
+        try:
+            for parsed in parse_sql(f"DELETE FROM {name}"):
+                self.run(parsed, txn)
+        finally:
+            self._mv_internal_write = False
+        self._mv_append_rows(txn, name, rows)
 
     def _create_table_as(
         self, stmt: CreateTableAs, txn: Transaction
@@ -3748,6 +4053,12 @@ class Executor:
         return pages
 
     def _drop_table(self, stmt: DropTable, txn: Transaction) -> Result:
+        for _name in stmt.names:
+            if not self._mv_internal_write and _name.lower() in self._mviews:
+                raise NotSupportedError(
+                    f"{_name.lower()} 是物化视图",
+                    hint="使用 DROP MATERIALIZED VIEW 删除物化视图",
+                )
         views = 0
         foreign_keys = 0
         removed_constraints: set[str] = set()
@@ -5300,7 +5611,9 @@ class Executor:
     # ------------------------------------------------------------------
 
     def _insert(self, stmt: Insert, txn: Transaction) -> Result:
+        self._mv_guard(stmt.table, "INSERT")
         table = self._catalog.get_table(stmt.table)
+        self._mv_pending = self._mv_insert_pending(stmt, table)
         self._snapshot_table_state(table, txn)
         before = self._catalog_structure_fingerprint()
         heap = HeapFile(self._bp, table, self._txns)
@@ -5835,6 +6148,8 @@ class Executor:
         rid = heap.insert(txn, prepared)
         if updated_rids is not None:
             updated_rids.add(rid)
+        if self._mv_pending is not None and self._mv_pending["eligible"]:
+            self._mv_pending["rows"].append(tuple(prepared))
         for idx in table.indexes.values():
             tree = self._tree_for(table, idx)
             key = self._key_for(table, idx, prepared)
@@ -5920,6 +6235,7 @@ class Executor:
         return targets
 
     def _update(self, stmt: Update, txn: Transaction) -> Result:
+        self._mv_guard(stmt.table, "UPDATE")
         table = self._catalog.get_table(stmt.table)
         self._snapshot_table_state(table, txn)
         before = self._catalog_structure_fingerprint()
@@ -6066,6 +6382,7 @@ class Executor:
         )
 
     def _delete(self, stmt: Delete, txn: Transaction) -> Result:
+        self._mv_guard(stmt.table, "DELETE")
         table = self._catalog.get_table(stmt.table)
         self._snapshot_table_state(table, txn)
         before = self._catalog_structure_fingerprint()

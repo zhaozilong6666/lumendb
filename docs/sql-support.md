@@ -664,6 +664,22 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
                          -- 所有引用目标表的子表同时出现在列表中，CASCADE 自动递归清空
 ```
 
+## 物化视图
+
+`CREATE MATERIALIZED VIEW name AS SELECT …` 会创建一张真实的物理表并维护它，
+`SELECT` 直接读表；`DROP MATERIALIZED VIEW [IF EXISTS] name` 删除表与维护注册。
+
+- 维护路由（对应 semiring IVM 的二分）：无自连接/聚合/DISTINCT/GROUP BY/
+  HAVING/LIMIT/窗口/子查询/CTE 的合取视图对 `INSERT VALUES` 走增量 delta；
+  其余形状（以及 UPDATE/DELETE/MERGE/INSERT SELECT/ON CONFLICT DO UPDATE）
+  在同一事务内全量重算。增量失败自动退回重算，MV 永不陈旧。
+- MV 只读：直接 `INSERT/UPDATE/DELETE` 或 `DROP TABLE` 会报
+  `NotSupportedError`（提示改用 `DROP MATERIALIZED VIEW`）。
+- 已知限制：维护注册表是会话级的——重开库后物理表仍在，但不再随基表
+  维护（需手动 `DROP MATERIALIZED VIEW` 后重建）；`ALTER` 物化视图未支持。
+- delta 用 `CREATE TABLE __mv_delta_N AS SELECT * FROM (VALUES …)` 快照新行，
+  非标量（datetime 等）列类型触发回退重算。
+
 ## 明确不支持（会报 `NotSupportedError`）
 
 | 语法 | 原因 |

@@ -639,6 +639,13 @@ class Parser:
             if unique:
                 raise self._error("UNIQUE 不能用于 CREATE VIEW")
             return self._parse_create_view(or_replace=or_replace)
+        if self._match_kw("MATERIALIZED"):
+            if unique:
+                raise self._error("UNIQUE 只能用于 CREATE INDEX")
+            self._expect_kw("VIEW")
+            return self._parse_create_view(
+                or_replace=or_replace, materialized=True
+            )
         if self._match_kw("MACRO"):
             if unique:
                 raise self._error("UNIQUE 不能用于 CREATE MACRO")
@@ -893,7 +900,9 @@ class Parser:
             return stmt
         raise self._error("WITH 之后期望 SELECT、INSERT、UPDATE 或 DELETE")
 
-    def _parse_create_view(self, or_replace: bool = False) -> CreateView:
+    def _parse_create_view(
+        self, or_replace: bool = False, materialized: bool = False
+    ) -> CreateView:
         name = self._parse_ident("视图名")
         columns: list[str] = []
         if self._match_punct("lparen"):
@@ -917,6 +926,7 @@ class Parser:
             tokens=tokens,
             columns=columns,
             or_replace=or_replace,
+            materialized=materialized,
         )
 
     def _parse_create_macro(self, or_replace: bool = False) -> CreateMacro:
@@ -1387,6 +1397,18 @@ class Parser:
             cascade = self._match_kw("CASCADE") is not None
             self._match_kw("RESTRICT")
             return DropView(name=name, if_exists=if_exists, cascade=cascade)
+        if self._match_kw("MATERIALIZED"):
+            self._expect_kw("VIEW")
+            if_exists = False
+            if self._match_kw("IF"):
+                self._expect_kw("EXISTS")
+                if_exists = True
+            name = self._parse_ident("物化视图名")
+            cascade = self._match_kw("CASCADE") is not None
+            self._match_kw("RESTRICT")
+            return DropView(
+                name=name, if_exists=if_exists, cascade=cascade, materialized=True
+            )
         if self._match_kw("MACRO"):
             if_exists = False
             if self._match_kw("IF"):
