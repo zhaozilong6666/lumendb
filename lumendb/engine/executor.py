@@ -74,6 +74,7 @@ from ..sql.ast import (
     DefaultValue,
     Delete,
     DropIndex,
+    DropMacro,
     DropTable,
     DropView,
     Expr,
@@ -384,6 +385,8 @@ class Executor:
                 return self._copy(stmt, txn)
             if isinstance(stmt, DropView):
                 return self._drop_view(stmt, txn)
+            if isinstance(stmt, DropMacro):
+                return self._drop_macro(stmt)
             if isinstance(stmt, AlterTableAddColumn):
                 return self._alter_add_column(stmt, txn)
             if isinstance(stmt, AlterTableAddConstraint):
@@ -2401,7 +2404,20 @@ class Executor:
         if key in self.macros and not stmt.or_replace:
             raise BinderError(f"宏 {stmt.name} 已存在，请使用 CREATE OR REPLACE MACRO")
         self.macros[key] = stmt
+        # parse_sql 缓存 AST，计划缓存按 (id(stmt), schema_version) 键控；
+        # 宏定义变化必须推进代际，否则同名 SQL 会复用旧宏的已绑定计划。
+        self._catalog.bump_schema(shape=False)
         return Result(tag="CREATE MACRO", notice=f"宏 {stmt.name} 已创建")
+
+    def _drop_macro(self, stmt: DropMacro) -> Result:
+        key = stmt.name.lower()
+        if key not in self.macros:
+            if stmt.if_exists:
+                return Result(tag="DROP MACRO", notice="宏不存在，已跳过")
+            raise BinderError(f"宏 {stmt.name!r} 不存在")
+        del self.macros[key]
+        self._catalog.bump_schema(shape=False)
+        return Result(tag="DROP MACRO", notice=f"宏 {stmt.name} 已删除")
 
     def _create_view(self, stmt: CreateView, txn: Transaction) -> Result:
         if self._catalog.has_table(stmt.name):

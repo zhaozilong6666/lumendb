@@ -725,6 +725,8 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
   DuckDB 对齐：同事务内先删旧表再建新表，建表失败时旧表回滚保留；
   旧表被视图/外键依赖时按 `DROP TABLE`（非 CASCADE）规则拒绝；
   不能与 `IF NOT EXISTS` 同用。
+- `DROP MACRO [IF EXISTS] name` 与 DuckDB 对齐；宏创建/替换/删除都会推进
+  `schema_version`，确保 `parse_sql` 缓存的 AST 不会命中过期计划。
 - CTE 接受 `AS MATERIALIZED` / `AS NOT MATERIALIZED` 提示词（PostgreSQL /
   DuckDB 语法），本库 CTE 统一物化执行，提示不改变语义。
 - 聚合 `MODE`、`ARG_MAX(arg, val)`、`ARG_MIN(arg, val)`、

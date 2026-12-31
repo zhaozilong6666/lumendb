@@ -783,6 +783,12 @@ class DropTable(Statement):
 
 
 @dataclass
+class DropMacro(Statement):
+    name: str
+    if_exists: bool = False
+
+
+@dataclass
 class CreateTableAs(Statement):
     name: str
     query: Union[Select, CompoundSelect]

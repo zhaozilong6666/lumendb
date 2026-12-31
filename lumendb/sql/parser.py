@@ -47,6 +47,7 @@ from .ast import (
     Delete,
     DefaultValue,
     DropIndex,
+    DropMacro,
     DropTable,
     DropView,
     Exists,
@@ -1386,7 +1387,13 @@ class Parser:
             cascade = self._match_kw("CASCADE") is not None
             self._match_kw("RESTRICT")
             return DropView(name=name, if_exists=if_exists, cascade=cascade)
-        raise self._error("DROP 之后期望 TABLE、INDEX 或 VIEW")
+        if self._match_kw("MACRO"):
+            if_exists = False
+            if self._match_kw("IF"):
+                self._expect_kw("EXISTS")
+                if_exists = True
+            return DropMacro(name=self._parse_ident("宏名"), if_exists=if_exists)
+        raise self._error("DROP 之后期望 TABLE、INDEX、VIEW 或 MACRO")
 
     def _parse_insert(self) -> Insert:
         self._expect_kw("INSERT")
