@@ -103,6 +103,7 @@ from .cost import (
     sort_estimate,
     unknown_estimate,
 )
+from .jointree import o3_join_order
 
 
 def _clip_join_estimate(
@@ -4072,6 +4073,59 @@ class Binder:
             edges.add((min(left, right), max(left, right)))
         return edges
 
+    def _o3_order(
+        self,
+        n: int,
+        bindings: list[tuple[PlanNode, Schema]],
+        where,
+        extra_conditions=(),
+    ) -> list[int] | None:
+        """n>8 时构造 α-acyclic 连接树并给出无笛卡尔积的左深顺序。"""
+        schemas = [schema for _node, schema in bindings]
+        conditions = list(_conjuncts(where)) if where is not None else []
+        for extra in extra_conditions:
+            conditions.extend(_conjuncts(extra))
+        parent: dict[tuple[int, str], tuple[int, str]] = {}
+
+        def find(x):
+            parent.setdefault(x, x)
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        for expr in conditions:
+            if (
+                not isinstance(expr, BinaryOp)
+                or expr.op != "="
+                or not isinstance(expr.left, ColumnRef)
+                or not isinstance(expr.right, ColumnRef)
+            ):
+                continue
+            i = self._source_index(schemas, expr.left)
+            j = self._source_index(schemas, expr.right)
+            if i is None or j is None or i == j:
+                continue
+            union((i, expr.left.name.lower()), (j, expr.right.name.lower()))
+        var_ids: dict[tuple[int, str], int] = {}
+        edges: list[frozenset[int]] = []
+        for i, schema in enumerate(schemas):
+            attrs = set()
+            for col in schema.columns:
+                key = (i, col.name.lower())
+                root = find(key)
+                if root not in var_ids:
+                    var_ids[root] = len(var_ids)
+                attrs.add(var_ids[root])
+            edges.append(frozenset(attrs))
+        sizes = [self._node_estimate(node).rows for node, _schema in bindings]
+        return o3_join_order(sizes, edges)
+
     def _choose_join_order(
         self, bindings: list[tuple[PlanNode, Schema]], where,
         extra_conditions=(),
@@ -4088,7 +4142,13 @@ class Binder:
         即胜出者。它只用于 EXPLAIN 展开，不参与决策。
         """
         n = len(bindings)
+        self._o3_selected = False
         if n < 3 or n > 8:
+            if n > 8:
+                o3 = self._o3_order(n, bindings, where, extra_conditions)
+                if o3 is not None:
+                    self._o3_selected = True
+                    return o3, 1, []
             return None, 0, []
         schemas = [schema for _node, schema in bindings]
         edges = self._join_edges(where, schemas, extra_conditions)
@@ -4453,7 +4513,9 @@ class Binder:
                 hash_keys=hash_keys,
                 hash_labels=hash_labels,
                 build_left=build_left,
-                order_reason="dp" if reordered else "",
+                order_reason=(
+                    "o3" if getattr(self, "_o3_selected", False) else "dp"
+                ) if reordered else "",
                 dp_candidates=dp_candidates,
                 # 候选代价只挂在最外层连接上：它代表"整个集合的顺序选择"，
                 # 内层 Join 再带一份会让 EXPLAIN 重复打印同一批候选。
