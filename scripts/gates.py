@@ -87,6 +87,7 @@ ORACLE_TESTS = (
     "tests/unit/test_partbound_upper_bound_oracle.py",
     "tests/stress/test_cv_rules_serializability_oracle.py",
     "tests/unit/test_o3_join_tree_oracle.py",
+    "tests/stress/test_essn_serializability_oracle.py",
 )
 
 
