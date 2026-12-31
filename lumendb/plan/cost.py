@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 #: 没有任何统计时的默认基数。派生表、未分析的 CTE 先用这个值。
 DEFAULT_ROWS = 100.0
@@ -256,3 +256,64 @@ def join_estimate(
 def choose_build_side(left: CostEstimate, right: CostEstimate) -> str:
     """哈希连接选择较小的 build side；相等时保持右侧，保持现有习惯。"""
     return "left" if left.rows < right.rows else "right"
+
+
+def join_size_lower_bound(
+    column_stats: Sequence[object], *, integer_keys: bool = True
+) -> int:
+    """可证明的同键连接基数下界（xBound 硬 ℓ₀ + 最小度界）。
+
+    文献依据：Stoian et al., *The Case for Cardinality Lower Bounds*
+    (arXiv:2601.13117) 的 Eq.(5)/(6) 与 Ineq.(2)。输入是同一连接键上
+    各表**全量 ANALYZE** 的列统计（需提供 ``n_distinct``、``min_value``、
+    ``max_value``、``min_freq``；抽样统计或浮点键直接返回 0，保守不放宽）。
+
+    证明要点：
+
+    1. 令 ``U`` 为所有表键域并集的上界，即整数 zonemap 跨度
+       ``max(max_i) - min(min_i) + 1``。由并集界，公共键数
+       ``m = |∩ K_i| >= Σ|K_i| - (n-1)|U| >= Σ n_distinct_i - (n-1) span``。
+       每个公共键在每张表至少出现 1 行，所以连接行数 ``>= m``。
+    2. 任取其中 m 个公共键；第 i 张表在每个键上的频次都 ``>= min_freq_i``，
+       故这些键贡献的连接行数 ``>= m · Π min_freq_i``。
+
+    两者同时成立，取最大值即为严格下界。它只被用作估算的**下裁剪**，
+    不改变实际执行语义。
+    """
+    n = len(column_stats)
+    if n < 2 or not integer_keys:
+        return 0
+    mins = []
+    maxs = []
+    distinct_sum = 0
+    min_deg_product = 1
+    for stats in column_stats:
+        nd = getattr(stats, "n_distinct", 0)
+        lo = getattr(stats, "min_value", None)
+        hi = getattr(stats, "max_value", None)
+        mf = getattr(stats, "min_freq", 0)
+        # ANALYZE 把数值型 min/max 存成 float；只接受可精确转整数的边界，
+        # 非整数浮点键无法用整数跨度界定域大小，保守返回 0。
+        try:
+            if isinstance(lo, bool) or isinstance(hi, bool):
+                return 0
+            lo_i, hi_i = int(lo), int(hi)
+            if float(lo) != lo_i or float(hi) != hi_i:
+                return 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if (
+            not isinstance(nd, int) or nd <= 0
+            or not isinstance(mf, int) or mf <= 0
+            or lo_i > hi_i
+        ):
+            return 0
+        mins.append(lo_i)
+        maxs.append(hi_i)
+        distinct_sum += nd
+        min_deg_product *= mf
+    span = max(maxs) - min(mins) + 1
+    overlap = max(0, distinct_sum - (n - 1) * span)
+    if overlap <= 0:
+        return 0
+    return max(overlap, overlap * min_deg_product)

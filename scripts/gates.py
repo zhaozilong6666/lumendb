@@ -82,6 +82,7 @@ ORACLE_TESTS = (
     "tests/unit/test_equivalent_data_construction_oracle.py",
     "tests/unit/test_plan_regret_consistency_oracle.py",
     "tests/stress/test_duplicate_value_isolation_oracle.py",
+    "tests/unit/test_cardinality_lower_bound_oracle.py",
 )
 
 

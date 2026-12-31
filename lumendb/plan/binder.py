@@ -94,6 +94,7 @@ from .cost import (
     filter_estimate,
     index_access_estimate,
     join_estimate,
+    join_size_lower_bound,
     limit_estimate,
     project_estimate,
     scan_estimate,
@@ -101,6 +102,19 @@ from .cost import (
     sort_estimate,
     unknown_estimate,
 )
+
+
+def _clip_join_estimate(est: CostEstimate, lower_bound: int) -> CostEstimate:
+    """用 xBound 严格下界从下方裁剪连接行数估算，不改变 CPU 项。"""
+    if lower_bound <= est.rows:
+        return est
+    return CostEstimate(
+        rows=float(lower_bound),
+        cpu=est.cpu,
+        confidence="derived",
+        algorithm=est.algorithm,
+        reason=f"xBound 下界裁剪 {lower_bound}; {est.reason}".rstrip("; "),
+    )
 from .nodes import (
     Aggregate,
     CteScan,
@@ -4050,6 +4064,7 @@ class Binder:
         edges = self._join_edges(where, schemas, extra_conditions)
         if not edges:
             return None, 0, []
+        lb, _key = self._xbound_pool_lower_bound(bindings, where, extra_conditions)
 
         # mask -> (估算, 顺序, 该顺序拼接出的 schema)
         best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]] = {}
@@ -4085,6 +4100,8 @@ class Binder:
                     equi_keys=len(keys),
                     build_side=choose_build_side(prev_est, right_est),
                 )
+                if mask == (1 << n) - 1:
+                    est = _clip_join_estimate(est, lb)
                 order = prev_order + (last,)
                 rank = (est.total, est.rows, est.cpu, order)
                 current = best.get(mask)
@@ -4101,9 +4118,70 @@ class Binder:
                         best[mask] = (est, order, merged)
         final = best[(1 << n) - 1]
         trace = self._trace_join_candidates(
-            bindings, where, extra_conditions, best, final[1]
+            bindings, where, extra_conditions, best, final[1], lb
         )
         return list(final[1]), len(best), trace
+
+    def _xbound_pool_lower_bound(
+        self, bindings, where, extra_conditions=()
+    ) -> tuple[int, str]:
+        """同键等值连接池的 xBound 可证明下界；统计不全时返回 (0, '')。"""
+        schemas = [schema for _node, schema in bindings]
+        edges = self._join_edges(where, schemas, extra_conditions)
+        if len(edges) < len(bindings) - 1 or where is None:
+            return 0, ""
+        candidates: set[str] = set()
+        for term in _conjuncts(where):
+            if (
+                isinstance(term, BinaryOp) and term.op == "="
+                and isinstance(term.left, ColumnRef)
+                and isinstance(term.right, ColumnRef)
+                and term.left.name.lower() == term.right.name.lower()
+            ):
+                candidates.add(term.left.name.lower())
+        for key in sorted(candidates):
+            stats_list = []
+            for schema in schemas:
+                col = next(
+                    (c for c in schema.columns if c.name == key and c.source_table),
+                    None,
+                )
+                if col is None:
+                    break
+                try:
+                    table = self.catalog.get_table(col.source_table)
+                except Exception:
+                    break
+                # 只有抽样行数=0 且自 ANALYZE 以来未被修改的统计才具备
+                # 严格下界保证；否则保守跳过。
+                if table.stats_sample_rows or table.rows_modified_since_analyze:
+                    break
+                st = table.column_stats.get(key)
+                if st is None:
+                    break
+                stats_list.append(st)
+            if len(stats_list) != len(schemas):
+                continue
+            # 确认每条连接边确实都在这同一个键上
+            ok = True
+            for i, j in edges:
+                merged = schemas[i].concat(schemas[j])
+                on_expr = self._cross_equalities(where, schemas[i], schemas[j])
+                if on_expr is None:
+                    ok = False
+                    break
+                keys, _ = self._equi_keys(on_expr, merged, len(schemas[i]))
+                if not keys or any(
+                    merged.columns[l].name != key or merged.columns[r].name != key
+                    for l, r in keys
+                ):
+                    ok = False
+                    break
+            if ok:
+                lb = join_size_lower_bound(stats_list, integer_keys=True)
+                if lb > 0:
+                    return lb, key
+        return 0, ""
 
     def _trace_join_candidates(
         self,
@@ -4112,6 +4190,7 @@ class Binder:
         extra_conditions,
         best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]],
         chosen: tuple[int, ...],
+        lower_bound: int = 0,
     ) -> list[tuple[str, float, float]]:
         """把「完整集合」上每个可行收尾顺序的代价整理成可展示的候选列表。
 
@@ -4146,6 +4225,7 @@ class Binder:
                 equi_keys=len(keys),
                 build_side=choose_build_side(prev_est, right_est),
             )
+            est = _clip_join_estimate(est, lower_bound)
             order = prev_order + (last,)
             label = ", ".join(labels[index] for index in order)
             rows.append((order, label, est.rows, est.cpu))
@@ -4304,6 +4384,11 @@ class Binder:
             bindings = self._pushdown_filters(bindings, where)
 
         node, schema = bindings[order[0]]
+        outer_lb = (
+            self._xbound_pool_lower_bound(bindings, where)[0]
+            if len(bindings) >= 3
+            else 0
+        )
         for index in order[1:]:
             sub_node, sub_schema = bindings[index]
             merged = schema.concat(sub_schema)
@@ -4339,12 +4424,12 @@ class Binder:
                     if reordered and index == order[-1]
                     else ()
                 ),
-                estimated=join_estimate(
+                estimated=_clip_join_estimate(join_estimate(
                     left_est,
                     right_est,
                     equi_keys=len(hash_keys),
                     build_side="left" if build_left else "right",
-                ),
+                ), outer_lb if index == order[-1] else 0),
             )
             schema = merged
 

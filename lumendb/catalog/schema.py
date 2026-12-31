@@ -180,6 +180,8 @@ class ColumnStats:
     null_frac: float = 0.0
     min_value: object = None
     max_value: object = None
+    #: 最小键频次（ℓ−∞）；只在全量 ANALYZE 时精确统计，抽样时为 0（未知）。
+    min_freq: int = 0
     #: 直方图：每项 ``(lo, hi, count)``。数值列等宽，字符串列等频；
     #: 空表示没有范围统计。
     histogram: list[tuple[object, object, int]] = field(default_factory=list)
@@ -236,6 +238,7 @@ class ColumnStats:
             "null_frac": float(self.null_frac),
             "min_value": self.min_value,
             "max_value": self.max_value,
+            "min_freq": int(self.min_freq),
             "histogram": [[lo, hi, int(count)] for lo, hi, count in self.histogram],
         }
 
@@ -250,6 +253,7 @@ class ColumnStats:
             null_frac=float(data.get("null_frac", 0.0)),
             min_value=data.get("min_value"),
             max_value=data.get("max_value"),
+            min_freq=int(data.get("min_freq", 0)),
             histogram=histogram,
         )
 

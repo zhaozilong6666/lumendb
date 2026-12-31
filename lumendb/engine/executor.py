@@ -4075,7 +4075,7 @@ class Executor:
             table.column_stats = {}
             for index, column in enumerate(table.columns):
                 nulls = 0
-                distinct = set()
+                counts: dict[object, int] = {}
                 # 样本里只出现一次的值。抽样外推要用它算 f1，见
                 # _estimate_distinct_count 的公式。
                 singletons = set()
@@ -4085,18 +4085,19 @@ class Executor:
                         nulls += 1
                         continue
                     try:
-                        seen = value in distinct
+                        seen = value in counts
                     except TypeError:
                         value = repr(value)
-                        seen = value in distinct
+                        seen = value in counts
                     if seen:
                         singletons.discard(value)
+                        counts[value] += 1
                     else:
-                        distinct.add(value)
+                        counts[value] = 1
                         singletons.add(value)
                 null_frac = (nulls / len(rows)) if rows else 0.0
                 n_distinct = _estimate_distinct_count(
-                    observed=len(distinct),
+                    observed=len(counts),
                     singletons=len(singletons),
                     sampled=len(rows) - nulls,
                     total=max(0, int(round(exact_rows * (1.0 - null_frac)))),
@@ -4105,7 +4106,11 @@ class Executor:
                     n_distinct=n_distinct,
                     null_frac=null_frac,
                 )
-                if column.type.is_numeric and n_distinct > 1:
+                # 全量 ANALYZE 才能得到精确 ℓ−∞（最小键频次）；抽样时
+                # 未知，保守置 0，让下游跳过依赖它的下界。
+                if stmt.sample is None and counts:
+                    stats.min_freq = min(counts.values())
+                if column.type.is_numeric and n_distinct >= 1:
                     numbers = [
                         float(values[index])
                         for values in rows
