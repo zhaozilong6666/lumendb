@@ -858,6 +858,11 @@ class Parser:
                         break
                 self._expect_punct("rparen", ")")
             self._expect_kw("AS")
+            # PostgreSQL / DuckDB 允许在 CTE 上显式声明物化意图；本库 CTE
+            # 统一按物化执行，因此两个提示词都接受而不改变语义。
+            if self._cur.is_keyword("NOT") and self._peek_kw("MATERIALIZED"):
+                self._advance()
+            self._match_kw("MATERIALIZED")
             self._expect_punct("lparen", "(")
             query = self._parse_query_expression()
             self._expect_punct("rparen", ")")

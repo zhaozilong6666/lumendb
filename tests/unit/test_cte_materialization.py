@@ -48,6 +48,23 @@ def test_materialized_cte_result_unchanged(db):
     assert rows == [(2, 2), (2, 3), (3, 2), (3, 3)]
 
 
+@pytest.mark.parametrize("hint", ["MATERIALIZED", "NOT MATERIALIZED"])
+def test_cte_materialization_hint_accepted(db, hint):
+    """DuckDB/PG 的 CTE 物化提示词不改变结果（差分对齐）。"""
+    _setup(db)
+    rows = db.execute_one(
+        f"WITH c AS {hint} (SELECT a FROM t WHERE a > 1) "
+        "SELECT a FROM c ORDER BY a"
+    ).rows
+    assert rows == [(2,), (3,)]
+
+
+def test_cte_stray_not_rejected(db):
+    """NOT 后面不是 MATERIALIZED 时不能吞掉关键字。"""
+    with pytest.raises(Exception):
+        db.execute_one("WITH c AS NOT (SELECT 1) SELECT * FROM c")
+
+
 def test_cte_referenced_three_times(db):
     """三次引用也只算一遍。"""
     _setup(db)
