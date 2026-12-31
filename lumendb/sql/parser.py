@@ -625,11 +625,9 @@ class Parser:
             or_replace = True
         unique = self._match_kw("UNIQUE") is not None
         if self._match_kw("TABLE"):
-            if or_replace:
-                raise self._error("OR REPLACE 只支持视图")
             if unique:
                 raise self._error("UNIQUE 只能用于 CREATE INDEX")
-            return self._parse_create_table()
+            return self._parse_create_table(or_replace=or_replace)
         if self._match_kw("INDEX"):
             if or_replace:
                 raise self._error("OR REPLACE 只支持视图")
@@ -941,18 +939,21 @@ class Parser:
             or_replace=or_replace,
         )
 
-    def _parse_create_table(self) -> Statement:
+    def _parse_create_table(self, or_replace: bool = False) -> Statement:
         if_not_exists = False
         if self._match_kw("IF"):
             self._expect_kw("NOT")
             self._expect_kw("EXISTS")
             if_not_exists = True
+        if or_replace and if_not_exists:
+            raise self._error("CREATE 不能同时指定 OR REPLACE 和 IF NOT EXISTS")
         name = self._parse_ident("表名")
         if self._match_kw("AS"):
             return CreateTableAs(
                 name=name,
                 query=self._parse_query_expression(),
                 if_not_exists=if_not_exists,
+                or_replace=or_replace,
             )
         self._expect_punct("lparen", "(")
         columns: list[ColumnDef] = []
@@ -971,6 +972,7 @@ class Parser:
             name=name,
             columns=columns,
             if_not_exists=if_not_exists,
+            or_replace=or_replace,
             constraints=constraints,
         )
 

@@ -721,6 +721,22 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
 - `COUNT(*)` 在没有 `GROUP BY` 且输入为空时返回 `0`，`SUM` 返回 `NULL`。
 - 除以 0 报错而不是返回 `NULL`。
 - `UPDATE` 的赋值表达式在**旧行**上求值（`SET a = a + 1` 语义正确）。
+- `CREATE OR REPLACE TABLE`（含 `CREATE OR REPLACE TABLE ... AS SELECT`）与
+  DuckDB 对齐：同事务内先删旧表再建新表，建表失败时旧表回滚保留；
+  旧表被视图/外键依赖时按 `DROP TABLE`（非 CASCADE）规则拒绝；
+  不能与 `IF NOT EXISTS` 同用。
+- CTE 接受 `AS MATERIALIZED` / `AS NOT MATERIALIZED` 提示词（PostgreSQL /
+  DuckDB 语法），本库 CTE 统一物化执行，提示不改变语义。
+- 聚合 `MODE`、`ARG_MAX(arg, val)`、`ARG_MIN(arg, val)`、
+  `APPROX_COUNT_DISTINCT` 与 DuckDB 对齐：`MODE` 忽略 NULL、平手顺序属
+  实现定义；`ARG_MAX/ARG_MIN` 忽略键为 NULL 的行、平手保留先出现者；
+  `APPROX_COUNT_DISTINCT` 采用精确去重计数（误差 0）。
+
+### 与 DuckDB 的有意差异
+
+- `1 / 0`：本库沿 PostgreSQL 语义报除零错误；DuckDB 返回 `inf`。
+- 无 `RETURNING` 的 `INSERT`：本库在 Python API 返回空结果集、在 PG wire
+  协议里通过命令标签返回影响行数；DuckDB 的 Python API 返回一行计数。
 
 ## 类型
 

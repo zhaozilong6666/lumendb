@@ -743,6 +743,7 @@ class CreateTable(Statement):
     name: str
     columns: list[ColumnDef]
     if_not_exists: bool = False
+    or_replace: bool = False
     constraints: list[TableConstraint] = field(default_factory=list)
 
 
@@ -786,6 +787,7 @@ class CreateTableAs(Statement):
     name: str
     query: Union[Select, CompoundSelect]
     if_not_exists: bool = False
+    or_replace: bool = False
 
 
 @dataclass

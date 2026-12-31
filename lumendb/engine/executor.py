@@ -1605,10 +1605,16 @@ class Executor:
         if self._catalog.has_table(stmt.name):
             if stmt.if_not_exists:
                 return Result(tag="CREATE TABLE", notice="表已存在，已跳过")
-            raise TableAlreadyExistsError(
-                f"表 {stmt.name!r} 已存在",
-                hint="使用 DROP TABLE 后再建",
-            )
+            if stmt.or_replace:
+                # 与 DROP + CREATE 同事务：新表建表失败时 undo_log 会把旧表还原。
+                self._drop_table(
+                    DropTable(names=[stmt.name], if_exists=True), txn
+                )
+            else:
+                raise TableAlreadyExistsError(
+                    f"表 {stmt.name!r} 已存在",
+                    hint="使用 DROP TABLE 后再建",
+                )
 
         columns = [_to_column(c) for c in stmt.columns]
         by_name = {c.name: c for c in columns}
@@ -2465,10 +2471,15 @@ class Executor:
         if self._catalog.has_table(stmt.name):
             if stmt.if_not_exists:
                 return Result(tag="CREATE TABLE", notice="表已存在，已跳过")
-            raise TableAlreadyExistsError(
-                f"表 {stmt.name!r} 已存在",
-                hint="使用 DROP TABLE 后再建",
-            )
+            if stmt.or_replace:
+                self._drop_table(
+                    DropTable(names=[stmt.name], if_exists=True), txn
+                )
+            else:
+                raise TableAlreadyExistsError(
+                    f"表 {stmt.name!r} 已存在",
+                    hint="使用 DROP TABLE 后再建",
+                )
 
         plan, out_cols = self.binder.bind_select(stmt.query)
         columns: list[Column] = []
