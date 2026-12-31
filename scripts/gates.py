@@ -84,6 +84,8 @@ ORACLE_TESTS = (
     "tests/stress/test_duplicate_value_isolation_oracle.py",
     "tests/unit/test_cardinality_lower_bound_oracle.py",
     "tests/unit/test_branch_flip_analysis_oracle.py",
+    "tests/unit/test_partbound_upper_bound_oracle.py",
+    "tests/stress/test_cv_rules_serializability_oracle.py",
 )
 
 
