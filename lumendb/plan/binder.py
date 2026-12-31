@@ -140,7 +140,11 @@ STAT_AGGREGATES = frozenset({
 })
 
 AGGREGATE_FUNCTIONS = frozenset(
-    {"COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "GROUP_CONCAT", "LIST", "ARRAY_AGG"}
+    {
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "GROUP_CONCAT",
+        "LIST", "ARRAY_AGG", "MODE", "ARG_MAX", "ARG_MIN",
+        "APPROX_COUNT_DISTINCT",
+    }
 ) | STAT_AGGREGATES
 
 #: 不看参数的窗口函数：行号与排名（含分布排名）。
@@ -455,6 +459,18 @@ class _Accumulator:
         if kind == "COUNT" and self.spec.arg is None:
             self.count += 1
             return
+        if kind in ("ARG_MAX", "ARG_MIN"):
+            value = self.spec.arg(ctx)
+            key = self.spec.extra(ctx)
+            if key is None:
+                return
+            # 首次或严格优于当前极值才替换；平手保留先出现者（对齐 DuckDB）。
+            if self.best is None or (
+                (key > self.best) if kind == "ARG_MAX" else (key < self.best)
+            ):
+                self.best = key
+                self.total = value
+            return
         if kind in ("LIST", "ARRAY_AGG"):
             raw = self.spec.arg(ctx)
             if self.spec.distinct:
@@ -465,6 +481,14 @@ class _Accumulator:
             return
         value = self.spec.arg(ctx)
         if value is None:
+            return
+        if kind == "APPROX_COUNT_DISTINCT":
+            # 精确去重计数是近似计数的严格更强实现（误差 0）；小数据集与
+            # DuckDB 的 HyperLogLog 结果一致。
+            self.seen.add(value)
+            return
+        if kind == "MODE":
+            self.values.append(value)
             return
         if kind in ("STRING_AGG", "GROUP_CONCAT"):
             if self.spec.distinct:
@@ -557,6 +581,21 @@ class _Accumulator:
             return (self.total / self.count) if self.count else None
         if kind in ("MIN", "MAX"):
             return self.best
+        if kind in ("ARG_MAX", "ARG_MIN"):
+            return self.total
+        if kind == "APPROX_COUNT_DISTINCT":
+            return len(self.seen)
+        if kind == "MODE":
+            if not self.values:
+                return None
+            freq: dict = {}
+            for v in self.values:
+                freq[v] = freq.get(v, 0) + 1
+            try:
+                # 频次最高者胜；平手取最小值（对齐 DuckDB MODE）。
+                return min(freq.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            except TypeError as exc:
+                raise TypeMismatchError("MODE 的参数必须是可比较类型") from exc
         if kind in ("VARIANCE", "VAR_SAMP", "STDDEV", "STDDEV_SAMP", "VAR_POP", "STDDEV_POP"):
             sample = kind not in ("VAR_POP", "STDDEV_POP")
             if self.count < (2 if sample else 1):
@@ -1545,6 +1584,18 @@ class Binder:
                 kind, arg_fn, expr.distinct, TypeSpec(DataType.TEXT),
                 extra=delim_fn, filter=filter_fn, order_fns=tuple(order_fns),
             )
+        if kind in ("ARG_MAX", "ARG_MIN"):
+            if len(expr.args) != 2:
+                raise TypeMismatchError(f"{kind} 需要 2 个参数：{kind}(arg, val)")
+            with self._windows_disallowed():
+                arg_fn, arg_type = self.compile(expr.args[0], schema, allow_agg=False)
+                val_fn, val_type = self.compile(expr.args[1], schema, allow_agg=False)
+            if not val_type.unknown and not val_type.is_numeric:
+                raise TypeMismatchError(f"{kind} 的第二个参数需要数值", detail=f"实际类型 {val_type.sql}")
+            return AggSpec(
+                kind, arg_fn, expr.distinct, arg_type, extra=val_fn,
+                filter=filter_fn, order_fns=tuple(order_fns),
+            )
         if kind in ("LIST", "ARRAY_AGG"):
             if len(expr.args) != 1:
                 raise TypeMismatchError(f"{kind} 需要且只需要 1 个参数")
@@ -1630,6 +1681,8 @@ class Binder:
             "AVG": TypeSpec(DataType.FLOAT),
             "MIN": arg_type,
             "MAX": arg_type,
+            "MODE": arg_type,
+            "APPROX_COUNT_DISTINCT": TypeSpec(DataType.BIGINT),
         }[kind]
         return AggSpec(kind, arg_fn, expr.distinct, result, filter=filter_fn,
                        order_fns=tuple(order_fns))
