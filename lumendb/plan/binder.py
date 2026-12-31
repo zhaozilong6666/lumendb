@@ -2762,6 +2762,8 @@ class Binder:
                         f"ORDER BY 列序号 {ordinal} 超出输出列范围 1..{len(proj_cols)}",
                         hint="列序号从 1 开始，且不能超过 SELECT 输出列数",
                     )
+            elif isinstance(item.expr, Literal):
+                raise BinderError("ORDER BY non-integer literal has no effect.")
             if index is None:
                 if isinstance(item.expr, ColumnRef):
                     src_col = item.expr.name.lower()
@@ -6200,16 +6202,30 @@ def _replace(args):
     return _call, _TEXT_TYPE
 
 
-def _trim(args):
-    if len(args) != 1:
-        raise TypeMismatchError("TRIM 需要 1 个参数")
+def _trim(args, side: str = "both"):
+    if len(args) not in (1, 2):
+        raise TypeMismatchError(f"{side.upper()} 需要 1 或 2 个参数")
     fn, spec = args[0]
     if spec.kind not in (DataType.TEXT, DataType.VARCHAR):
-        raise TypeMismatchError("TRIM 需要字符串参数", detail=f"实际 {spec.sql}")
+        raise TypeMismatchError(f"{side.upper()} 需要字符串参数", detail=f"实际 {spec.sql}")
+    chars_fn = args[1][0] if len(args) == 2 else None
 
     def _call(ctx):
         value = fn(ctx)
-        return None if value is None else value.strip()
+        if value is None:
+            return None
+        chars = None
+        if chars_fn is not None:
+            chars_val = chars_fn(ctx)
+            if chars_val is None:
+                return None
+            chars = _text_arg(chars_val, side.upper())
+        text = _text_arg(value, side.upper())
+        if side == "left":
+            return text.lstrip(chars)
+        if side == "right":
+            return text.rstrip(chars)
+        return text.strip(chars)
 
     return _call, _TEXT_TYPE
 
@@ -7116,6 +7132,25 @@ def _list_extract(args):
     return _call, seq_type.element or TypeSpec(DataType.TEXT)
 
 
+def _list_endpoint(name: str, index: int):
+    def _make(args):
+        if len(args) != 1:
+            _scalar_error(name, len(args), 1)
+        seq_fn, seq_type = args[0]
+
+        def _call(ctx):
+            seq = seq_fn(ctx)
+            if seq is None:
+                return None
+            if not isinstance(seq, (list, tuple)):
+                raise TypeMismatchError(f"{name} 的参数必须是列表")
+            return seq[index] if -len(seq) <= index < len(seq) else None
+
+        return _call, seq_type.element or TypeSpec(DataType.TEXT)
+
+    return _make
+
+
 def _list_concat(args):
     fns = [fn for fn, _ in args]
     elem = _combine_types([t.element for _, t in args if t.element is not None])
@@ -7143,22 +7178,32 @@ def _require_list(value, name):
 
 
 def _list_sort(args):
-    if len(args) != 1:
+    if len(args) not in (1, 2):
         _scalar_error("LIST_SORT", len(args), 1)
     seq_fn, seq_type = args[0]
+    direction_fn = args[1][0] if len(args) == 2 else None
 
     def _call(ctx):
         seq = seq_fn(ctx)
         if seq is None:
             return None
-        return sorted(
+        order = "ASC" if direction_fn is None else _text_arg(direction_fn(ctx), "LIST_SORT").upper()
+        if order not in ("ASC", "DESC"):
+            raise TypeMismatchError("LIST_SORT 的第二参数必须是 ASC 或 DESC")
+        result = sorted(
             _require_list(seq, "LIST_SORT"),
             key=lambda v: (
                 v is None,
                 0 if isinstance(v, (int, float)) and not isinstance(v, bool) else 1,
                 v if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v),
             ),
+            reverse=order == "DESC",
         )
+        if order == "DESC":
+            # NULL 永远排在最后，DESC 时不能随 reverse 翻到最前
+            non_null = [v for v in result if v is not None]
+            result = non_null + [None] * (len(result) - len(non_null))
+        return result
 
     return _call, TypeSpec(DataType.TEXT, element=seq_type.element)
 
@@ -7486,6 +7531,8 @@ _SCALAR_FUNCTIONS.update({
     "SUBSTRING": _substr,
     "REPLACE": _replace,
     "TRIM": _trim,
+    "LTRIM": lambda args: _trim(args, "left"),
+    "RTRIM": lambda args: _trim(args, "right"),
     "CONCAT": _concat,
     "CONCAT_WS": _concat_ws,
     "GENERATE_SERIES": _scalar_generate_series,
@@ -7507,6 +7554,8 @@ _SCALAR_FUNCTIONS.update({
     "LIST_VALUE": _list_value,
     "LIST_CONTAINS": _list_contains,
     "LIST_EXTRACT": _list_extract,
+    "LIST_FIRST": _list_endpoint("LIST_FIRST", 0),
+    "LIST_LAST": _list_endpoint("LIST_LAST", -1),
     "LIST_CONCAT": _list_concat,
     "LIST_SORT": _list_sort,
     "LIST_REVERSE": _list_reverse,
@@ -7638,6 +7687,33 @@ def _repeat(args):
     return _call, _TEXT_TYPE
 
 
+def _pad(args, left: bool):
+    name = "LPAD" if left else "RPAD"
+    if len(args) not in (2, 3):
+        _scalar_error(name, len(args), 2)
+    s_fn, n_fn = (a[0] for a in args[:2])
+    fill_fn = args[2][0] if len(args) == 3 else None
+
+    def _call(ctx):
+        s, n = s_fn(ctx), n_fn(ctx)
+        if s is None or n is None:
+            return None
+        s = _text_arg(s, name)
+        n = _int_arg(n, name)
+        if n <= 0:
+            return ""
+        if n <= len(s):
+            return s[:n]
+        fill = " " if fill_fn is None else _text_arg(fill_fn(ctx), name)
+        need = n - len(s)
+        if not fill:
+            raise TypeMismatchError(f"Insufficient padding in {name}")
+        pad = (fill * ((need + len(fill) - 1) // len(fill)))[:need]
+        return pad + s if left else s + pad
+
+    return _call, _TEXT_TYPE
+
+
 def _reverse(args):
     if len(args) != 1:
         _scalar_error("REVERSE", len(args), 1)
@@ -7727,12 +7803,16 @@ _SCALAR_FUNCTIONS.update({
     "LEFT": _str_slice_fun("LEFT", is_left=True),
     "RIGHT": _str_slice_fun("RIGHT", is_left=False),
     "REPEAT": _repeat,
+    "LPAD": lambda args: _pad(args, True),
+    "RPAD": lambda args: _pad(args, False),
     "REVERSE": _reverse,
     "INSTR": _instr,
+    "STRPOS": _instr,
     "MD5": _hash("MD5", "md5"),
     "SHA256": _hash("SHA256", "sha256"),
     "SHA1": _hash("SHA1", "sha1"),
     "LIST_SUM": _list_agg_shortcut("LIST_SUM", sum),
+    "LIST_ANY_VALUE": _list_agg_shortcut("LIST_ANY_VALUE", lambda v: v[0]),
     "LIST_AVG": _list_agg_shortcut("LIST_AVG", lambda v: sum(v) / len(v), _FLOAT_TYPE),
     "LIST_MIN": _list_agg_shortcut("LIST_MIN", min),
     "LIST_MAX": _list_agg_shortcut("LIST_MAX", max),

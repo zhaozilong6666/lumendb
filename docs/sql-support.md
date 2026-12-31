@@ -727,6 +727,9 @@ TRUNCATE [TABLE] table [, ...] [CASCADE | RESTRICT];
   不能与 `IF NOT EXISTS` 同用。
 - `DROP MACRO [IF EXISTS] name` 与 DuckDB 对齐；宏创建/替换/删除都会推进
   `schema_version`，确保 `parse_sql` 缓存的 AST 不会命中过期计划。
+- 字符串/列表标量函数补齐：`TRIM/LTRIM/RTRIM` 可选字符集、`LPAD/RPAD`、
+  `STRPOS`、`LIST_FIRST/LIST_LAST/LIST_ANY_VALUE`、`LIST_SORT(list, 'ASC'|'DESC')`；
+  `ORDER BY` 非整数常量字面量按 DuckDB 抛 `BinderError`。
 - CTE 接受 `AS MATERIALIZED` / `AS NOT MATERIALIZED` 提示词（PostgreSQL /
   DuckDB 语法），本库 CTE 统一物化执行，提示不改变语义。
 - 聚合 `MODE`、`ARG_MAX(arg, val)`、`ARG_MIN(arg, val)`、
