@@ -340,3 +340,55 @@ def join_size_lower_bound(
         rearranged = sum(asc[i] * desc_prefix[overlap - 1 - i] for i in range(overlap))
         bound = max(bound, rearranged * others)
     return bound
+
+
+def _ceil_sqrt_int(value: int) -> int:
+    """精确整数 ceil(sqrt(value))，避免浮点舍入破坏上界保证。"""
+    root = math.isqrt(value)
+    return root if root * root == value else root + 1
+
+
+def partbound_join_upper_bound(
+    column_stats: Sequence[object], *, integer_keys: bool = True
+) -> int | None:
+    """共享哈希分区上的可证明同键连接基数上界（PartBound Eq.2 特例）。
+
+    文献依据：He et al., *PartBound: Optimizing Shared Partitions for
+    Cardinality Bounds* (arXiv:2612.45119) 的 Eq.(2)/(3) 与 §3.2。
+
+    所有列按同一个确定性键哈希 ``h(x) = (x % K)`` 划分到 K 个共享组，
+    每组保存 ``(rows, l2_sq, max_freq)``；组边界只依赖键本身，因此跨表
+    一致。对任意同键内连接，在每组上先对前两列用 Cauchy–Schwarz，
+    其余列用组最大频次 ℓ∞，求和得到严格上界：
+
+        N <= Σ_G ceil_sqrt(l2_1(G) · l2_2(G)) · Π_{k>=3} max_freq_k(G)
+
+    抽样统计、缺统计或非整数键返回 None（保守不裁剪）。
+    """
+    n = len(column_stats)
+    if n < 2 or not integer_keys:
+        return None
+    groups_list: list[list[list[int]]] = []
+    for stats in column_stats:
+        groups = getattr(stats, "part_groups", [])
+        if not isinstance(groups, list) or len(groups) != 8:
+            return None
+        if any(
+            not isinstance(g, (list, tuple))
+            or len(g) != 3
+            or any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0
+                for v in g
+            )
+            for g in groups
+        ):
+            return None
+        groups_list.append([list(g) for g in groups])
+    total = 0
+    for i in range(8):
+        g0, g1 = groups_list[0][i], groups_list[1][i]
+        term = _ceil_sqrt_int(g0[1] * g1[1])
+        for stats in groups_list[2:]:
+            term *= stats[i][2]
+        total += term
+    return total

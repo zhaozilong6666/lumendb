@@ -74,7 +74,7 @@ def _run(db: Database, sql: str):
     [
         ("disable_join_dp", ("Binder._choose_join_order", lambda self, b, w, e=(): (None, 0, []))),
         ("disable_predicate_pushdown", ("Binder._pushdown_filters", lambda self, b, w: b)),
-        ("disable_xbound_clip", ("binder._clip_join_estimate", lambda est, lb: est)),
+        ("disable_xbound_clip", ("binder._clip_join_estimate", lambda est, lb, ub=None: est)),
     ],
 )
 def test_flipping_off_enabled_optimization_is_not_better(db, monkeypatch, flip_name, patch):
@@ -99,7 +99,7 @@ def test_xbound_branch_reduces_q_error_under_underestimation(db, monkeypatch):
     actual = db.execute_one(sql).rows[0][0]
     _, on_cost, on_lines = _run(db, sql)
     assert any("xBound 下界裁剪" in ln for ln in on_lines), on_lines
-    monkeypatch.setattr(binder_module, "_clip_join_estimate", lambda est, lb: est)
+    monkeypatch.setattr(binder_module, "_clip_join_estimate", lambda est, lb, ub=None: est)
     _, off_cost, off_lines = _run(db, sql)
     on_est = _estimated_rows(on_lines)
     off_est = _estimated_rows(off_lines)

@@ -4127,6 +4127,28 @@ class Executor:
                 if stmt.sample is None and counts:
                     stats.min_freq = min(counts.values())
                     stats.degree_prefix = sorted(counts.values())[:256]
+                    # PartBound 共享分区：按 h(x)=x%8 分桶，桶定义只依赖
+                    # 键值，因此跨表一致；非整数键不生成摘要。
+                    groups = [[0, 0, 0] for _ in range(8)]
+                    integral = True
+                    for key, count in counts.items():
+                        if isinstance(key, bool) or not isinstance(key, (int, float)):
+                            integral = False
+                            break
+                        try:
+                            ki = int(key)
+                            if float(key) != ki:
+                                integral = False
+                                break
+                        except (TypeError, ValueError, OverflowError):
+                            integral = False
+                            break
+                        g = groups[ki % 8]
+                        g[0] += count
+                        g[1] += count * count
+                        g[2] = max(g[2], count)
+                    if integral:
+                        stats.part_groups = groups
                 if column.type.is_numeric and n_distinct >= 1:
                     numbers = [
                         float(values[index])

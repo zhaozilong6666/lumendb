@@ -95,6 +95,7 @@ from .cost import (
     index_access_estimate,
     join_estimate,
     join_size_lower_bound,
+    partbound_join_upper_bound,
     limit_estimate,
     project_estimate,
     scan_estimate,
@@ -104,16 +105,26 @@ from .cost import (
 )
 
 
-def _clip_join_estimate(est: CostEstimate, lower_bound: int) -> CostEstimate:
-    """用 xBound 严格下界从下方裁剪连接行数估算，不改变 CPU 项。"""
-    if lower_bound <= est.rows:
+def _clip_join_estimate(
+    est: CostEstimate, lower_bound: int, upper_bound: int | None = None
+) -> CostEstimate:
+    """用 xBound 下界 / PartBound 上界夹逼连接行数估算，不改变 CPU 项。"""
+    rows = est.rows
+    notes = []
+    if lower_bound > rows:
+        rows = float(lower_bound)
+        notes.append(f"xBound 下界裁剪 {lower_bound}")
+    if upper_bound is not None and lower_bound <= upper_bound < rows:
+        rows = float(max(upper_bound, 1))
+        notes.append(f"PartBound 上界裁剪 {upper_bound}")
+    if not notes:
         return est
     return CostEstimate(
-        rows=float(lower_bound),
+        rows=rows,
         cpu=est.cpu,
         confidence="derived",
         algorithm=est.algorithm,
-        reason=f"xBound 下界裁剪 {lower_bound}; {est.reason}".rstrip("; "),
+        reason=f"{'; '.join(notes)}; {est.reason}".rstrip("; "),
     )
 from .nodes import (
     Aggregate,
@@ -4083,7 +4094,7 @@ class Binder:
         edges = self._join_edges(where, schemas, extra_conditions)
         if not edges:
             return None, 0, []
-        lb, _key = self._xbound_pool_lower_bound(bindings, where, extra_conditions)
+        lb, ub, _key = self._xbound_pool_bounds(bindings, where, extra_conditions)
 
         # mask -> (估算, 顺序, 该顺序拼接出的 schema)
         best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]] = {}
@@ -4120,7 +4131,7 @@ class Binder:
                     build_side=choose_build_side(prev_est, right_est),
                 )
                 if mask == (1 << n) - 1:
-                    est = _clip_join_estimate(est, lb)
+                    est = _clip_join_estimate(est, lb, ub or None)
                 order = prev_order + (last,)
                 rank = (est.total, est.rows, est.cpu, order)
                 current = best.get(mask)
@@ -4137,7 +4148,7 @@ class Binder:
                         best[mask] = (est, order, merged)
         final = best[(1 << n) - 1]
         trace = self._trace_join_candidates(
-            bindings, where, extra_conditions, best, final[1], lb
+            bindings, where, extra_conditions, best, final[1], lb, ub or None
         )
         return list(final[1]), len(best), trace
 
@@ -4145,10 +4156,16 @@ class Binder:
         self, bindings, where, extra_conditions=()
     ) -> tuple[int, str]:
         """同键等值连接池的 xBound 可证明下界；统计不全时返回 (0, '')。"""
+        return self._xbound_pool_bounds(bindings, where, extra_conditions)[:2]
+
+    def _xbound_pool_bounds(
+        self, bindings, where, extra_conditions=()
+    ) -> tuple[int, int, str]:
+        """同键等值连接池的 (xBound 下界, PartBound 上界, 键名)。"""
         schemas = [schema for _node, schema in bindings]
         edges = self._join_edges(where, schemas, extra_conditions)
         if len(edges) < len(bindings) - 1 or where is None:
-            return 0, ""
+            return 0, 0, ""
         candidates: set[str] = set()
         for term in _conjuncts(where):
             if (
@@ -4198,9 +4215,10 @@ class Binder:
                     break
             if ok:
                 lb = join_size_lower_bound(stats_list, integer_keys=True)
-                if lb > 0:
-                    return lb, key
-        return 0, ""
+                ub = partbound_join_upper_bound(stats_list, integer_keys=True)
+                if lb > 0 or ub is not None:
+                    return lb, (ub if ub is not None else 0), key
+        return 0, 0, ""
 
     def _trace_join_candidates(
         self,
@@ -4210,6 +4228,7 @@ class Binder:
         best: dict[int, tuple[CostEstimate, tuple[int, ...], Schema]],
         chosen: tuple[int, ...],
         lower_bound: int = 0,
+        upper_bound: int | None = None,
     ) -> list[tuple[str, float, float]]:
         """把「完整集合」上每个可行收尾顺序的代价整理成可展示的候选列表。
 
@@ -4244,7 +4263,7 @@ class Binder:
                 equi_keys=len(keys),
                 build_side=choose_build_side(prev_est, right_est),
             )
-            est = _clip_join_estimate(est, lower_bound)
+            est = _clip_join_estimate(est, lower_bound, upper_bound)
             order = prev_order + (last,)
             label = ", ".join(labels[index] for index in order)
             rows.append((order, label, est.rows, est.cpu))
@@ -4403,10 +4422,10 @@ class Binder:
             bindings = self._pushdown_filters(bindings, where)
 
         node, schema = bindings[order[0]]
-        outer_lb = (
-            self._xbound_pool_lower_bound(bindings, where)[0]
+        outer_lb, outer_ub = (
+            self._xbound_pool_bounds(bindings, where)[:2]
             if len(bindings) >= 3
-            else 0
+            else (0, 0)
         )
         for index in order[1:]:
             sub_node, sub_schema = bindings[index]
@@ -4443,12 +4462,16 @@ class Binder:
                     if reordered and index == order[-1]
                     else ()
                 ),
-                estimated=_clip_join_estimate(join_estimate(
-                    left_est,
-                    right_est,
-                    equi_keys=len(hash_keys),
-                    build_side="left" if build_left else "right",
-                ), outer_lb if index == order[-1] else 0),
+                estimated=_clip_join_estimate(
+                    join_estimate(
+                        left_est,
+                        right_est,
+                        equi_keys=len(hash_keys),
+                        build_side="left" if build_left else "right",
+                    ),
+                    outer_lb if index == order[-1] else 0,
+                    (outer_ub or None) if index == order[-1] else None,
+                ),
             )
             schema = merged
 

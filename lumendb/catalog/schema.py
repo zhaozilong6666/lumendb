@@ -184,6 +184,9 @@ class ColumnStats:
     min_freq: int = 0
     #: 最小键频次升序前缀（ℓ₀ 重排下界用）；有界保留，避免高基数列撑大目录。
     degree_prefix: list[int] = field(default_factory=list)
+    #: 共享键哈希分区摘要 [rows, ℓ₂², ℓ∞] × 8（PartBound 上界用）；
+    #: 只对全量 ANALYZE 的整数键填充，抽样时为空。
+    part_groups: list[list[int]] = field(default_factory=list)
     #: 直方图：每项 ``(lo, hi, count)``。数值列等宽，字符串列等频；
     #: 空表示没有范围统计。
     histogram: list[tuple[object, object, int]] = field(default_factory=list)
@@ -242,6 +245,7 @@ class ColumnStats:
             "max_value": self.max_value,
             "min_freq": int(self.min_freq),
             "degree_prefix": [int(v) for v in self.degree_prefix],
+            "part_groups": [[int(v) for v in g] for g in self.part_groups],
             "histogram": [[lo, hi, int(count)] for lo, hi, count in self.histogram],
         }
 
@@ -258,6 +262,7 @@ class ColumnStats:
             max_value=data.get("max_value"),
             min_freq=int(data.get("min_freq", 0)),
             degree_prefix=[int(v) for v in data.get("degree_prefix", [])],
+            part_groups=[[int(v) for v in g] for g in data.get("part_groups", [])],
             histogram=histogram,
         )
 
