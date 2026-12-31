@@ -81,6 +81,7 @@ ORACLE_TESTS = (
     "tests/stress/test_write_specific_serializability_oracle.py",
     "tests/unit/test_equivalent_data_construction_oracle.py",
     "tests/unit/test_plan_regret_consistency_oracle.py",
+    "tests/stress/test_duplicate_value_isolation_oracle.py",
 )
 
 
