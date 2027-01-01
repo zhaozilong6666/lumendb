@@ -5700,7 +5700,10 @@ class Executor:
         建议规则（对齐 AIM/AutoIndexer 的"真实信号驱动"思想）：
         - 只对有谓词命中的列给建议；已有单列索引的列不重复建议；
         - 分值 = eq×3 + range×2 + in×1（等值对索引收益最大，范围次之）；
-        - 分值 > 0 的列按分值降序输出，并给出可直接执行的 CREATE INDEX。
+        - 分值 > 0 的列按分值降序输出，并给出可直接执行的 CREATE INDEX；
+        - 成本意识（AIM 式写放大权衡）：输出估计索引条目数；表更新 churn
+          高（``rows_modified_since_analyze`` > 行数 10%）时在建议后附写放大
+          警告——索引维护成本与收益要一起看。
         """
         tables = []
         if stmt.table is not None:
@@ -5725,14 +5728,23 @@ class Executor:
                 score = counts["eq"] * 3 + counts["range"] * 2 + counts["in"] * 1
                 if score > 0:
                     scored.append((column, score))
+            churn = table.rows_modified_since_analyze
+            row_count = table.row_count_hint or 0
             for column, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
                 counts = cols[column]
+                sql = f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})"
+                if row_count > 0 and churn > row_count * 0.1:
+                    sql += (
+                        "  -- 注意：表更新 churn 高（"
+                        f"{churn}/{row_count}），索引维护成本大，确认读写比"
+                    )
                 rows.append(
                     (
                         table.name,
                         column,
                         f"eq={counts['eq']} range={counts['range']} in={counts['in']}",
-                        f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})",
+                        f"entries≈{row_count}",
+                        sql,
                     )
                 )
         return Result(
@@ -5741,6 +5753,7 @@ class Executor:
                 ColumnMeta("table", TypeSpec(DataType.TEXT)),
                 ColumnMeta("column", TypeSpec(DataType.TEXT)),
                 ColumnMeta("usage", TypeSpec(DataType.TEXT)),
+                ColumnMeta("entries", TypeSpec(DataType.TEXT)),
                 ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
             ],
         )

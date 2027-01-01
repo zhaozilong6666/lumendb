@@ -72,7 +72,7 @@ def test_suggestion_sql_is_executable():
     for _ in range(2):
         db.execute_one("SELECT * FROM t WHERE id = 5")
     res = db.execute_one("SHOW INDEX SUGGESTIONS FOR t")
-    sql = res.rows[0][3]
+    sql = res.rows[0][4]
     assert sql.startswith("CREATE INDEX ix_t_id ON t (id)")
     db.execute_one(sql)
     res2 = db.execute_one("SHOW INDEX SUGGESTIONS FOR t")
@@ -98,6 +98,19 @@ def test_unknown_table_raises():
     except Exception:
         raised = True
     assert raised
+
+
+def test_high_churn_gets_write_amplification_warning():
+    """成本意识：更新 churn 高（>10% 行数）时建议附写放大警告。"""
+    db = _make_db()
+    for _ in range(2):
+        db.execute_one("SELECT * FROM t WHERE id = 5")
+    # 25 次 UPDATE 超过 200 行的 10% churn
+    for i in range(25):
+        db.execute_one(f"UPDATE t SET score = {i} WHERE id = {i}")
+    res = db.execute_one("SHOW INDEX SUGGESTIONS FOR t")
+    sql = res.rows[0][4]
+    assert "注意" in sql and "churn" in sql
 
 
 def test_all_tables_suggestion():

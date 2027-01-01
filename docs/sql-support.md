@@ -618,7 +618,9 @@ SHOW INDEX SUGGESTIONS [FOR table];
                          -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数，
                          -- 对高频谓词列 + 尚无单列索引的列给出 CREATE INDEX。
-                         -- 分值 = eq×3 + range×2 + in×1，降序输出；只读
+                         -- 分值 = eq×3 + range×2 + in×1，降序输出；附估计索引
+                         -- 条目数；表更新 churn > 行数 10% 时建议附写放大警告；
+                         -- 只读
 SHOW CLUSTER SUGGESTIONS [FOR table];
                          -- 聚集度反馈驱动（workload-aware reclustering 式）：
                          -- 对被范围谓词命中的数值列检查页级 zone map 聚集度，
