@@ -4591,6 +4591,7 @@ class Binder:
                 hash_keys=hash_keys,
                 hash_labels=hash_labels,
                 build_left=build_left,
+                join_eqs=_join_eq_pairs(on_expr),
                 order_reason=(
                     "o3" if getattr(self, "_o3_selected", False) else "dp"
                 ) if reordered else "",
@@ -5546,6 +5547,7 @@ class Binder:
                 hash_keys, hash_labels = self._equi_keys(
                     on_ast, merged_on if coalesce_cols else merged, len(schema)
                 )
+            join_eqs = _join_eq_pairs(on_ast)
             left_est = self._node_estimate(node)
             right_est = self._node_estimate(right_node)
             build_left = (
@@ -5562,6 +5564,7 @@ class Binder:
                 hash_keys=hash_keys,
                 hash_labels=hash_labels,
                 build_left=build_left,
+                join_eqs=join_eqs,
                 estimated=join_estimate(
                     left_est,
                     right_est,
@@ -6092,6 +6095,30 @@ def _conjuncts(expr: Expr) -> Iterator[Expr]:
         yield from _conjuncts(expr.right)
     else:
         yield expr
+
+
+def _join_eq_pairs(on) -> tuple[tuple[str, str], ...]:
+    """ON 里的等值连接列对 → ``((表, 列), (表, 列))``（workload 统计用）。
+
+    表名按书写形式取（可能是别名）：别名场景统计会落在别名下，顾问只是
+    不建议该列，不是错误。OR/NOT 内的等值不当作连接键（与哈希连接同语义）。
+    """
+    pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    if on is None:
+        return ()
+    for expr in _conjuncts(on):
+        if not isinstance(expr, BinaryOp) or expr.op != "=":
+            continue
+        left, right = expr.left, expr.right
+        if not isinstance(left, ColumnRef) or not isinstance(right, ColumnRef):
+            continue
+        pairs.append(
+            (
+                (left.table.lower() if left.table else "", left.name.lower()),
+                (right.table.lower() if right.table else "", right.name.lower()),
+            )
+        )
+    return tuple(pairs)
 
 
 def _contains_aggregate(expr: Expr) -> bool:

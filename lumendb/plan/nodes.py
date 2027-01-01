@@ -475,6 +475,10 @@ class Join(PlanNode):
     build_left: bool = False
     #: 连接顺序的来源；``dp`` 表示绑定阶段重排过，空表示按 SQL 书写顺序
     order_reason: str = ""
+    #: ON 等值连接列的 (表, 列) 对（workload 统计用：连接查询的连接列也计入
+    #: 索引顾问的反馈信号；表名按书写形式，别名场景可能落空——漏统计只是不
+    #: 建议，不是错误）
+    join_eqs: tuple[tuple[str, str], ...] = ()
     #: 动态规划搜索过的状态数；0 表示没有走连接顺序枚举
     dp_candidates: int = 0
     #: 候选顺序的逐项代价，形如 ``(顺序标签, rows, cpu)``；EXPLAIN 展开用

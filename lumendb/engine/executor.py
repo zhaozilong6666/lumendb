@@ -102,6 +102,7 @@ from ..sql.ast import (
     ShowHistoryWindow,
     ShowIndexSuggestion,
     ShowClusterSuggestion,
+    ShowUnusedIndexes,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -303,6 +304,9 @@ class Executor:
         #: 索引顾问的 workload 统计：table -> column -> {"eq"/"range"/"in": n}
         #: 每次 Scan 节点求值时累计（只读，不影响执行计划）。
         self._workload: dict[str, dict[str, dict[str, int]]] = {}
+        #: 索引使用统计（AutoIndexer 式 idx_scan）：table -> index_name ->
+        #: 被 IndexScan/IndexRangeScan 命中的次数；ANALYZE 时清零（统计窗口）。
+        self._index_usage: dict[str, dict[str, int]] = {}
         #: 当前语句的 ``$n`` 绑定值；run() 每次覆盖，子查询 binder 共享
         self._params: list[Any] = []
         #: 当前语句的 CTE 作用域；子查询执行时复用
@@ -521,6 +525,8 @@ class Executor:
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
                 return self._show_cluster_suggestions(stmt)
+            if isinstance(stmt, ShowUnusedIndexes):
+                return self._show_unused_indexes(stmt)
             if isinstance(stmt, Tune):
                 return self._tune(stmt, txn)
             if isinstance(stmt, Explain):
@@ -927,6 +933,7 @@ class Executor:
                     yield row
             return
         if isinstance(node, Join):
+            self._tally_workload(node)
             yield from self._join(node, txn)
             return
         if isinstance(node, LateralJoin):
@@ -1085,6 +1092,8 @@ class Executor:
     def _index_lookup(self, node: IndexLookup, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
         index = table.indexes.get(node.index_name)
+        if index is not None:
+            self._note_index_use(table.name, index.name)
         if index is None:
             # 索引在计划生成之后被删掉了：退化成全表扫描，并按原索引键复核。
             # AS OF 必须把目标点一起带过去，不能退化成当前读。
@@ -1137,6 +1146,8 @@ class Executor:
         """
         table = self._catalog.get_table(node.table)
         index = table.indexes.get(node.index_name)
+        if index is not None:
+            self._note_index_use(table.name, index.name)
         if index is None:
             # 计划生成后索引被删：退化成全表扫描 + 原位复核（AS OF 一并带过去）。
             scan = Scan(
@@ -1193,6 +1204,8 @@ class Executor:
     def _index_range(self, node: IndexRange, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
         index = table.indexes.get(node.index_name)
+        if index is not None:
+            self._note_index_use(table.name, index.name)
         if index is None:
             yield from self._scan(
                 Scan(
@@ -1295,12 +1308,36 @@ class Executor:
 
         walk(plan)
 
-    def _tally_workload(self, node: Scan) -> None:
+    def _tally_join_hints(self, node: Join) -> None:
+        """连接查询的 ON 等值列也计入 workload（连接列建索引收益大）。
+
+        AIM 式反馈信号覆盖连接谓词：``a JOIN b ON a.k = b.k`` 高频出现时，
+        两侧 k 列都值得索引。表名按书写形式（可能是别名；别名场景统计落在
+        别名下，顾问只是不建议，不是错误）。
+        """
+        for (table_a, col_a), (table_b, col_b) in node.join_eqs:
+            if not table_a:
+                continue
+            cols = self._workload.setdefault(table_a, {})
+            entry = cols.setdefault(col_a, {"eq": 0, "range": 0, "in": 0})
+            entry["eq"] += 1
+            if table_b:
+                cols_b = self._workload.setdefault(table_b, {})
+                entry_b = cols_b.setdefault(col_b, {"eq": 0, "range": 0, "in": 0})
+                entry_b["eq"] += 1
+
+    def _tally_workload(self, node) -> None:
         """索引顾问的 workload 累计：等值/范围/IN 谓词列各计一次。
 
         只读统计，不影响执行计划；用于 ``SHOW INDEX SUGGESTIONS`` 的反馈
         信号（AIM 式：真实 workload 决定建什么索引，而不是拍脑袋）。
+        Scan 节点记单表谓词；Join 节点记 ON 等值连接列。
         """
+        if isinstance(node, Join):
+            self._tally_join_hints(node)
+            return
+        if not isinstance(node, Scan):
+            return
         table = node.table.lower() if node.table else ""
         if not table:
             return
@@ -1321,6 +1358,11 @@ class Executor:
         for column, items in node.or_range_hints:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["range"] += len(items)
+
+    def _note_index_use(self, table_name: str, index_name: str) -> None:
+        """索引使用统计（AutoIndexer 式 idx_scan）：IndexScan 命中一次 +1。"""
+        usage = self._index_usage.setdefault(table_name.lower(), {})
+        usage[index_name.lower()] = usage.get(index_name.lower(), 0) + 1
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
@@ -3157,6 +3199,8 @@ class Executor:
         # 保持保守。改动账照常清零，遵守 autostats 契约。
         table.stats_sample_rows = max(1, table.stats_sample_rows)
         table.rows_modified_since_analyze = 0
+        # 统计窗口同样重置索引使用统计
+        self._index_usage.pop(table.name.lower(), None)
         return True
 
     def _create_table_as(
@@ -4777,6 +4821,8 @@ class Executor:
             table.stats_sample_rows = len(rows) if stmt.sample is not None else 0
             # 显式 ANALYZE 与自动触发共用这一处清零：账不清零会每句都重扫。
             table.rows_modified_since_analyze = 0
+            # 索引使用统计同窗口清零：ANALYZE 之后重新数 idx_scan
+            self._index_usage.pop(table.name.lower(), None)
             table.column_stats = {}
             for index, column in enumerate(table.columns):
                 nulls = 0
@@ -5782,6 +5828,51 @@ class Executor:
             ],
         )
 
+    def _show_unused_indexes(self, stmt: ShowUnusedIndexes) -> Result:
+        """``SHOW UNUSED INDEXES [FOR table]``：索引使用反馈驱动。
+
+        AutoIndexer 的另一半（建索引 vs 删索引）：``_index_usage`` 累计每个
+        索引被 IndexScan/IndexRangeScan 命中的次数（idx_scan），ANALYZE 时
+        清零。从未被命中的非约束索引（主键/唯一约束索引删了表就废了，不建议）
+        建议 DROP——索引只写不读是纯写放大。统计窗口未开（从未 ANALYZE）的
+        表不报：不知道用没用过，不误删。
+        """
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        rows: list[tuple] = []
+        for table in tables:
+            if table.stats_rows < 0:
+                continue  # 统计窗口未开：idx_scan 计数没有意义
+            usage = self._index_usage.get(table.name.lower(), {})
+            for idx in table.indexes.values():
+                if idx.constraint_kind is not None or idx.unique:
+                    continue  # 约束/唯一索引：删了约束或唯一性就没了，不建议
+                scans = usage.get(idx.name.lower(), 0)
+                if scans > 0:
+                    continue
+                rows.append(
+                    (
+                        table.name,
+                        idx.name,
+                        scans,
+                        f"DROP INDEX {idx.name}",
+                    )
+                )
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("index", TypeSpec(DataType.TEXT)),
+                ColumnMeta("idx_scan", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
+            ],
+        )
+
     def _tune(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE INDEXES [FOR table]`` / ``TUNE CLUSTER [FOR table]``：把
         SHOW 建议真正落成动作（AutoIndexer 式自动索引落地的最小版本）。
@@ -5812,8 +5903,10 @@ class Executor:
             )
         applied: list[str] = []
         skipped: list[str] = []
+        dropped: list[str] = []
         for table in tables:
             analyzed = table.stats_rows >= 0
+            created_now: set[str] = set()
             for column, score, _counts, sql, warning in self._index_suggestion_entries(table):
                 if score < 3:
                     continue
@@ -5821,21 +5914,45 @@ class Executor:
                     # 写放大不可控：AutoIndexer 式代价门槛拦住，宁可先不动
                     skipped.append(f"{table.name}.{column}（churn 高）")
                     continue
+                name = f"ix_{table.name}_{column}"
                 self._create_index(
                     CreateIndex(
-                        name=f"ix_{table.name}_{column}",
+                        name=name,
                         table=table.name,
                         columns=[column],
                     ),
                     txn,
                 )
+                created_now.add(name.lower())
                 applied.append(f"{table.name}.{column}（score={score}）")
             # 信号已消费：清空该表 workload 统计，避免下个 TUNE 重复建
             self._workload.pop(table.name.lower(), None)
+            # AutoIndexer 的另一半：削掉统计窗口内从未被命中的非约束索引
+            # （只写不读是纯写放大）；唯一/约束索引不动；本轮刚建的索引
+            # 还没机会被用，不删。
+            if analyzed:
+                usage = self._index_usage.get(table.name.lower(), {})
+                for idx in list(table.indexes.values()):
+                    if idx.constraint_kind is not None or idx.unique:
+                        continue
+                    if idx.name.lower() in created_now:
+                        continue
+                    if usage.get(idx.name.lower(), 0) > 0:
+                        continue
+                    self._drop_index(
+                        DropIndex(name=idx.name),
+                        txn,
+                    )
+                    dropped.append(f"{table.name}.{idx.name}")
         return Result(
-            rows=[(name,) for name in applied] + [(f"跳过：{name}") for name in skipped],
+            rows=[(name,) for name in applied]
+            + [(f"跳过：{name}",) for name in skipped]
+            + [(f"删除：{name}",) for name in dropped],
             columns=[ColumnMeta("tuned", TypeSpec(DataType.TEXT))],
-            tag=f"TUNE INDEXES: {len(applied)} 个索引已建，{len(skipped)} 个跳过",
+            tag=(
+                f"TUNE INDEXES: {len(applied)} 个索引已建，"
+                f"{len(skipped)} 个跳过，{len(dropped)} 个未用索引已删"
+            ),
         )
 
     def _tune_cluster(self, stmt: Tune, txn: Transaction) -> Result:

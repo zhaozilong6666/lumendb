@@ -88,6 +88,7 @@ from .ast import (
     ShowHistoryWindow,
     ShowIndexSuggestion,
     ShowClusterSuggestion,
+    ShowUnusedIndexes,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -494,6 +495,13 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowIndexSuggestion(table=table)
+            if self._match_word("UNUSED"):
+                if not self._match_word("INDEXES"):
+                    raise self._error("SHOW UNUSED 之后期望 INDEXES")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowUnusedIndexes(table=table)
             if self._match_word("CLUSTER"):
                 if not self._match_word("SUGGESTIONS"):
                     raise self._error("SHOW CLUSTER 之后期望 SUGGESTIONS")
@@ -502,8 +510,9 @@ class Parser:
                     table = self._parse_ident("表名")
                 return ShowClusterSuggestion(table=table)
             raise self._error(
-                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE 或 "
-                "CATALOG VERSIONS"
+                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE、"
+                "CATALOG VERSIONS、INDEX SUGGESTIONS、CLUSTER SUGGESTIONS "
+                "或 UNUSED INDEXES"
             )
         if kw == "CHECKPOINT":
             self._advance()

@@ -616,7 +616,8 @@ SHOW STATISTICS [FROM table] [AT CATALOG VERSION n | AT TIME '...'];
                          -- AT 读取该目录版本的列统计，不代表旧数据页当前内容
 SHOW INDEX SUGGESTIONS [FOR table];
                          -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
-                         -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数，
+                         -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数
+                         -- （等值含 JOIN ON 连接列——连接列建索引收益大），
                          -- 对高频谓词列 + 尚无单列索引的列给出 CREATE INDEX。
                          -- 分值 = eq×3 + range×2 + in×1，降序输出；附估计索引
                          -- 条目数；表更新 churn > 行数 10% 时建议附写放大警告；
@@ -626,12 +627,20 @@ SHOW CLUSTER SUGGESTIONS [FOR table];
                          -- 对被范围谓词命中的数值列检查页级 zone map 聚集度，
                          -- 页内 zone 平均宽度 / 全表值域跨度 > 0.5 → 行散落，
                          -- 建议 CLUSTER table (col) 重排；只读
+SHOW UNUSED INDEXES [FOR table];
+                         -- 索引使用反馈驱动（AutoIndexer 式的"删"另一半）：
+                         -- 执行期累计每索引被 IndexScan 命中的次数（idx_scan），
+                         -- ANALYZE 时清零窗口；从未命中的非约束/非唯一索引
+                         -- 建议 DROP（索引只写不读是纯写放大）；约束/唯一索引
+                         -- 不建议；统计窗口未开的表不报；只读
 TUNE INDEXES [FOR table];
                          -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
                          -- （AutoIndexer 式自动索引落地）：分值 ≥ 3（至少一次等值
                          -- 或两次范围命中）且写放大可控（churn ≤ 行数 10%）的
                          -- 建议真的建索引；已有索引的列不动；建完清空该表
-                         -- workload 统计（信号已消费，避免重复建）；事务内拒绝
+                         -- workload 统计（信号已消费，避免重复建）；同时削掉
+                         -- 统计窗口内从未命中的非约束索引（删索引的另一半，
+                         -- 唯一/约束索引不动，本轮刚建的不删）；事务内拒绝
 TUNE CLUSTER [FOR table];
                          -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了

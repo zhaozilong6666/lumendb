@@ -1208,6 +1208,19 @@ class Tune(Statement):
 
 
 @dataclass
+class ShowUnusedIndexes(Statement):
+    """``SHOW UNUSED INDEXES [FOR table]``：索引使用反馈驱动。
+
+    AutoIndexer 的另一半（建索引 vs 删索引）：执行期累计每个索引被
+    IndexScan/IndexRangeScan 命中的次数（``idx_scan``），ANALYZE 时清零。
+    从未被命中的非约束索引（主键/唯一约束索引不能随手删）建议 DROP——
+    索引只写不读是纯写放大。
+    """
+
+    table: Optional[str] = None
+
+
+@dataclass
 @dataclass
 class Checkpoint(Statement):
     """``CHECKPOINT [SHRINK]``；``SHRINK`` 让维护动作顺手把文件尾还给文件系统。"""

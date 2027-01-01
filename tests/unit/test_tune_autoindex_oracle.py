@@ -111,6 +111,35 @@ def test_tune_noop_without_workload():
     assert "0 个索引已建" in result.tag
 
 
+def test_tune_drops_unused_indexes():
+    """AutoIndexer 另一半：TUNE INDEXES 削掉统计窗口内从未命中的非约束索引。
+
+    用过的索引保留；唯一索引不动；本轮刚建的索引不删（还没机会被用）。
+    """
+    db = _db()
+    db.execute_one("ANALYZE t")
+    db.execute_one("SELECT * FROM t WHERE id = 5")
+    db.execute_one("CREATE INDEX ix_manual ON t (v)")
+    result = db.execute_one("TUNE INDEXES FOR t")
+    names = [row[0] for row in result.rows]
+    assert any(n.startswith("t.id（score=") for n in names)  # 建
+    assert any("ix_manual" in n for n in names)  # 删未用
+    table = db.executor._catalog.get_table("t")
+    assert "ix_manual" not in table.indexes
+    assert "ix_t_id" in table.indexes
+
+
+def test_tune_keeps_used_indexes():
+    """用过的索引不被 TUNE 删（idx_scan > 0）。"""
+    db = _db()
+    db.execute_one("ANALYZE t")
+    db.execute_one("CREATE INDEX ix_used ON t (v)")
+    db.execute_one("SELECT * FROM t WHERE v = 3")
+    db.execute_one("TUNE INDEXES FOR t")
+    table = db.executor._catalog.get_table("t")
+    assert "ix_used" in table.indexes
+
+
 def test_tune_cluster_applies_recluster():
     """TUNE CLUSTER 把聚集建议落成 CLUSTER：聚集后范围剪枝可观测。"""
     db = _db()
