@@ -6028,10 +6028,12 @@ class Executor:
     def _show_cluster_suggestions(self, stmt: ShowClusterSuggestion) -> Result:
         """``SHOW CLUSTER SUGGESTIONS [FOR table]``：聚集度反馈驱动。
 
-        对被范围谓词命中的数值列检查页级 zone map 聚集度：页内 zone 平均
+        对谓词高频命中的数值列检查页级 zone map 聚集度：页内 zone 平均
         宽度 / 全表值域跨度 > 0.5 说明行在该列上散落（乱序插入/更新打散），
         建议 ``CLUSTER table (col)`` 重排——PACMMOD 2026 workload-aware
-        incremental reclustering 的一次性全量版本。
+        incremental reclustering 的一次性全量版本。信号两类：范围谓词命中
+        与等值高频命中（eq ≥ 3：连接键/点查列——连接键散落时按连接键聚集
+        两侧都受益）。
         """
         tables = []
         if stmt.table is not None:
@@ -6044,12 +6046,12 @@ class Executor:
         for table in tables:
             workload = self._workload.get(table.name.lower(), {})
             for column in self._cluster_suggestion_columns(table):
-                counts = workload.get(column, {"range": 0})
+                counts = workload.get(column, {"range": 0, "eq": 0})
                 rows.append(
                     (
                         table.name,
                         column,
-                        counts["range"],
+                        f"eq={counts['eq']} range={counts['range']}",
                         f"CLUSTER {table.name} ({column})",
                     )
                 )
@@ -6058,13 +6060,18 @@ class Executor:
             columns=[
                 ColumnMeta("table", TypeSpec(DataType.TEXT)),
                 ColumnMeta("column", TypeSpec(DataType.TEXT)),
-                ColumnMeta("range_hits", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("hits", TypeSpec(DataType.TEXT)),
                 ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
             ],
         )
 
     def _cluster_suggestion_columns(self, table: TableDef) -> list[str]:
-        """聚集度建议列：范围谓词命中的数值列，页 zone 平均宽度/值域跨度 > 0.5。"""
+        """聚集度建议列：谓词高频命中且页 zone 平均宽度/值域跨度 > 0.5。
+
+        两类信号：范围谓词命中（range > 0）或等值高频命中（eq ≥ 3——连接键
+        与点查列；连接键散落时哈希连接构建侧缓存局部性差，按连接键聚集
+        两侧都受益，PACMMOD 2026 workload-aware reclustering 的连接场景）。
+        """
         cols = self._workload.get(table.name.lower(), {})
         entry = self._ndv_stats.get(table.name.lower())
         fp = entry.get("fp") if entry is not None else None
@@ -6072,7 +6079,7 @@ class Executor:
             return []
         out: list[str] = []
         for column, counts in cols.items():
-            if counts["range"] <= 0:
+            if counts["range"] <= 0 and counts["eq"] < 3:
                 continue
             zones = [
                 page_zones[column]

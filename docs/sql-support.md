@@ -624,7 +624,9 @@ SHOW INDEX SUGGESTIONS [FOR table];
                          -- 只读
 SHOW CLUSTER SUGGESTIONS [FOR table];
                          -- 聚集度反馈驱动（workload-aware reclustering 式）：
-                         -- 对被范围谓词命中的数值列检查页级 zone map 聚集度，
+                         -- 对谓词高频命中的数值列检查页级 zone map 聚集度
+                         -- （范围谓词命中，或等值高频命中 eq ≥ 3——连接键/
+                         -- 点查列，连接键散落时按连接键聚集两侧受益），
                          -- 页内 zone 平均宽度 / 全表值域跨度 > 0.5 → 行散落，
                          -- 建议 CLUSTER table (col) 重排；只读
 SHOW UNUSED INDEXES [FOR table];
