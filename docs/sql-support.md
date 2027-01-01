@@ -613,6 +613,11 @@ SHOW INDEX SUGGESTIONS [FOR table];
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数，
                          -- 对高频谓词列 + 尚无单列索引的列给出 CREATE INDEX。
                          -- 分值 = eq×3 + range×2 + in×1，降序输出；只读
+SHOW CLUSTER SUGGESTIONS [FOR table];
+                         -- 聚集度反馈驱动（workload-aware reclustering 式）：
+                         -- 对被范围谓词命中的数值列检查页级 zone map 聚集度，
+                         -- 页内 zone 平均宽度 / 全表值域跨度 > 0.5 → 行散落，
+                         -- 建议 CLUSTER table (col) 重排；只读
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
                          -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
                          -- notice 报“保留 N 版、回收 M 页、水位 F”

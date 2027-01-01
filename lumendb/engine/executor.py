@@ -101,6 +101,7 @@ from ..sql.ast import (
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
+    ShowClusterSuggestion,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -516,6 +517,8 @@ class Executor:
                 return self._show_statistics(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
+            if isinstance(stmt, ShowClusterSuggestion):
+                return self._show_cluster_suggestions(stmt)
             if isinstance(stmt, Explain):
                 return self._explain(stmt)
             if isinstance(stmt, Statement) and type(stmt).__name__ == "Checkpoint":
@@ -1261,7 +1264,10 @@ class Executor:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["eq"] += 1
         for hint in node.range_hints:
-            # range_hints 是 (column, op, bound) 三元组
+            # range_hints 是 (column, op, bound) 三元组；等值（op == "="）
+            # 已由 eq_hints 记过，这里只统计真范围（>、>=、<、<=）
+            if hint[1] == "=":
+                continue
             entry = cols.setdefault(hint[0], {"eq": 0, "range": 0, "in": 0})
             entry["range"] += 1
         for column, _values in node.in_hints:
@@ -5658,6 +5664,66 @@ class Executor:
                 ColumnMeta("table", TypeSpec(DataType.TEXT)),
                 ColumnMeta("column", TypeSpec(DataType.TEXT)),
                 ColumnMeta("usage", TypeSpec(DataType.TEXT)),
+                ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
+            ],
+        )
+
+    def _show_cluster_suggestions(self, stmt: ShowClusterSuggestion) -> Result:
+        """``SHOW CLUSTER SUGGESTIONS [FOR table]``：聚集度反馈驱动。
+
+        对被范围谓词命中的数值列检查页级 zone map 聚集度：页内 zone 平均
+        宽度 / 全表值域跨度 > 0.5 说明行在该列上散落（乱序插入/更新打散），
+        建议 ``CLUSTER table (col)`` 重排——PACMMOD 2026 workload-aware
+        incremental reclustering 的一次性全量版本。
+        """
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        rows: list[tuple] = []
+        for table in tables:
+            cols = self._workload.get(table.name.lower(), {})
+            entry = self._ndv_stats.get(table.name.lower())
+            fp = entry.get("fp") if entry is not None else None
+            if fp is None or not entry.get("valid"):
+                continue
+            for column, counts in cols.items():
+                if counts["range"] <= 0:
+                    continue
+                zones = [
+                    page_zones[column]
+                    for page_zones in fp.sealed_zones.values()
+                    if column in page_zones
+                ]
+                if len(zones) < 4:
+                    continue
+                try:
+                    widths = [hi - lo for lo, hi in zones]
+                    span = max(hi for _lo, hi in zones) - min(
+                        lo for lo, _hi in zones
+                    )
+                except TypeError:
+                    continue  # 非数值列（TEXT）的 zone 宽度不好定义，跳过
+                if span <= 0:
+                    continue
+                if sum(widths) / len(widths) / span > 0.5:
+                    rows.append(
+                        (
+                            table.name,
+                            column,
+                            counts["range"],
+                            f"CLUSTER {table.name} ({column})",
+                        )
+                    )
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("column", TypeSpec(DataType.TEXT)),
+                ColumnMeta("range_hits", TypeSpec(DataType.BIGINT)),
                 ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
             ],
         )

@@ -1181,6 +1181,19 @@ class ShowIndexSuggestion(Statement):
 
 
 @dataclass
+class ShowClusterSuggestion(Statement):
+    """``SHOW CLUSTER SUGGESTIONS [FOR table]``：聚集度反馈驱动。
+
+    对被范围谓词高频命中的列检查页级 zone map 的聚集度：页内 zone 平均
+    宽度 / 全表值域跨度 > 0.5 说明行在该列上散落（乱序插入/更新打散），
+    建议 ``CLUSTER table (col)`` 重排（PACMMOD 2026 workload-aware
+    incremental reclustering 的一次性版本）。
+    """
+
+    table: Optional[str] = None
+
+
+@dataclass
 @dataclass
 class Checkpoint(Statement):
     """``CHECKPOINT [SHRINK]``；``SHRINK`` 让维护动作顺手把文件尾还给文件系统。"""

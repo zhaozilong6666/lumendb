@@ -87,6 +87,7 @@ from .ast import (
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
+    ShowClusterSuggestion,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -492,6 +493,13 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowIndexSuggestion(table=table)
+            if self._match_word("CLUSTER"):
+                if not self._match_word("SUGGESTIONS"):
+                    raise self._error("SHOW CLUSTER 之后期望 SUGGESTIONS")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowClusterSuggestion(table=table)
             raise self._error(
                 "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE 或 "
                 "CATALOG VERSIONS"
