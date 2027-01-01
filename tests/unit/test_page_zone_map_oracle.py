@@ -182,19 +182,21 @@ def test_is_null_actually_prunes():
 
 
 def test_is_null_null_free_pages_only():
-    """sealed_null_free 只收「有 zone 且没见过 NULL」的页；混合页被排除。"""
+    """「有 zone 且没见过 NULL」的页才可剪；混合页被 _page_nulls 排除。"""
     db = Database(Path(tempfile.mkdtemp()) / "db")
     db.execute_one("CREATE TABLE t (id INTEGER, s TEXT)")
-    # 页 1 的行里有 NULL，页 2 的行全非 NULL（按插入序分页）
     rows = []
     for i in range(100):
         sid = "NULL" if i == 0 else f"'v{i}'"
         rows.append(f"({i}, {sid})")
     db.execute_one(f"INSERT INTO t VALUES {', '.join(rows)}")
     fp = db.executor._ndv_stats["t"]["fp"]
-    null_free_pages = {p for p, cols in fp.sealed_null_free.items() if "s" in cols}
-    # NULL 落在第一页：含 NULL 的页不在 null_free 里
-    assert 0 not in null_free_pages or not fp.sealed_zones.get(0, {}).get("s")
+    pruned = db.executor._is_null_prunable_pages(
+        db.catalog.get_table("t"), ("s",)
+    )
+    # s 有 zone 的页里，含 NULL 的页不能出现在剪枝集合
+    for page_id in pruned:
+        assert "s" not in fp._page_nulls.get(page_id, ()), page_id
 
 
 def test_page_matches_range_unit():
@@ -233,6 +235,23 @@ def test_in_list_zone_actually_prunes():
     ex._zone_pruned_pages = 0
     db.execute_one("SELECT count(*) FROM t WHERE id IN (5, 205, 405)")
     assert ex._zone_pruned_pages > 0
+
+
+def test_explain_analyze_shows_pages_pruned():
+    """EXPLAIN ANALYZE 把页级剪枝变成可观测输出（不改任何判据）。"""
+    db = _make_db(57)
+    rows = db.execute_one("EXPLAIN ANALYZE SELECT count(*) FROM t WHERE id > 480")
+    text = "\n".join(r[0] for r in rows.rows)
+    assert "pages_pruned=" in text
+    assert "SeqScan" in text
+
+
+def test_explain_without_analyze_no_pruned_suffix():
+    """普通 EXPLAIN 不执行查询，没有 pages_pruned 后缀。"""
+    db = _make_db(58)
+    rows = db.execute_one("EXPLAIN SELECT count(*) FROM t WHERE id > 480")
+    text = "\n".join(r[0] for r in rows.rows)
+    assert "pages_pruned=" not in text
 
 
 def test_nc_is_null_overprune_detected(monkeypatch):

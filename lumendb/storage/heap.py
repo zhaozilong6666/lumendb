@@ -1406,6 +1406,81 @@ class HeapFile:
             page_id = next_id
         return kept, dead, old_pages
 
+    def cluster_rebuild(
+        self,
+        txn: Transaction,
+        target: "TableDef",
+        key_columns: tuple[str, ...],
+        fp: "PageFingerprints | None" = None,
+    ) -> tuple[int, int, list[int]]:
+        """``CLUSTER`` 的物理部分：可见行按 ``key_columns`` 排序后搬进
+        ``target``（独立 TableDef）的全新页链，返回 ``(保留行数, 回收版本数,
+        旧页号)``。调用方从 ``target.root_page`` / ``target.last_page`` 取新链。
+
+        传入 ``fp`` 时，把每行按落页顺带登记进页级指纹（zone map / 共现 /
+        null-free）：CLUSTER 的产物就是聚集页，重建后的指纹立即可用——
+        否则刚排好的表要等下一次写入才有剪枝收益。
+
+        与 :meth:`vacuum_rebuild` 同样的前提（没有其它活跃事务、页链整体切换），
+        但必须先把可见行物化再排序——页序写入无法在中途改变。排序键为
+        ``(值 is None, 值)``：NULL 排最后，同列类型同质（schema 强制），
+        元组比较安全。
+        """
+        txn.require_active()
+        txn.wrote = True
+        active = self._txns.active_xids
+        if len(active) > 1:
+            raise StorageError(
+                "CLUSTER 需要表上没有并发事务",
+                detail=f"当前活跃事务：{active}",
+                hint="等其它事务结束后再重试",
+            )
+        names = [c.name.lower() for c in target.columns]
+        key_indexes = [names.index(c) for c in key_columns]
+        rows: list[tuple] = []
+        dead = 0
+        old_pages = self.collect_pages()
+        page_id = self.table.root_page
+        while page_id != INVALID_PAGE_ID:
+            page = self._fetch(page_id)
+            try:
+                with page.latch:
+                    next_id = page.next_page
+                    raws = [page.get_record(slot) for slot in range(page.nslots)]
+            finally:
+                self._release(page)
+            for raw in raws:
+                if raw is None:
+                    continue
+                rec = self._decode_raw(raw)
+                if self._visible(txn, rec):
+                    rows.append(rec.values)
+                else:
+                    dead += 1
+            page_id = next_id
+        rows = sorted(
+            rows,
+            key=lambda row: tuple(
+                (v is None, v) for v in (row[i] for i in key_indexes)
+            ),
+        )
+        shadow = HeapFile(self._bp, target, self._txns)
+        names = [c.name.lower() for c in target.columns]
+        for values in rows:
+            rid = shadow.insert(txn, values)
+            if fp is not None:
+                page_id = rid[0]
+                for name, value in zip(names, values):
+                    fp.observe(page_id, name, value)
+                pairs = fp.tracked_pairs()
+                if pairs:
+                    by_name = dict(zip(names, values))
+                    for pair in pairs:
+                        fp.observe_pair(
+                            page_id, pair, by_name[pair[0]], by_name[pair[1]]
+                        )
+        return len(rows), dead, old_pages
+
     def _pack_rows(
         self, page: HeapPage, rows: list[tuple[list[Any], int]], index: int, txn: Transaction
     ) -> int:

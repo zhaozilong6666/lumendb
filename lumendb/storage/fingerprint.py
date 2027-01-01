@@ -19,6 +19,10 @@ Bloom 位图——页内任何值的所有 trigram 都被登记。探测时把 L
 通配符语义：模式先按 ESCAPE 解析出固定字面块；短于 q 的字面块不产生
 trigram（由其它块承担剪枝），无任何可用块（如 `%`、`_`、`ab%`）则
 不剪枝。大小写不敏感匹配在建侧额外登记小写 trigram。
+
+**不封页**：堆选页不是严格追加序（有空间的旧页会被复用，行交错落页），
+"页号一变就封旧页"会在页还活着时封掉它，之后落进来的行进不了指纹。
+指纹按 (页, 列) 直接累积，只宽不窄（详见 ``PageFingerprints`` 类文档）。
 """
 
 from __future__ import annotations
@@ -151,31 +155,28 @@ def page_matches_range(zone_min, zone_max, op: str, bound) -> bool:
 
 
 class PageFingerprints:
-    """写入路径的页级指纹收集器：只观察追加行，页轮转即封页。
+    """写入路径的页级指纹收集器：只观察追加行，按页累积。
 
-    只登记字符串列；当前正在填充的页保持未封状态（可能还会追加新行），
-    不参与剪枝——因此封页指纹对页内行集是精确的（追加序 = 页内行集，
-    UPDATE/DELETE/upsert 由上层使整个收集器失效）。
+    **不做"封页"**：堆的选页不是严格追加序（有空间的旧页会被复用，行会
+    交错落到多页上），"页号一变就封旧页"的假设不成立——那样会在页还
+    活着的时候封掉它，之后再落进来的行永远进不了指纹，zone 变窄、过剪。
+    因此每列指纹按 (页, 列) 直接累积：指纹永远是"该页迄今为止写过的一切
+    行"的上近似（写过的行都进指纹），只宽不窄，剪枝单向安全。
     """
 
     def __init__(self) -> None:
         self.sealed: dict[int, dict[str, BloomMask]] = {}
-        self._open_page: Optional[int] = None
-        self._open: dict[str, BloomMask] = {}
-        #: 已封页的数值/字符串 zone map：page -> column -> (min, max)
+        #: 页级 zone map：page -> column -> (min, max)（可比较标量）
         self.sealed_zones: dict[int, dict[str, tuple]] = {}
-        self._open_zones: dict[str, tuple] = {}
-        #: 相关列对共现 zone map（Pando 式逻辑分区思想）：page -> pair ->
+        #: 相关列对共现 zone（Pando 式逻辑分区思想）：page -> pair ->
         #: {(v1, v2), ...}，只登记被 ``track_pairs`` 点名的列对；NULL/bool 跳过。
         #: 单列 zone 只看各列自己的 [min,max]，两列各自命中但组合不可能的页
         #: 剪不掉；共现集合是页内实际出现过的 (v1, v2) 全集，组合无命中即可
         #: 安全剪页（必要条件，仍保守）。
         self.sealed_pairs: dict[int, dict[tuple[str, str], set[tuple]]] = {}
-        self._open_pairs: dict[tuple[str, str], set[tuple]] = {}
         self._tracked_pairs: set[tuple[str, str]] = set()
-        #: 已封页的「该列无 NULL」证据：page -> {column, ...}（IS NULL 剪枝用）
-        self.sealed_null_free: dict[int, set[str]] = {}
-        self._open_has_null: set[str] = set()
+        #: 每页见过 NULL 的列：page -> {column, ...}（IS NULL 剪枝排除用）
+        self._page_nulls: dict[int, set[str]] = {}
 
     def track_pairs(self, pairs: Iterable[tuple[str, str]]) -> None:
         """登记需要跟踪的列对（小写列名；调用方先去重并限量）。"""
@@ -186,41 +187,25 @@ class PageFingerprints:
         return tuple(sorted(self._tracked_pairs))
 
     def observe(self, page_id: int, column: str, value) -> None:
-        if page_id != self._open_page:
-            # 页轮转：旧页不会再有追加行，封页
-            if self._open_page is not None:
-                self.sealed[self._open_page] = self._open
-                self.sealed_zones[self._open_page] = self._open_zones
-                self.sealed_pairs[self._open_page] = self._open_pairs
-                self.sealed_null_free[self._open_page] = {
-                    c for c in self._open_zones if c not in self._open_has_null
-                }
-            self._open_page = page_id
-            self._open = {}
-            self._open_zones = {}
-            self._open_pairs = {}
-            self._open_has_null = set()
         if value is None:
             # NULL 不进 zone，但要在页内留痕：IS NULL 剪枝只对
             # "该列无 NULL"的页做，有 NULL 的页必须保留。
-            self._open_has_null.add(column)
+            self._page_nulls.setdefault(page_id, set()).add(column)
             return
         if isinstance(value, bool):
             return
+        zones = self.sealed_zones.setdefault(page_id, {})
         if isinstance(value, (int, float, str)):
             # zone map：可比较标量的页内 min/max（NULL/bool/复杂类型跳过）
-            zone = self._open_zones.get(column)
+            zone = zones.get(column)
             if zone is None:
-                self._open_zones[column] = (value, value)
+                zones[column] = (value, value)
             else:
                 lo, hi = zone
-                self._open_zones[column] = (min(lo, value), max(hi, value))
+                zones[column] = (min(lo, value), max(hi, value))
         if not isinstance(value, str):
             return
-        bloom = self._open.get(column)
-        if bloom is None:
-            bloom = BloomMask()
-            self._open[column] = bloom
+        bloom = self.sealed.setdefault(page_id, {}).setdefault(column, BloomMask())
         bloom.add_all(qgrams(value))
         bloom.add_all(qgrams(value.lower()))
 
@@ -230,7 +215,7 @@ class PageFingerprints:
             return
         if v2 is None or isinstance(v2, bool):
             return
-        self._open_pairs.setdefault(pair, set()).add((v1, v2))
+        self.sealed_pairs.setdefault(page_id, {}).setdefault(pair, set()).add((v1, v2))
 
     def sealed_bloom(self, page_id: int, column: str) -> Optional[BloomMask]:
         page = self.sealed.get(page_id)

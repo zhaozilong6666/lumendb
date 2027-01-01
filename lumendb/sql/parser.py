@@ -39,6 +39,7 @@ from .ast import (
     TypedLiteral,
     IntervalLiteral,
     CheckSpec,
+    Cluster,
     Cte,
     ForeignKeySpec,
     GroupingElement,
@@ -570,6 +571,23 @@ class Parser:
                 full=full,
                 pages=pages,
             )
+        if kw == "CLUSTER":
+            self._advance()
+            self._match_kw("TABLE")
+            table = self._parse_ident("表名")
+            columns: list[str] = []
+            if self._match_punct("lparen") is not None:
+                columns.append(self._parse_ident("列名"))
+                while self._match_punct("comma") is not None:
+                    columns.append(self._parse_ident("列名"))
+                if self._match_punct("rparen") is None:
+                    raise self._error("CLUSTER 的列表缺少右括号")
+            if not columns:
+                raise self._error(
+                    "CLUSTER 需要列名列表，如 CLUSTER t (a, b)",
+                    hint="按这些列排序后，页内天然聚集，zone map 剪枝收益最大化",
+                )
+            return Cluster(table, tuple(columns))
         if kw == "TRUNCATE":
             self._advance()
             self._match_kw("TABLE")
@@ -585,7 +603,8 @@ class Parser:
         raise self._error(
             f"无法识别的语句起始关键字 {tok.value.upper()}",
             hint="支持 SELECT / INSERT / UPDATE / DELETE / CREATE / DROP / BEGIN / COMMIT / "
-            "ROLLBACK / EXPLAIN / SHOW TABLES / CHECKPOINT / ANALYZE / REINDEX / VACUUM",
+            "ROLLBACK / EXPLAIN / SHOW TABLES / CHECKPOINT / ANALYZE / REINDEX / VACUUM / "
+            "CLUSTER / TRUNCATE",
         )
 
     def _parse_set_constraints(self) -> SetConstraints:

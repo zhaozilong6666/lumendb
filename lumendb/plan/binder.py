@@ -1266,6 +1266,17 @@ class Binder:
         negated = expr.negated
         import re
 
+        # 常量模式的转义/语法错误必须在绑定期抛出：页级指纹剪枝可能把
+        # 全部页剪掉（匹配行为空），行求值永远不会执行，惰性校验的错误
+        # 会被剪枝静默吞掉（test_like_escape 回归）。
+        if isinstance(expr.pattern, Literal) and expr.pattern.value is not None:
+            esc_val = (
+                expr.escape.value
+                if isinstance(expr.escape, Literal) and expr.escape.value is not None
+                else None
+            )
+            _like_to_regex(expr.pattern.value, esc_val)
+
         cache: dict[tuple[str, str], Any] = {}
 
         def _like(ctx):

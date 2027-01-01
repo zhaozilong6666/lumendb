@@ -89,6 +89,7 @@ from ..sql.ast import (
     Literal,
     Query,
     Select,
+    Cluster,
     Reindex,
     SetConstraints,
     Vacuum,
@@ -293,6 +294,8 @@ class Executor:
         self._txn: Optional[Transaction] = None
         #: EXPLAIN ANALYZE 期间按节点累计的执行统计
         self._profile: Optional[dict[int, list]] = None
+        #: EXPLAIN ANALYZE 期间 Scan 节点跳过的页数（指纹/zone map 剪枝）
+        self._profile_pruned: dict[int, int] = {}
         #: 当前语句的 ``$n`` 绑定值；run() 每次覆盖，子查询 binder 共享
         self._params: list[Any] = []
         #: 当前语句的 CTE 作用域；子查询执行时复用
@@ -381,9 +384,10 @@ class Executor:
         # VACUUM 同理：并发模式下自动提交的 VACUUM 允许执行（见 _vacuum），
         # 但它会重排/压实堆页、重建索引页；若按逻辑回滚处理，断电后 loser
         # 无法撤销半截重建，索引项会整片消失（seed 7 cut=38 的
-        # index.entry_missing）。所以执行期同样强制记物理原像。
+        # index.entry_missing）。CLUSTER 走同一条物理路径（页链整体切换 +
+        # 索引重建），同样强制记物理原像。
         _structural_undo = self._schema_statement or isinstance(
-            stmt, (Vacuum, VacuumCatalog)
+            stmt, (Vacuum, VacuumCatalog, Cluster)
         )
         _physical_undo = self._concurrent_dml and _structural_undo
         if _physical_undo:
@@ -482,6 +486,8 @@ class Executor:
                 return self._vacuum(stmt, txn)
             if isinstance(stmt, VacuumCatalog):
                 return self._vacuum_catalog(stmt, txn)
+            if isinstance(stmt, Cluster):
+                return self._cluster(stmt, txn)
             if isinstance(stmt, Truncate):
                 return self._truncate(stmt, txn)
             if isinstance(stmt, SetConstraints):
@@ -872,7 +878,20 @@ class Executor:
             yield from self._recursive_cte(node, txn)
             return
         if isinstance(node, Scan):
-            yield from self._scan(node, txn)
+            if self._profile is not None:
+                # 页级剪枝（指纹/zone map）在扫描生成器内部累计；profile 模式下
+                # 把每条 Scan 节点实际跳过的页数单独记账，EXPLAIN ANALYZE
+                # 里可见（可观测性，不参与任何判据）。
+                fp0 = self._fp_pruned_pages
+                zn0 = self._zone_pruned_pages
+                yield from self._scan(node, txn)
+                self._profile_pruned[id(node)] = (
+                    self._profile_pruned.get(id(node), 0)
+                    + self._fp_pruned_pages - fp0
+                    + self._zone_pruned_pages - zn0
+                )
+            else:
+                yield from self._scan(node, txn)
             return
         if isinstance(node, IndexLookup):
             yield from self._index_lookup(node, txn)
@@ -1247,19 +1266,20 @@ class Executor:
     def _is_null_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """IS NULL 剪枝：页被证明「该列无 NULL」才可跳过。
 
-        NULL 不进 zone，但会留痕（``sealed_null_free`` 只收「有 zone 且
-        没见过 NULL」的页）；有 NULL 的页与全 NULL 页都保守保留。
+        NULL 不进 zone 但会留痕（``_page_nulls``）；zone 存在且该列没见过
+        NULL 的页才可剪，有 NULL 的页与无 zone 的页保守保留。
         """
         if not hints:
             return set()
         entry = self._ndv_stats.get(table.name.lower())
         if entry is None or not entry.get("valid") or "fp" not in entry:
             return set()
-        null_free = entry["fp"].sealed_null_free
+        fp = entry["fp"]
         prunable: set[int] = set()
-        for column in hints:
-            for page_id, cols in null_free.items():
-                if column in cols:
+        for page_id, zones in fp.sealed_zones.items():
+            if any(column in zones for column in hints):
+                nulls = fp._page_nulls.get(page_id)
+                if nulls is None or not any(c in nulls for c in hints):
                     prunable.add(page_id)
         return prunable
 
@@ -4824,6 +4844,91 @@ class Executor:
             entries_total += len(entries)
         return rebuilt, entries_total
 
+    def _cluster(self, stmt: Cluster, txn: Transaction) -> Result:
+        """CLUSTER table (cols)：按列序重排整表，最大化页级 zone map 剪枝。
+
+        物理路径与 VACUUM FULL 相同（可见行搬进空闲表低页的新链、索引整体
+        重建、中间空洞吃回），只是写入顺序按排序键。PG 语义对齐：不能在
+        事务块里执行（页链整体切换无法按语句回滚）。
+        """
+        if not txn.statement_scoped:
+            # 显式事务块（BEGIN 之后）里执行 CLUSTER：页链切换无法按语句
+            # 回滚，只能整事务回滚——PG 同样拒绝。
+            raise NotSupportedError(
+                "CLUSTER 不能在事务块里执行",
+                detail="页链整体切换 + 索引重建无法按语句回滚",
+                hint="COMMIT/ROLLBACK 之后单独执行 CLUSTER",
+            )
+        table = self._catalog.get_table(stmt.table)
+        if not stmt.columns:
+            raise NotSupportedError(
+                "CLUSTER 需要列名列表",
+                detail=f"表 {table.name} 的 CLUSTER 未指定排序列",
+                hint="如 CLUSTER t (a, b)",
+            )
+        columns = [c.name.lower() for c in table.columns]
+        key_columns = []
+        for name in stmt.columns:
+            if name not in columns:
+                raise BinderError(
+                    f"表 {table.name} 没有列 {name}",
+                    hint=f"现有列：{', '.join(columns)}",
+                )
+            col = next(c for c in table.columns if c.name.lower() == name)
+            if not (col.type.kind.is_numeric or col.type.kind.is_string):
+                raise NotSupportedError(
+                    f"CLUSTER 的排序列 {name} 必须是数值或字符串类型",
+                    detail=f"{col.type.name} 的排序键无法安全比较",
+                    hint="日期等其它类型暂不支持作为 CLUSTER 排序列",
+                )
+            key_columns.append(name)
+        before = self._catalog_structure_fingerprint()
+        self._snapshot_table_state(table, txn)
+        heap = HeapFile(self._bp, table, self._txns)
+        # CLUSTER 的产物就是聚集页：把页级指纹按新链重建（zone map 收窄到
+        # 接近单值，共现/null-free 同步），否则刚排好的表要等下一次写入才有
+        # 剪枝收益。列段（NDV 估计）与值集合无关，旧段继续有效。
+        comparable = [
+            c.name.lower()
+            for c in table.columns
+            if c.type.kind.is_numeric or c.type.kind.is_string
+        ]
+        fp = PageFingerprints()
+        if 0 < len(comparable) <= 6:
+            fp.track_pairs(
+                [
+                    (a, b)
+                    for i, a in enumerate(comparable)
+                    for b in comparable[i + 1 :]
+                ]
+            )
+        # shadow 必须是独立 TableDef（与 VACUUM FULL / ALTER TYPE 同源）：
+        # 共享 TableDef 时 _append_page 会把新页续到旧链尾，链逻辑直接坏掉。
+        shadow = TableDef(name=table.name, columns=table.columns)
+        kept, dead, old_pages = heap.cluster_rebuild(
+            txn, shadow, tuple(key_columns), fp=fp
+        )
+        table.root_page = shadow.root_page
+        table.last_page = shadow.last_page
+        table.row_count_hint = kept
+        txn.freed_pages.update(old_pages)
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is not None and "columns" in entry:
+            # 列段（NDV 估计）与值集合无关，旧段继续有效；只换页级指纹。
+            entry["valid"] = True
+            entry["fp"] = fp
+        rebuilt, _entries = self._rebuild_indexes(table, txn)
+        # 页级指纹已在重排时按新链重建（见上）；VACUUM FULL 的"整体失效"
+        # 契约不适用于 CLUSTER——它的产物本身就是新指纹。
+        self._persist_if_structure_changed(before, txn)
+        return Result(
+            affected=kept,
+            tag=(
+                f"CLUSTER {table.name} on ({', '.join(key_columns)}): "
+                f"{kept} rows, {rebuilt} indexes rebuilt"
+            ),
+        )
+
     def _vacuum(self, stmt: Vacuum, txn: Transaction) -> Result:
         """回收死版本。堆页重排会改变 RID，所以随后必须重建索引。
 
@@ -5823,6 +5928,7 @@ class Executor:
                 assert self._txn is not None
                 profile: dict[int, list] = {}
                 self._profile = profile
+                self._profile_pruned = {}
                 self._active_ctes = dict(self.binder.ctes)
                 started = time.perf_counter()
                 count = 0
@@ -5830,10 +5936,12 @@ class Executor:
                     for _row in self._execute(plan, self._txn):
                         count += 1
                 finally:
+                    pruned = self._profile_pruned
                     self._profile = None
+                    self._profile_pruned = {}
                     self._active_ctes = {}
                 elapsed = (time.perf_counter() - started) * 1000
-                lines = list(_describe_plan(plan, profile=profile))
+                lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
                 lines.append(
                     f"Execution: {elapsed:.2f} ms, {count} rows"
                 )
@@ -7957,6 +8065,7 @@ def _describe_plan(
     node: PlanNode,
     depth: int = 0,
     profile: Optional[dict[int, list]] = None,
+    pruned: Optional[dict[int, int]] = None,
 ) -> Iterator[str]:
     prefix = "  " * depth
     line = prefix + node.describe()
@@ -7979,11 +8088,15 @@ def _describe_plan(
                 f" (actual time={total_ms / calls:.2f} ms rows={rows} "
                 f"loops={calls})"
             )
+    if pruned is not None:
+        skipped = pruned.get(id(node))
+        if skipped:
+            line += f" pages_pruned={skipped}"
     yield line
     for detail in node.explain_details():
         yield "  " * depth + "  " + detail
     for child in node.children():
-        yield from _describe_plan(child, depth + 1, profile)
+        yield from _describe_plan(child, depth + 1, profile, pruned)
 
 
 def _to_column(col_def):

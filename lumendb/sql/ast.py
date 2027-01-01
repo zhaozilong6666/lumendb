@@ -1225,6 +1225,25 @@ class Vacuum(Statement):
 
 
 @dataclass
+class Cluster(Statement):
+    """``CLUSTER table (col, ...)``：按列序重排整表（workload-aware reclustering）。
+
+    与 ``VACUUM FULL`` 同样的物理路径（可见行搬进空闲表低页拼成的新页链、
+    索引整体重建，中间空洞真正吃回去），但写入顺序按 ``(col, ...)`` 的排序
+    键而不是页序——排完的表在页内天然聚集，页级 zone map 的 [min, max] 收窄
+    到接近单值，范围/共现剪枝的收益最大化（PACMMOD 2026 式增量重聚类的
+    一次性全量版本）。
+
+    与 ``VACUUM FULL`` 一样只保留根元组，历史窗口随之作废；像 PG 一样
+    不能在事务块里执行（页链整体切换无法按语句回滚）。
+    """
+
+    table: str
+    #: 排序键列名（小写）；为空时表必须已按某列聚集过（调用方报错）。
+    columns: tuple[str, ...] = ()
+
+
+@dataclass
 class VacuumCatalog(Statement):
     """``VACUUM CATALOG [TO n]``：立刻按页预算收紧目录版本窗口。
 
@@ -1321,6 +1340,7 @@ __all__ = [
     "Checkpoint",
     "Reindex",
     "Vacuum",
+    "Cluster",
     "Truncate",
     "render_expr",
     "PURE_READ_STATEMENTS",
