@@ -1235,10 +1235,33 @@ class Executor:
         pair_pages = len(skip) - like_pages - range_pages
         skip |= self._in_prunable_pages(table, node.in_hints)
         in_pages = len(skip) - like_pages - range_pages - pair_pages
+        skip |= self._is_null_prunable_pages(table, node.is_null_hints)
+        is_null_pages = len(skip) - like_pages - range_pages - pair_pages - in_pages
         self._fp_pruned_pages += like_pages
-        self._zone_pruned_pages += range_pages + pair_pages + in_pages
+        self._zone_pruned_pages += (
+            range_pages + pair_pages + in_pages + is_null_pages
+        )
         for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
+
+    def _is_null_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """IS NULL 剪枝：页被证明「该列无 NULL」才可跳过。
+
+        NULL 不进 zone，但会留痕（``sealed_null_free`` 只收「有 zone 且
+        没见过 NULL」的页）；有 NULL 的页与全 NULL 页都保守保留。
+        """
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        null_free = entry["fp"].sealed_null_free
+        prunable: set[int] = set()
+        for column in hints:
+            for page_id, cols in null_free.items():
+                if column in cols:
+                    prunable.add(page_id)
+        return prunable
 
     def _in_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """IN 列表剪枝：页 zone 不含任何一个等值值的页跳过（析取语义）。"""

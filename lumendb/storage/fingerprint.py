@@ -173,6 +173,9 @@ class PageFingerprints:
         self.sealed_pairs: dict[int, dict[tuple[str, str], set[tuple]]] = {}
         self._open_pairs: dict[tuple[str, str], set[tuple]] = {}
         self._tracked_pairs: set[tuple[str, str]] = set()
+        #: 已封页的「该列无 NULL」证据：page -> {column, ...}（IS NULL 剪枝用）
+        self.sealed_null_free: dict[int, set[str]] = {}
+        self._open_has_null: set[str] = set()
 
     def track_pairs(self, pairs: Iterable[tuple[str, str]]) -> None:
         """登记需要跟踪的列对（小写列名；调用方先去重并限量）。"""
@@ -189,10 +192,19 @@ class PageFingerprints:
                 self.sealed[self._open_page] = self._open
                 self.sealed_zones[self._open_page] = self._open_zones
                 self.sealed_pairs[self._open_page] = self._open_pairs
+                self.sealed_null_free[self._open_page] = {
+                    c for c in self._open_zones if c not in self._open_has_null
+                }
             self._open_page = page_id
             self._open = {}
             self._open_zones = {}
             self._open_pairs = {}
+            self._open_has_null = set()
+        if value is None:
+            # NULL 不进 zone，但要在页内留痕：IS NULL 剪枝只对
+            # "该列无 NULL"的页做，有 NULL 的页必须保留。
+            self._open_has_null.add(column)
+            return
         if isinstance(value, bool):
             return
         if isinstance(value, (int, float, str)):

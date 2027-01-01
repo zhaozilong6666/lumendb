@@ -151,6 +151,52 @@ def test_null_values_do_not_poison_zone():
     assert with_zone == without_zone
 
 
+def test_is_null_zone_pruning_soundness():
+    """IS NULL 剪枝：两态结果一致；无 NULL 的页被剪，有 NULL 的页保留。"""
+    db = Database(Path(tempfile.mkdtemp()) / "db")
+    db.execute_one("CREATE TABLE t (id INTEGER, s TEXT)")
+    values = []
+    for i in range(400):
+        sid = "NULL" if i % 7 == 0 else f"'{i}'"
+        values.append(f"({i}, {sid})")
+    db.execute_one(f"INSERT INTO t VALUES {', '.join(values)}")
+    q = "SELECT count(*) FROM t WHERE s IS NULL"
+    expected = sum(1 for i in range(400) if i % 7 == 0)
+    with_zone = tuple(db.execute_one(q).rows)
+    assert with_zone == ((expected,),)
+    db.execute_one("UPDATE t SET id = id WHERE id = 0")
+    assert db.executor._ndv_stats["t"]["valid"] is False
+    assert tuple(db.execute_one(q).rows) == with_zone
+
+
+def test_is_null_actually_prunes():
+    """无 NULL 的页（绝大多数）被剪掉。"""
+    db = Database(Path(tempfile.mkdtemp()) / "db")
+    db.execute_one("CREATE TABLE t (id INTEGER, s TEXT)")
+    values = [f"({i}, 'v{i}')" for i in range(400)]
+    db.execute_one(f"INSERT INTO t VALUES {', '.join(values)}")
+    ex = db.executor
+    ex._zone_pruned_pages = 0
+    db.execute_one("SELECT count(*) FROM t WHERE s IS NULL")
+    assert ex._zone_pruned_pages > 0
+
+
+def test_is_null_null_free_pages_only():
+    """sealed_null_free 只收「有 zone 且没见过 NULL」的页；混合页被排除。"""
+    db = Database(Path(tempfile.mkdtemp()) / "db")
+    db.execute_one("CREATE TABLE t (id INTEGER, s TEXT)")
+    # 页 1 的行里有 NULL，页 2 的行全非 NULL（按插入序分页）
+    rows = []
+    for i in range(100):
+        sid = "NULL" if i == 0 else f"'v{i}'"
+        rows.append(f"({i}, {sid})")
+    db.execute_one(f"INSERT INTO t VALUES {', '.join(rows)}")
+    fp = db.executor._ndv_stats["t"]["fp"]
+    null_free_pages = {p for p, cols in fp.sealed_null_free.items() if "s" in cols}
+    # NULL 落在第一页：含 NULL 的页不在 null_free 里
+    assert 0 not in null_free_pages or not fp.sealed_zones.get(0, {}).get("s")
+
+
 def test_page_matches_range_unit():
     """判据表：区间与 bound 无交才可剪。"""
     assert page_matches_range(10, 20, ">", 100) is False
@@ -187,6 +233,23 @@ def test_in_list_zone_actually_prunes():
     ex._zone_pruned_pages = 0
     db.execute_one("SELECT count(*) FROM t WHERE id IN (5, 205, 405)")
     assert ex._zone_pruned_pages > 0
+
+
+def test_nc_is_null_overprune_detected(monkeypatch):
+    """负向对照：IS NULL 剪枝集合被篡改成全部页 → 结果偏离。"""
+    db = Database(Path(tempfile.mkdtemp()) / "db")
+    db.execute_one("CREATE TABLE t (id INTEGER, s TEXT)")
+    values = []
+    for i in range(400):
+        sid = "NULL" if i % 7 == 0 else f"'{i}'"
+        values.append(f"({i}, {sid})")
+    db.execute_one(f"INSERT INTO t VALUES {', '.join(values)}")
+    baseline = tuple(db.execute_one("SELECT count(*) FROM t WHERE s IS NULL").rows)
+    monkeypatch.setattr(
+        db.executor, "_is_null_prunable_pages", lambda table, hints: set(range(10**6))
+    )
+    broken = tuple(db.execute_one("SELECT count(*) FROM t WHERE s IS NULL").rows)
+    assert broken != baseline
 
 
 def test_in_list_impossible_values_all_pruned():

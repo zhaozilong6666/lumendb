@@ -703,6 +703,31 @@ ANALYZE。元数据估计的 `n_distinct` 不参与 xBound 硬下界
 - 剪枝是单向安全的：只会少剪，不会错剪。指纹失效（UPDATE/DELETE/
   MERGE/UPSERT 后失效、重开库后无指纹）时自动退回全页扫描，结果不变。
 
+## 页级 zone map 剪枝（范围 / 相关列对 / IN / IS NULL）
+
+- 写入路径零额外 I/O（与 LIKE 指纹同一收集器）：插入漏斗顺带把每行的
+  可比较标量（数值/字符串）记为该页该列的 (min, max)；页轮转即封页。
+  NULL 不进 zone 但会留痕——「有 zone 且没见过 NULL」的页才是「该列
+  无 NULL」的可靠证据（`IS NULL` 剪枝只剪这类页）。
+- 查询侧提示（单表、基表 Scan，与 LIKE 提示同一收集点）：
+  - 范围/等值（`>`/`>=`/`<`/`<=`/`=`、`BETWEEN`、常量两侧翻转）：
+    页区间与 bound 无交 ⇒ 页不可能有匹配行；
+  - `IN (常量列表)`：析取语义，页 zone 不含任何一个值才可剪
+    （与单列合取项方向相反，单独成字段）；
+  - `IS NULL`：只剪被证明「该列无 NULL」的已封页；
+  - 相关列对（Pando 式逻辑分区思想）：两个不同列的等值项组合，
+    页内共现值集合（page → pair → {(v1, v2), ...}）不含该组合
+    ⇒ 可剪。列数 ≤ 6 的可比较列自动跟踪全部列对（内存代价与
+    剪枝收益的平衡点），NULL/bool 参与的对整体跳过。
+- 失效契约：VACUUM / VACUUM FULL 会重排堆页（行跨页移动），整表
+  zone map/共现值随之过期，执行器在两条路径上显式失效；在线/增量
+  VACUUM 不搬活行，zone 保持有效。UPDATE/DELETE/MERGE/UPSERT 与
+  LIKE 指纹共用失效路径。
+- 剪枝单向安全：只会少剪不会错剪；失效时自动退回全页扫描，结果不变。
+  oracle：`tests/unit/test_page_zone_map_oracle.py`（差分 + VACUUM
+  失效 + 三个负向对照）、`tests/unit/test_page_pair_zone_oracle.py`
+  （共现 zone + 功能依赖形状 + 负向对照）。
+
 ## 明确不支持（会报 `NotSupportedError`）
 
 | 语法 | 原因 |

@@ -2517,6 +2517,7 @@ class Binder:
                 hints = []
                 range_hints = []
                 in_hints: list[tuple[str, tuple]] = []
+                is_null_hints: list[str] = []
                 pair_eqs: list[tuple] = []
                 for conjunct in _conjuncts(select.where):
                     hint = self._like_hint(conjunct, schema)
@@ -2524,6 +2525,7 @@ class Binder:
                         hints.append(hint)
                     range_hints.extend(self._range_hints(conjunct, schema))
                     in_hints.extend(self._in_hints(conjunct, schema))
+                    is_null_hints.extend(self._is_null_hints(conjunct, schema))
                     pair_eqs.extend(self._eq_hints(conjunct, schema))
                 if hints:
                     base_node.like_hints = tuple(hints)
@@ -2531,6 +2533,8 @@ class Binder:
                     base_node.range_hints = tuple(range_hints)
                 if in_hints:
                     base_node.in_hints = tuple(in_hints)
+                if is_null_hints:
+                    base_node.is_null_hints = tuple(is_null_hints)
                 if len(pair_eqs) >= 2:
                     # 相关列对共现 zone（Pando 式逻辑分区思想）：两个不同列
                     # 的等值项组合，页内没出现过该 (v1, v2) 组合的页可剪。
@@ -4780,6 +4784,18 @@ class Binder:
         if not values:
             return []
         return [(column.name.lower(), tuple(values))]
+
+    def _is_null_hints(self, expr, schema) -> list[str]:
+        """「列 IS NULL」→ [column]：页被证明该列无 NULL 才可剪
+        （NULL 不进 zone 但会留痕，只有「有 zone 且没见过 NULL」的页可剪）。"""
+        if not isinstance(expr, IsNull) or expr.negated:
+            return []
+        if not isinstance(expr.operand, ColumnRef):
+            return []
+        column = self._resolve_zone_column(expr.operand, schema)
+        if column is None:
+            return []
+        return [column.name.lower()]
 
     def _resolve_zone_column(self, operand, schema):
         if not isinstance(operand, ColumnRef):

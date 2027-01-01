@@ -142,6 +142,9 @@ class Scan(PlanNode):
     #: IN 列表剪枝提示 (column, (v1, v2, ...))：页 zone 不含任何一个值才可剪
     #: （IN 是析取，与单列合取项的剪枝方向相反，单独成字段）。
     in_hints: tuple = ()
+    #: IS NULL 剪枝提示 (column,)：页被证明该列无 NULL（无 zone 页/有 NULL
+    #: 页都不剪）才可跳过；存纯列名。
+    is_null_hints: tuple = ()
 
     def describe(self) -> str:
         text = f"SeqScan {self.table}"

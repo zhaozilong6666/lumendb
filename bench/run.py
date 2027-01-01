@@ -448,6 +448,55 @@ def bench_open(root: Path, rows: int) -> dict:
     }
 
 
+def bench_zone_prune_scan(root: Path, rows: int) -> list[dict]:
+    """页级 zone map 剪枝：同一范围查询在聚集序与乱序序上各跑一遍。
+
+    聚集序下 ``id > 0.9N`` 的匹配行只落在最后几页，其余已封页被 zone
+    map 剪掉；乱序序下几乎无页可剪。两行对照展示剪枝的真实收益。
+    """
+    results = []
+    random.seed(11)
+    for label, clustered in (("聚集", True), ("乱序", False)):
+        path = root / f"zone_{label}"
+        if path.exists():
+            shutil.rmtree(path)
+        db = Database(path, pool_size=1024)
+        db.execute_one("CREATE TABLE t (id INT, name VARCHAR(32), score INT)")
+        ids = range(rows) if clustered else random.sample(range(rows), rows)
+        batch = []
+        for i in ids:
+            batch.append(f"({i}, 'user{i}', {i % 100})")
+            if len(batch) == 200:
+                db.execute_one("INSERT INTO t VALUES " + ", ".join(batch))
+                batch = []
+        if batch:
+            db.execute_one("INSERT INTO t VALUES " + ", ".join(batch))
+        db.close()
+        db = Database(path, pool_size=1024)
+        ops = 20
+        hi = rows * 9 // 10
+
+        def run() -> None:
+            for _ in range(ops):
+                db.execute_one(f"SELECT COUNT(*) FROM t WHERE id > {hi}")
+
+        try:
+            best, median = timed(run)
+        finally:
+            db.close()
+        per_op = best / ops
+        results.append(
+            {
+                "name": f"zone map 范围剪枝（{label}序，id > {hi}）",
+                "rows": rows,
+                "seconds": per_op,
+                "median_seconds": median / ops,
+                "per_sec": rows / per_op,
+            }
+        )
+    return results
+
+
 BENCHMARKS = [
     bench_insert,
     bench_insert_no_index,
@@ -463,6 +512,7 @@ BENCHMARKS = [
     bench_join,
     bench_open,
     bench_fk_insert,
+    bench_zone_prune_scan,
 ]
 
 
@@ -488,7 +538,11 @@ def main() -> int:
         results = []
         for bench in BENCHMARKS:
             print(f"running {bench.__name__} ...", flush=True)
-            results.append(bench(root, args.rows))
+            result = bench(root, args.rows)
+            if isinstance(result, list):
+                results.extend(result)
+            else:
+                results.append(result)
 
     lines = [
         "| 场景 | 行数 | 最好 (s) | 中位 (s) | 吞吐 (行/秒) |",
