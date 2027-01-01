@@ -31,6 +31,7 @@ from .schema import (
     validate_table_def,
 )
 from .store import CatalogStore
+from .feedback import FeedbackModel
 
 CATALOG_VERSION = 1
 
@@ -133,6 +134,8 @@ class Catalog:
         self._history_cache_bytes = history_cache_bytes
         self._lock = threading.RLock()
         self.tables: dict[str, TableDef] = {}
+        #: 查询反馈选择率模型（EXPLAIN ANALYZE 观测；优化器估计优先查它）
+        self.feedback = FeedbackModel()
         #: 逻辑 schema 版本序号；只在 schema 形状变化时递增，纯页根更新不增。
         self.catalog_version = 0
         #: 上一个 schema 版本的目录根页；用于版本链回溯。

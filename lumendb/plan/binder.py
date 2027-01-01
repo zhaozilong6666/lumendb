@@ -321,6 +321,11 @@ def _stats_range_selectivity(catalog, ref: ColumnRef, schema: Schema, low, high)
     source = schema.columns[index].source_table
     if source is None:
         return None
+    # 查询反馈模型优先：EXPLAIN ANALYZE 观测过的谓词选择率比 ANALYZE 的
+    # 均匀假设更贴近真实 workload（Bespoke-Card 式）
+    feedback = catalog.feedback.lookup(source, ref.name.lower(), "range", low)
+    if feedback is not None:
+        return feedback
     try:
         stats = catalog.get_table(source).column_stats.get(ref.name.lower())
     except Exception:
@@ -330,8 +335,10 @@ def _stats_range_selectivity(catalog, ref: ColumnRef, schema: Schema, low, high)
     return stats.range_selectivity(low, high)
 
 
-def _stats_equality_selectivity(catalog, ref: ColumnRef, schema: Schema) -> Optional[float]:
-    """查某列 ANALYZE 后的等值选择率；没有统计时返回 ``None``。"""
+def _stats_equality_selectivity(
+    catalog, ref: ColumnRef, schema: Schema, literal_value=None
+) -> Optional[float]:
+    """查某列等值选择率：查询反馈模型优先，其次 ANALYZE 统计。"""
     try:
         index = schema.resolve(ref.table, ref.name)
     except BinderError:
@@ -339,6 +346,10 @@ def _stats_equality_selectivity(catalog, ref: ColumnRef, schema: Schema) -> Opti
     source = schema.columns[index].source_table
     if source is None:
         return None
+    if literal_value is not None:
+        feedback = catalog.feedback.lookup(source, ref.name.lower(), "=", literal_value)
+        if feedback is not None:
+            return feedback
     try:
         table = catalog.get_table(source)
     except Exception:
@@ -4038,7 +4049,9 @@ class Binder:
             if expr.op == "=":
                 ref, literal = _column_literal_pair(expr)
                 if ref is not None and schema is not None:
-                    value = _stats_equality_selectivity(self.catalog, ref, schema)
+                    value = _stats_equality_selectivity(
+                        self.catalog, ref, schema, literal.value if literal else None
+                    )
                     if value is not None:
                         return value
                 return EQ_SELECTIVITY

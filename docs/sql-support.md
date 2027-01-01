@@ -551,6 +551,9 @@ EXPLAIN ANALYZE <query>;  -- 真正执行，计划树每行带 actual time / row
                          -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
                          -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
                          -- 给出 ANALYZE / SHOW INDEX/CLUSTER SUGGESTIONS 下一步
+                         -- 同时把 Filter 节点的实际选择率记入查询反馈模型
+                         -- （Bespoke-Card 式）：优化器估计谓词选择率时优先用
+                         -- 观测值，ANALYZE 的均匀假设只做 fallback
 SHOW TABLES [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
 SHOW VIEWS  [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
                          -- 列出表/视图；带版本或时间时读历史目录，不读旧数据页

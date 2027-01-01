@@ -1250,6 +1250,38 @@ class Executor:
                     continue
             yield tuple(values)
 
+    def _record_feedback(self, plan: PlanNode, profile: dict[int, list]) -> None:
+        """EXPLAIN ANALYZE 后把 Filter 节点的实际选择率记入反馈模型。
+
+        selectivity = Filter 实际输出行 / 子 Scan 实际读入行。Scan 的
+        eq/range hints 提供 (列, 操作符, 值)；等值提示只有列名（值未知），
+        按列聚合记录。
+        """
+        def walk(node: PlanNode) -> None:
+            if isinstance(node, Filter):
+                child = node.children()[0] if node.children() else None
+                if isinstance(child, Scan):
+                    out = profile.get(id(node))
+                    inp = profile.get(id(child))
+                    if out is not None and inp is not None and inp[2] > 0:
+                        sel = out[2] / inp[2]
+                        if 0.0 < sel < 1.0:
+                            table = child.table.lower() if child.table else ""
+                            if not table:
+                                return
+                            for column in child.eq_hints:
+                                self._catalog.feedback.record(
+                                    table, column, "=", None, sel
+                                )
+                            for column, op, value in child.range_hints:
+                                self._catalog.feedback.record(
+                                    table, column, op, value, sel
+                                )
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+
     def _tally_workload(self, node: Scan) -> None:
         """索引顾问的 workload 累计：等值/范围/IN 谓词列各计一次。
 
@@ -3024,6 +3056,13 @@ class Executor:
         entry = self._ndv_stats.get((table_name or "").lower())
         if entry is not None:
             entry["valid"] = False
+
+    def _feedback_invalidate(self, table_name: str) -> None:
+        """结构级重写（VACUUM FULL/CLUSTER/TRUNCATE）后清空反馈模型。
+
+        普通 DML 不清：反馈选择率是慢变量，逐行失效会让模型永远建不起来。
+        """
+        self._catalog.feedback.invalidate_table(table_name)
 
     def _ndv_refresh_stats(self, table: TableDef) -> bool:
         """用分段元数据刷新 n_distinct/null_frac；成功返回 True（零扫描）。"""
@@ -4953,7 +4992,9 @@ class Executor:
             entry["fp"] = fp
         rebuilt, _entries = self._rebuild_indexes(table, txn)
         # 页级指纹已在重排时按新链重建（见上）；VACUUM FULL 的"整体失效"
-        # 契约不适用于 CLUSTER——它的产物本身就是新指纹。
+        # 契约不适用于 CLUSTER——它的产物本身就是新指纹。反馈模型同步清空
+        # （数据分布整体重写，旧观测作废）。
+        self._feedback_invalidate(table.name)
         self._persist_if_structure_changed(before, txn)
         return Result(
             affected=kept,
@@ -5337,6 +5378,7 @@ class Executor:
         table.row_count_hint = kept
         txn.freed_pages.update(old_pages)
         self._rebuild_indexes(table, txn)
+        self._feedback_invalidate(table.name)
         return kept, dead, len(old_pages), True
 
     def _truncate(self, stmt: Truncate, txn: Transaction) -> Result:
@@ -5421,6 +5463,7 @@ class Executor:
         heap = HeapFile(self._bp, table, self._txns)
         removed = heap.truncate(txn)
         self._rebuild_indexes(table, txn)
+        self._feedback_invalidate(table.name)
         self._persist_catalog(txn)
         # TRUNCATE 把整表重写掉，此前累积的死行一并消失。
         table.rows_deleted_since_vacuum = 0
@@ -6085,7 +6128,8 @@ class Executor:
                     self._profile = None
                     self._profile_pruned = {}
                     self._active_ctes = {}
-                elapsed = (time.perf_counter() - started) * 1000
+                    elapsed = (time.perf_counter() - started) * 1000
+                    self._record_feedback(plan, profile)
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
                 lines.extend(_plan_quality_warnings(plan, profile))
                 lines.append(
