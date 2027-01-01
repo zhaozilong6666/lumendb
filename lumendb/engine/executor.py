@@ -103,6 +103,7 @@ from ..sql.ast import (
     ShowIndexSuggestion,
     ShowClusterSuggestion,
     ShowUnusedIndexes,
+    ShowPlanRegressions,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -310,6 +311,9 @@ class Executor:
         #: 索引使用统计（AutoIndexer 式 idx_scan）：table -> index_name ->
         #: 被 IndexScan/IndexRangeScan 命中的次数；ANALYZE 时清零（统计窗口）。
         self._index_usage: dict[str, dict[str, int]] = {}
+        #: 计划回归检测（QPR-detection 式）：计划形状签名 → 最近执行样本
+        #: （毫秒）。同一查询的最新执行 > 历史中位数 2× 时报回归。
+        self._plan_history: dict[tuple, list[float]] = {}
         #: 当前语句的 ``$n`` 绑定值；run() 每次覆盖，子查询 binder 共享
         self._params: list[Any] = []
         #: 当前语句的 CTE 作用域；子查询执行时复用
@@ -530,6 +534,8 @@ class Executor:
                 return self._show_cluster_suggestions(stmt)
             if isinstance(stmt, ShowUnusedIndexes):
                 return self._show_unused_indexes(stmt)
+            if isinstance(stmt, ShowPlanRegressions):
+                return self._show_plan_regressions(stmt)
             if isinstance(stmt, Tune):
                 return self._tune(stmt, txn)
             if isinstance(stmt, Explain):
@@ -5867,6 +5873,92 @@ class Executor:
             ],
         )
 
+    def _plan_fingerprint(self, node) -> tuple:
+        """计划形状签名（QPR-detection 式查询指纹）：节点类型 + 表名。
+
+        同一 SQL 的重复执行产生相同签名；数据增长/统计过期/索引被删都以
+        "同一查询变慢"的形式暴露在这里。
+        """
+        if node is None:
+            return ()
+        if isinstance(node, Scan):
+            return ("Scan", node.table or "")
+        if isinstance(node, Join):
+            return (
+                "Join",
+                node.kind,
+                self._plan_fingerprint(node.left),
+                self._plan_fingerprint(node.right),
+            )
+        child = getattr(node, "child", None)
+        if child is not None:
+            return (type(node).__name__, self._plan_fingerprint(child))
+        children = getattr(node, "children", ())
+        if isinstance(children, (tuple, list)):
+            return (type(node).__name__,) + tuple(
+                self._plan_fingerprint(c) for c in children
+            )
+        return (type(node).__name__,)
+
+    def _note_plan_sample(self, fingerprint: tuple, elapsed_ms: float) -> None:
+        """记录一次 EXPLAIN ANALYZE 的执行样本（每查询保留最近 8 个）。"""
+        samples = self._plan_history.setdefault(fingerprint, [])
+        samples.append(elapsed_ms)
+        if len(samples) > 8:
+            del samples[0]
+
+    def _plan_regressions(self, table: str | None = None) -> list[tuple]:
+        """检测回归：最新样本 > 历史中位数 2×（历史 ≥3 个样本）。
+
+        返回 ``(shape, latest_ms, median_ms, ratio)``；table 非空时只报
+        计划里含该表的查询。
+        """
+        out: list[tuple] = []
+        for fingerprint, samples in self._plan_history.items():
+            if len(samples) < 4:
+                continue
+            prior = samples[:-1]
+            latest = samples[-1]
+            median = sorted(prior)[len(prior) // 2]
+            if median <= 0:
+                continue
+            if latest > median * 2:
+                if table is not None and table.lower() not in str(fingerprint).lower():
+                    continue
+                out.append((fingerprint, latest, median, latest / median))
+        out.sort(key=lambda item: -item[3])
+        return out
+
+    def _show_plan_regressions(self, stmt: ShowPlanRegressions) -> Result:
+        """``SHOW PLAN REGRESSIONS [FOR table]``：查询计划回归检测。
+
+        EXPLAIN ANALYZE 每次执行按计划形状记样本；同一查询最新执行时间
+        > 历史中位数 2×（历史 ≥3 样本）时报回归。数据增长、统计过期、索引
+        被删都会以"同一查询变慢"暴露——QPR-detection 的性能回归检测。
+        """
+        rows: list[tuple] = []
+        for fingerprint, latest, median, ratio in self._plan_regressions(
+            stmt.table
+        ):
+            rows.append(
+                (
+                    " → ".join(str(part) for part in fingerprint if part != ""),
+                    f"{median:.2f}",
+                    f"{latest:.2f}",
+                    f"{ratio:.1f}x",
+                )
+            )
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("plan_shape", TypeSpec(DataType.TEXT)),
+                ColumnMeta("median_ms", TypeSpec(DataType.TEXT)),
+                ColumnMeta("latest_ms", TypeSpec(DataType.TEXT)),
+                ColumnMeta("ratio", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"PLAN REGRESSIONS: {len(rows)} 个查询变慢",
+        )
+
     def _show_unused_indexes(self, stmt: ShowUnusedIndexes) -> Result:
         """``SHOW UNUSED INDEXES [FOR table]``：索引使用反馈驱动。
 
@@ -6460,6 +6552,8 @@ class Executor:
                     self._active_ctes = {}
                     elapsed = (time.perf_counter() - started) * 1000
                     self._record_feedback(plan, profile)
+                    # 计划回归检测（QPR-detection 式）：按计划形状记执行样本
+                    self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
                 lines.extend(_plan_quality_warnings(plan, profile))
                 lines.append(

@@ -89,6 +89,7 @@ from .ast import (
     ShowIndexSuggestion,
     ShowClusterSuggestion,
     ShowUnusedIndexes,
+    ShowPlanRegressions,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -509,10 +510,17 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowClusterSuggestion(table=table)
+            if self._match_word("PLAN"):
+                if not self._match_word("REGRESSIONS"):
+                    raise self._error("SHOW PLAN 之后期望 REGRESSIONS")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowPlanRegressions(table=table)
             raise self._error(
                 "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE、"
-                "CATALOG VERSIONS、INDEX SUGGESTIONS、CLUSTER SUGGESTIONS "
-                "或 UNUSED INDEXES"
+                "CATALOG VERSIONS、INDEX SUGGESTIONS、CLUSTER SUGGESTIONS、"
+                "UNUSED INDEXES 或 PLAN REGRESSIONS"
             )
         if kw == "CHECKPOINT":
             self._advance()

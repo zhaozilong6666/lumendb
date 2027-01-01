@@ -1194,6 +1194,19 @@ class ShowClusterSuggestion(Statement):
 
 
 @dataclass
+class ShowPlanRegressions(Statement):
+    """``SHOW PLAN REGRESSIONS``：查询计划回归检测（QPR-detection 式）。
+
+    EXPLAIN ANALYZE 的每次执行按计划形状（节点类型 + 表名的结构签名）记
+    样本：同一查询的最新执行时间 > 历史中位数 2×（且历史 ≥3 个样本）时
+    报回归——数据增长/统计过期/索引被删都会以"同一查询变慢"的形式暴露。
+    内存账，只保留每查询最近 8 个样本。
+    """
+
+    table: Optional[str] = None
+
+
+@dataclass
 class Tune(Statement):
     """``TUNE INDEXES [FOR table]``：workload 反馈驱动的自动建索引。
 

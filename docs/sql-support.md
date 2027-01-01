@@ -635,6 +635,12 @@ SHOW UNUSED INDEXES [FOR table];
                          -- ANALYZE 时清零窗口；从未命中的非约束/非唯一索引
                          -- 建议 DROP（索引只写不读是纯写放大）；约束/唯一索引
                          -- 不建议；统计窗口未开的表不报；只读
+SHOW PLAN REGRESSIONS [FOR table];
+                         -- 查询计划回归检测（QPR-detection 式）：
+                         -- EXPLAIN ANALYZE 每次执行按计划形状（节点类型+表名
+                         -- 的结构签名）记样本；同一查询最新执行 > 历史中位数
+                         -- 2×（历史 ≥3 样本）时报回归——数据增长、统计过期、
+                         -- 索引被删都以"同一查询变慢"暴露；只读
 TUNE INDEXES [FOR table];
                          -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
                          -- （AutoIndexer 式自动索引落地）：先过不确定性门槛
