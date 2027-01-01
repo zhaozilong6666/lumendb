@@ -112,7 +112,11 @@ from ..storage.btree import BPlusTree, KeyCodec
 from ..storage.bufferpool import BufferPoolManager
 from ..storage.heap import HeapFile, VACUUM_ONLINE_MAX_VERSIONS
 from ..storage.history import HistoryWindow
-from ..storage.fingerprint import PageFingerprints, like_required_grams
+from ..storage.fingerprint import (
+    PageFingerprints,
+    like_required_grams,
+    page_matches_range,
+)
 from ..storage.page import INVALID_PAGE_ID
 from ..storage.pager import PAGE_SIZE
 from ..storage.record import RID
@@ -324,6 +328,8 @@ class Executor:
         self._ndv_stats: dict[str, dict] = {}
         #: LIKE 页级指纹剪枝跳过的页数（可观测）
         self._fp_pruned_pages = 0
+        #: 页级 zone map 剪枝跳过的页数（可观测）
+        self._zone_pruned_pages = 0
         self.binder = self._new_binder()
 
     # ------------------------------------------------------------------
@@ -1221,9 +1227,30 @@ class Executor:
             yield from self._scan_as_of(node, table, heap)
             return
         skip = self._like_prunable_pages(table, node.like_hints)
-        self._fp_pruned_pages += len(skip)
+        like_pages = len(skip)
+        skip |= self._range_prunable_pages(table, node.range_hints)
+        self._fp_pruned_pages += like_pages
+        self._zone_pruned_pages += len(skip) - like_pages
         for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
+
+    def _range_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """页级 zone map 剪枝：区间与 bound 无交的已封页不可能有匹配行。"""
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        zones = entry["fp"].sealed_zones
+        prunable: set[int] = set()
+        for column, op, bound in hints:
+            for page_id, page_zones in zones.items():
+                zone = page_zones.get(column)
+                if zone is not None and not page_matches_range(
+                    zone[0], zone[1], op, bound
+                ):
+                    prunable.add(page_id)
+        return prunable
 
     def _like_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """页级指纹剪枝：返回不可能匹配任一 LIKE 提示的已封页集合。"""
@@ -4896,6 +4923,9 @@ class Executor:
                 k, d, p, moved = self._vacuum_full_table(table, heap, txn)
                 rebuild_tables += 1
                 relocated_tables += int(moved)
+                # FULL 会把每行重排到新页：旧的页级 zone map / LIKE 指纹
+                # 描述的页内容已经不存在，不失效就会过剪（错结果）。
+                self._ndv_invalidate(table.name)
             elif window is not None:
                 # 增量路径：只收这一窗页的死版本，不重排、不重建索引。
                 # 第三项是从链上续下去的位置；走到链尾就绕回根页。
@@ -4948,6 +4978,10 @@ class Executor:
             else:
                 k, d, p = heap.vacuum(txn)
                 self._rebuild_indexes(table, txn)
+                # 离线 VACUUM 会重排堆页（改变 RID）：live 行会跨页移动，
+                # 已封页的 zone map/指纹随之过期。增量与在线路径不搬 live
+                # 行，zone 保持有效，不在这里误杀。
+                self._ndv_invalidate(table.name)
             kept += k
             dead += d
             pages += p

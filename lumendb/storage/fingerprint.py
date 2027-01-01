@@ -130,6 +130,25 @@ def like_required_grams(
     return frozenset(grams)
 
 
+def page_matches_range(zone_min, zone_max, op: str, bound) -> bool:
+    """页级 zone map 判据：该页 [min, max] 区间还可能满足谓词吗。
+
+    只做必要条件判断——区间与 bound 无交 ⇒ 页内不可能有匹配行。
+    未知算子保守放行（不剪）。
+    """
+    if op == ">":
+        return zone_max > bound
+    if op == ">=":
+        return zone_max >= bound
+    if op == "<":
+        return zone_min < bound
+    if op == "<=":
+        return zone_min <= bound
+    if op == "=":
+        return zone_min <= bound <= zone_max
+    return True
+
+
 class PageFingerprints:
     """写入路径的页级指纹收集器：只观察追加行，页轮转即封页。
 
@@ -142,16 +161,31 @@ class PageFingerprints:
         self.sealed: dict[int, dict[str, BloomMask]] = {}
         self._open_page: Optional[int] = None
         self._open: dict[str, BloomMask] = {}
+        #: 已封页的数值/字符串 zone map：page -> column -> (min, max)
+        self.sealed_zones: dict[int, dict[str, tuple]] = {}
+        self._open_zones: dict[str, tuple] = {}
 
     def observe(self, page_id: int, column: str, value) -> None:
-        if not isinstance(value, str):
-            return
         if page_id != self._open_page:
             # 页轮转：旧页不会再有追加行，封页
             if self._open_page is not None:
                 self.sealed[self._open_page] = self._open
+                self.sealed_zones[self._open_page] = self._open_zones
             self._open_page = page_id
             self._open = {}
+            self._open_zones = {}
+        if isinstance(value, bool):
+            return
+        if isinstance(value, (int, float, str)):
+            # zone map：可比较标量的页内 min/max（NULL/bool/复杂类型跳过）
+            zone = self._open_zones.get(column)
+            if zone is None:
+                self._open_zones[column] = (value, value)
+            else:
+                lo, hi = zone
+                self._open_zones[column] = (min(lo, value), max(hi, value))
+        if not isinstance(value, str):
+            return
         bloom = self._open.get(column)
         if bloom is None:
             bloom = BloomMask()

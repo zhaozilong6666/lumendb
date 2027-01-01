@@ -132,6 +132,10 @@ class Scan(PlanNode):
     #: LIKE 页级指纹剪枝提示 (column, pattern, escape, case_insensitive)：
     #: 绑定器只对常量模式、正向 LIKE 且该下推合取项整体为 LIKE 时填入。
     like_hints: tuple = ()
+    #: 页级 zone map 剪枝提示 (column, op, bound)：op ∈ {<, <=, >, >=, =}，
+    #: 绑定器只对「列 vs 常量」的范围/等值合取项（含 BETWEEN）且字面量
+    #: 类型与列类型同族（数值/字符串）时填入。
+    range_hints: tuple = ()
 
     def describe(self) -> str:
         text = f"SeqScan {self.table}"

@@ -2515,12 +2515,16 @@ class Binder:
                 # LIKE 页级指纹剪枝提示：只对「合取项整体是常量模式正向
                 # LIKE」收集（OR 内的 LIKE 不能单独剪页，不做）。
                 hints = []
+                range_hints = []
                 for conjunct in _conjuncts(select.where):
                     hint = self._like_hint(conjunct, schema)
                     if hint is not None:
                         hints.append(hint)
+                    range_hints.extend(self._range_hints(conjunct, schema))
                 if hints:
                     base_node.like_hints = tuple(hints)
+                if range_hints:
+                    base_node.range_hints = tuple(range_hints)
             lookup = self._try_index_lookup(select.where, schema, base_node)
             if lookup is None:
                 lookup = self._try_index_in(select.where, schema, base_node)
@@ -4647,6 +4651,60 @@ class Binder:
             if qualifier is not None and col.qualifier.lower() != qualifier:
                 continue
             return (col.name.lower(), expr.pattern.value, escape, expr.case_insensitive)
+        return None
+
+    def _range_hints(self, expr, schema) -> list:
+        """「列 vs 常量」范围/等值合取项 → [(column, op, bound), ...]。"""
+        candidates: list[tuple] = []
+        if isinstance(expr, Between) and not expr.negated:
+            low, high = expr.low, expr.high
+            if (
+                isinstance(low, Literal)
+                and isinstance(high, Literal)
+                and isinstance(expr.operand, ColumnRef)
+                and isinstance(low.value, type(high.value))
+            ):
+                candidates = [
+                    (expr.operand, ">=", low.value),
+                    (expr.operand, "<=", high.value),
+                ]
+        elif isinstance(expr, BinaryOp) and expr.op in (">", ">=", "<", "<=", "="):
+            if isinstance(expr.left, ColumnRef) and isinstance(expr.right, Literal):
+                candidates = [(expr.left, expr.op, expr.right.value)]
+            elif isinstance(expr.left, Literal) and isinstance(expr.right, ColumnRef):
+                flipped = {">": "<", "<": ">", ">=": "<=", "<=": ">="}
+                op = flipped.get(expr.op, expr.op)
+                candidates = [(expr.right, op, expr.left.value)]
+        hints = []
+        for operand, op, bound in candidates:
+            if isinstance(bound, bool):
+                continue
+            column = self._resolve_zone_column(operand, schema)
+            if column is None:
+                continue
+            kind = column.type.kind
+            if isinstance(bound, (int, float)):
+                if not kind.is_numeric:
+                    continue
+            elif isinstance(bound, str):
+                if not kind.is_string:
+                    continue
+            else:
+                continue
+            hints.append((column.name.lower(), op, bound))
+        return hints
+
+    def _resolve_zone_column(self, operand, schema):
+        if not isinstance(operand, ColumnRef):
+            return None
+        name = operand.name.lower()
+        qualifier = operand.table.lower() if operand.table else None
+        for col in schema.columns:
+            if col.name.lower() != name:
+                continue
+            if qualifier is not None and col.qualifier.lower() != qualifier:
+                continue
+            return col
         return None
 
     def _source_for(
