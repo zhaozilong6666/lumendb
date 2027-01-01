@@ -1207,6 +1207,30 @@ class ShowPlanRegressions(Statement):
 
 
 @dataclass
+class CaptureWorkload(Statement):
+    """``CAPTURE WORKLOAD TO '<path>'``：把近期执行的查询/DML 存成 workload 文件。
+
+    索引顾问的评估方法论（"Breaking It Down" VLDB 2024 的 advisor benchmark
+    用 workload capture/replay 做 A/B 对比）：执行期记录真实的查询/DML
+    语句文本，``REPLAY WORKLOAD FROM`` 可以在调优前后重放同一批语句，量化
+    TUNE/索引/聚集的真实收益。
+    """
+
+    path: str
+
+
+@dataclass
+class ReplayWorkload(Statement):
+    """``REPLAY WORKLOAD FROM '<path>'``：重放 workload 文件里的语句。
+
+    逐条执行、每条计时，失败不中断（状态列报 ok/error）——调优前后的
+    A/B 对比靠它：同一批语句、同一数据快照，只差物理设计。
+    """
+
+    path: str
+
+
+@dataclass
 class Tune(Statement):
     """``TUNE INDEXES [FOR table]``：workload 反馈驱动的自动建索引。
 

@@ -104,6 +104,8 @@ from ..sql.ast import (
     ShowClusterSuggestion,
     ShowUnusedIndexes,
     ShowPlanRegressions,
+    CaptureWorkload,
+    ReplayWorkload,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -305,6 +307,9 @@ class Executor:
         #: 索引顾问的 workload 统计：table -> column -> {"eq"/"range"/"in": n}
         #: 每次 Scan 节点求值时累计（只读，不影响执行计划）。
         self._workload: dict[str, dict[str, dict[str, int]]] = {}
+        #: workload capture（顾问评估方法论）：近期执行的查询/DML 文本，
+        #: 有界 1000 条，Database.execute 入口记录；CAPTURE WORKLOAD TO 落盘。
+        self._workload_log: list[str] = []
         #: 等值列对共现统计（复合索引建议）：table -> (col_a, col_b) ->
         #: 同一查询里两列同时被等值命中的次数（AutoIndexer 式复合索引选择）。
         self._workload_pairs: dict[str, dict[tuple[str, str], int]] = {}
@@ -536,6 +541,10 @@ class Executor:
                 return self._show_unused_indexes(stmt)
             if isinstance(stmt, ShowPlanRegressions):
                 return self._show_plan_regressions(stmt)
+            if isinstance(stmt, CaptureWorkload):
+                return self._capture_workload(stmt)
+            if isinstance(stmt, ReplayWorkload):
+                return self._replay_workload(stmt, txn)
             if isinstance(stmt, Tune):
                 return self._tune(stmt, txn)
             if isinstance(stmt, Explain):
@@ -6002,6 +6011,95 @@ class Executor:
                 ColumnMeta("diagnosis", TypeSpec(DataType.TEXT)),
             ],
             tag=f"PLAN REGRESSIONS: {len(rows)} 个查询变慢",
+        )
+
+    _WORKLOAD_KEYWORDS = frozenset(
+        {"SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REPLACE"}
+    )
+
+    def _note_workload(self, sql: str) -> None:
+        """workload capture 的记录层：查询/DML 语句文本进有界日志。
+
+        Database.execute 入口调用；SHOW/EXPLAIN/SET/事务控制等噪声不进
+        日志（replay 它们没有意义）。连续重复语句去重（循环重放场景）。
+        """
+        stripped = sql.strip()
+        if not stripped:
+            return
+        head = stripped.split(None, 1)[0].upper()
+        if head not in self._WORKLOAD_KEYWORDS:
+            return
+        if self._workload_log and self._workload_log[-1] == stripped:
+            return
+        self._workload_log.append(stripped)
+        if len(self._workload_log) > 1000:
+            del self._workload_log[0]
+
+    def _capture_workload(self, stmt: CaptureWorkload) -> Result:
+        """``CAPTURE WORKLOAD TO '<path>'``：把近期执行的查询/DML 落盘。
+
+        JSONL（每行 ``{"sql": ...}``）；落盘后清空日志——一个 workload
+        一份文件，多次 CAPTURE 不追加（避免重复重放）。
+        """
+        import json
+        from pathlib import Path as _Path
+
+        path = _Path(stmt.path)
+        with path.open("w", encoding="utf-8") as fh:
+            for sql in self._workload_log:
+                fh.write(json.dumps({"sql": sql}, ensure_ascii=False) + "\n")
+        count = len(self._workload_log)
+        self._workload_log = []
+        return Result(
+            rows=[(stmt.path, count)],
+            columns=[
+                ColumnMeta("path", TypeSpec(DataType.TEXT)),
+                ColumnMeta("statements", TypeSpec(DataType.BIGINT)),
+            ],
+            tag=f"CAPTURE WORKLOAD: {count} 条语句已写入 {stmt.path}",
+        )
+
+    def _replay_workload(self, stmt: ReplayWorkload, txn: Transaction) -> Result:
+        """``REPLAY WORKLOAD FROM '<path>'``：重放 workload 文件。
+
+        逐条执行、每条计时；失败不中断（状态列报 ok/error）——调优前后
+        的 A/B 对比靠同一批语句、同一数据快照，只差物理设计。
+        """
+        import json
+        from pathlib import Path as _Path
+
+        rows: list[tuple] = []
+        total_ms = 0.0
+        ok = 0
+        errors = 0
+        with _Path(stmt.path).open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                sql = json.loads(line)["sql"]
+                started = time.perf_counter()
+                try:
+                    self.run(parse_sql(sql)[0], txn)
+                    status = "ok"
+                    ok += 1
+                except Exception as exc:  # noqa: BLE001 —— 重放报告失败，不中断
+                    status = f"error: {type(exc).__name__}"
+                    errors += 1
+                elapsed = (time.perf_counter() - started) * 1000
+                total_ms += elapsed
+                rows.append((sql if len(sql) <= 60 else sql[:57] + "...", status, f"{elapsed:.2f}"))
+        return Result(
+            rows=rows[:100],
+            columns=[
+                ColumnMeta("sql", TypeSpec(DataType.TEXT)),
+                ColumnMeta("status", TypeSpec(DataType.TEXT)),
+                ColumnMeta("ms", TypeSpec(DataType.TEXT)),
+            ],
+            tag=(
+                f"REPLAY WORKLOAD: {len(rows)} 条，ok {ok}，error {errors}，"
+                f"总耗时 {total_ms:.1f} ms"
+            ),
         )
 
     def _show_unused_indexes(self, stmt: ShowUnusedIndexes) -> Result:

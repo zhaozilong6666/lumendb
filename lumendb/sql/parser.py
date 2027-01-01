@@ -90,6 +90,8 @@ from .ast import (
     ShowClusterSuggestion,
     ShowUnusedIndexes,
     ShowPlanRegressions,
+    CaptureWorkload,
+    ReplayWorkload,
     Tune,
     ShowStatistics,
     ShowStorage,
@@ -537,6 +539,26 @@ class Parser:
             if self._match_word("SAMPLE"):
                 sample = self._expect_int()
             return Analyze(table, sample=sample)
+        if kw == "CAPTURE":
+            self._advance()
+            if not self._match_word("WORKLOAD"):
+                raise self._error("CAPTURE 之后期望 WORKLOAD")
+            if not self._match_word("TO"):
+                raise self._error("CAPTURE WORKLOAD 之后期望 TO")
+            if self._cur.kind != "string":
+                raise self._error("CAPTURE WORKLOAD TO 之后期望文件路径字符串")
+            path = self._advance().value
+            return CaptureWorkload(path=path)
+        if kw == "REPLAY":
+            self._advance()
+            if not self._match_word("WORKLOAD"):
+                raise self._error("REPLAY 之后期望 WORKLOAD")
+            if not self._match_word("FROM"):
+                raise self._error("REPLAY WORKLOAD 之后期望 FROM")
+            if self._cur.kind != "string":
+                raise self._error("REPLAY WORKLOAD FROM 之后期望文件路径字符串")
+            path = self._advance().value
+            return ReplayWorkload(path=path)
         if kw == "REINDEX":
             self._advance()
             self._match_kw("TABLE")

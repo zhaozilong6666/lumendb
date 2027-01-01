@@ -801,6 +801,9 @@ class Database:
         ``params`` 依次绑定 SQL 里的 ``$1``、``$2``……（扩展协议用）。
         """
         statements = parse_sql(sql)
+        # workload capture 的记录层：查询/DML 文本进有界日志（顾问评估的
+        # capture/replay 方法论；噪声语句不进）。
+        self.executor._note_workload(sql)
         return [self._run(statement, params) for statement in statements]
 
     def execute_one(
