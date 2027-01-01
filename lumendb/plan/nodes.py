@@ -136,6 +136,9 @@ class Scan(PlanNode):
     #: 绑定器只对「列 vs 常量」的范围/等值合取项（含 BETWEEN）且字面量
     #: 类型与列类型同族（数值/字符串）时填入。
     range_hints: tuple = ()
+    #: 相关列对共现 zone 剪枝提示 (col_a, val_a, col_b, val_b)：两个不同
+    #: 列的等值合取项组合，页内共现值不含该 (v1, v2) 组合的页可剪（Pando 式）。
+    pair_hints: tuple = ()
 
     def describe(self) -> str:
         text = f"SeqScan {self.table}"

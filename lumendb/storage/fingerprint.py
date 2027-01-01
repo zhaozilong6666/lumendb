@@ -30,6 +30,7 @@ __all__ = [
     "BloomMask",
     "PageFingerprints",
     "like_required_grams",
+    "page_matches_range",
     "qgrams",
 ]
 
@@ -164,6 +165,22 @@ class PageFingerprints:
         #: 已封页的数值/字符串 zone map：page -> column -> (min, max)
         self.sealed_zones: dict[int, dict[str, tuple]] = {}
         self._open_zones: dict[str, tuple] = {}
+        #: 相关列对共现 zone map（Pando 式逻辑分区思想）：page -> pair ->
+        #: {(v1, v2), ...}，只登记被 ``track_pairs`` 点名的列对；NULL/bool 跳过。
+        #: 单列 zone 只看各列自己的 [min,max]，两列各自命中但组合不可能的页
+        #: 剪不掉；共现集合是页内实际出现过的 (v1, v2) 全集，组合无命中即可
+        #: 安全剪页（必要条件，仍保守）。
+        self.sealed_pairs: dict[int, dict[tuple[str, str], set[tuple]]] = {}
+        self._open_pairs: dict[tuple[str, str], set[tuple]] = {}
+        self._tracked_pairs: set[tuple[str, str]] = set()
+
+    def track_pairs(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """登记需要跟踪的列对（小写列名；调用方先去重并限量）。"""
+        self._tracked_pairs.update(pairs)
+
+    def tracked_pairs(self) -> tuple[tuple[str, str], ...]:
+        """已点名列对（排序后），供写入路径登记共现值。"""
+        return tuple(sorted(self._tracked_pairs))
 
     def observe(self, page_id: int, column: str, value) -> None:
         if page_id != self._open_page:
@@ -171,9 +188,11 @@ class PageFingerprints:
             if self._open_page is not None:
                 self.sealed[self._open_page] = self._open
                 self.sealed_zones[self._open_page] = self._open_zones
+                self.sealed_pairs[self._open_page] = self._open_pairs
             self._open_page = page_id
             self._open = {}
             self._open_zones = {}
+            self._open_pairs = {}
         if isinstance(value, bool):
             return
         if isinstance(value, (int, float, str)):
@@ -193,8 +212,27 @@ class PageFingerprints:
         bloom.add_all(qgrams(value))
         bloom.add_all(qgrams(value.lower()))
 
+    def observe_pair(self, page_id: int, pair: tuple[str, str], v1, v2) -> None:
+        """登记该行在已点名列对上的共现值（任一为 NULL/bool 则整对跳过）。"""
+        if v1 is None or isinstance(v1, bool):
+            return
+        if v2 is None or isinstance(v2, bool):
+            return
+        self._open_pairs.setdefault(pair, set()).add((v1, v2))
+
     def sealed_bloom(self, page_id: int, column: str) -> Optional[BloomMask]:
         page = self.sealed.get(page_id)
         if page is None:
             return None
         return page.get(column)
+
+
+def pair_allows_value(
+    cooccurrences: set[tuple], v1, v2
+) -> bool:
+    """共现 zone 判据：页内出现过 (v1, v2) 吗。
+
+    页内共现值集合是页内实际出现过的组合全集；查询组合不在其中 ⟹
+    该页不可能有同时满足两个等值的行 ⟹ 可安全剪页（必要条件，保守）。
+    """
+    return (v1, v2) in cooccurrences

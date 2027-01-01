@@ -2516,15 +2516,39 @@ class Binder:
                 # LIKE」收集（OR 内的 LIKE 不能单独剪页，不做）。
                 hints = []
                 range_hints = []
+                pair_eqs: list[tuple] = []
                 for conjunct in _conjuncts(select.where):
                     hint = self._like_hint(conjunct, schema)
                     if hint is not None:
                         hints.append(hint)
                     range_hints.extend(self._range_hints(conjunct, schema))
+                    pair_eqs.extend(self._eq_hints(conjunct, schema))
                 if hints:
                     base_node.like_hints = tuple(hints)
                 if range_hints:
                     base_node.range_hints = tuple(range_hints)
+                if len(pair_eqs) >= 2:
+                    # 相关列对共现 zone（Pando 式逻辑分区思想）：两个不同列
+                    # 的等值项组合，页内没出现过该 (v1, v2) 组合的页可剪。
+                    pair_hints: list[tuple] = []
+                    seen_pairs: set[tuple] = set()
+                    for i in range(len(pair_eqs)):
+                        for j in range(i + 1, len(pair_eqs)):
+                            col_a, val_a = pair_eqs[i]
+                            col_b, val_b = pair_eqs[j]
+                            if col_a == col_b:
+                                continue
+                            pair = tuple(sorted((col_a, col_b)))
+                            if pair in seen_pairs:
+                                continue
+                            seen_pairs.add(pair)
+                            pair_hints.append((col_a, val_a, col_b, val_b))
+                            if len(pair_hints) >= 8:
+                                break
+                        if len(pair_hints) >= 8:
+                            break
+                    if pair_hints:
+                        base_node.pair_hints = tuple(pair_hints)
             lookup = self._try_index_lookup(select.where, schema, base_node)
             if lookup is None:
                 lookup = self._try_index_in(select.where, schema, base_node)
@@ -4692,6 +4716,34 @@ class Binder:
             else:
                 continue
             hints.append((column.name.lower(), op, bound))
+        return hints
+
+    def _eq_hints(self, expr, schema) -> list[tuple[str, object]]:
+        """「列 = 常量」等值合取项 → [(column, value), ...]（供相关列对剪枝）。"""
+        if not isinstance(expr, BinaryOp) or expr.op != "=":
+            return []
+        pairs = []
+        if isinstance(expr.left, ColumnRef) and isinstance(expr.right, Literal):
+            pairs = [(expr.left, expr.right.value)]
+        elif isinstance(expr.left, Literal) and isinstance(expr.right, ColumnRef):
+            pairs = [(expr.right, expr.left.value)]
+        hints: list[tuple[str, object]] = []
+        for operand, bound in pairs:
+            if isinstance(bound, bool):
+                continue
+            column = self._resolve_zone_column(operand, schema)
+            if column is None:
+                continue
+            kind = column.type.kind
+            if isinstance(bound, (int, float)):
+                if not kind.is_numeric:
+                    continue
+            elif isinstance(bound, str):
+                if not kind.is_string:
+                    continue
+            else:
+                continue
+            hints.append((column.name.lower(), bound))
         return hints
 
     def _resolve_zone_column(self, operand, schema):

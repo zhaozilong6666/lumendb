@@ -116,6 +116,7 @@ from ..storage.fingerprint import (
     PageFingerprints,
     like_required_grams,
     page_matches_range,
+    pair_allows_value,
 )
 from ..storage.page import INVALID_PAGE_ID
 from ..storage.pager import PAGE_SIZE
@@ -1229,10 +1230,34 @@ class Executor:
         skip = self._like_prunable_pages(table, node.like_hints)
         like_pages = len(skip)
         skip |= self._range_prunable_pages(table, node.range_hints)
+        range_pages = len(skip) - like_pages
+        skip |= self._pair_prunable_pages(table, node.pair_hints)
+        pair_pages = len(skip) - like_pages - range_pages
         self._fp_pruned_pages += like_pages
-        self._zone_pruned_pages += len(skip) - like_pages
+        self._zone_pruned_pages += range_pages + pair_pages
         for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
+
+    def _pair_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """相关列对共现 zone 剪枝：页内没出现过等值组合 (v1, v2) 的页跳过。
+
+        两个等值合取项落在被点名列对上、且都是「列 vs 常量」时，页内共现
+        集合不含该组合 ⟹ 页不可能有匹配行（必要条件，保守不剪）。
+        """
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        sealed = entry["fp"].sealed_pairs
+        prunable: set[int] = set()
+        for col_a, val_a, col_b, val_b in hints:
+            pair = (col_a, col_b)
+            for page_id, pairs in sealed.items():
+                co = pairs.get(pair)
+                if co is not None and not pair_allows_value(co, val_a, val_b):
+                    prunable.add(page_id)
+        return prunable
 
     def _range_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """页级 zone map 剪枝：区间与 bound 无交的已封页不可能有匹配行。"""
@@ -2870,6 +2895,21 @@ class Executor:
                 "names": [c.name.lower() for c in table.columns],
                 "fp": PageFingerprints(),
             }
+            # 相关列对共现 zone：列数不多时跟踪全部可比较列对——对数 O(n²)，
+            # 每页每对要存页内实际共现值，列太多时内存代价盖过剪枝收益。
+            comparable = [
+                c.name.lower()
+                for c in table.columns
+                if c.type.kind.is_numeric or c.type.kind.is_string
+            ]
+            if 0 < len(comparable) <= 6:
+                entry["fp"].track_pairs(
+                    [
+                        (a, b)
+                        for i, a in enumerate(comparable)
+                        for b in comparable[i + 1 :]
+                    ]
+                )
             self._ndv_stats[key] = entry
         if not entry["valid"]:
             return
@@ -6315,8 +6355,15 @@ class Executor:
         entry = self._ndv_stats.get(table.name.lower())
         if entry is not None and entry["valid"] and "fp" in entry:
             page_id = rid[0]
+            fp = entry["fp"]
             for name, value in zip(entry["names"], prepared):
-                entry["fp"].observe(page_id, name, value)
+                fp.observe(page_id, name, value)
+            pairs = fp.tracked_pairs()
+            if pairs:
+                # 相关列对共现 zone：登记该行在每对已点名列上的 (v1, v2)。
+                values_by_name = dict(zip(entry["names"], prepared))
+                for pair in pairs:
+                    fp.observe_pair(page_id, pair, values_by_name[pair[0]], values_by_name[pair[1]])
         for idx in table.indexes.values():
             tree = self._tree_for(table, idx)
             key = self._key_for(table, idx, prepared)
