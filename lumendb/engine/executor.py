@@ -1233,10 +1233,33 @@ class Executor:
         range_pages = len(skip) - like_pages
         skip |= self._pair_prunable_pages(table, node.pair_hints)
         pair_pages = len(skip) - like_pages - range_pages
+        skip |= self._in_prunable_pages(table, node.in_hints)
+        in_pages = len(skip) - like_pages - range_pages - pair_pages
         self._fp_pruned_pages += like_pages
-        self._zone_pruned_pages += range_pages + pair_pages
+        self._zone_pruned_pages += range_pages + pair_pages + in_pages
         for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
+
+    def _in_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """IN 列表剪枝：页 zone 不含任何一个等值值的页跳过（析取语义）。"""
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        zones = entry["fp"].sealed_zones
+        prunable: set[int] = set()
+        for column, values in hints:
+            for page_id, page_zones in zones.items():
+                zone = page_zones.get(column)
+                if zone is None:
+                    continue
+                zmin, zmax = zone
+                # 任一值落在 [min, max] 内则页保留（保守不剪）
+                if any(zmin <= v <= zmax for v in values):
+                    continue
+                prunable.add(page_id)
+        return prunable
 
     def _pair_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """相关列对共现 zone 剪枝：页内没出现过等值组合 (v1, v2) 的页跳过。

@@ -139,6 +139,9 @@ class Scan(PlanNode):
     #: 相关列对共现 zone 剪枝提示 (col_a, val_a, col_b, val_b)：两个不同
     #: 列的等值合取项组合，页内共现值不含该 (v1, v2) 组合的页可剪（Pando 式）。
     pair_hints: tuple = ()
+    #: IN 列表剪枝提示 (column, (v1, v2, ...))：页 zone 不含任何一个值才可剪
+    #: （IN 是析取，与单列合取项的剪枝方向相反，单独成字段）。
+    in_hints: tuple = ()
 
     def describe(self) -> str:
         text = f"SeqScan {self.table}"

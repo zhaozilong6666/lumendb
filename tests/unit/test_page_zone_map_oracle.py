@@ -169,6 +169,45 @@ def test_page_matches_range_unit():
     assert page_matches_range(10, 20, "!=", 15) is True  # 未知算子保守放行
 
 
+def test_in_list_zone_pruning_soundness():
+    """IN 列表等值：zone 不含任何一个值的页被剪，两态结果一致。"""
+    db = _make_db(53)
+    q = "SELECT count(*) FROM t WHERE id IN (5, 205, 405)"
+    with_zone = tuple(db.execute_one(q).rows)
+    db.execute_one("UPDATE t SET id = id WHERE id = 0")
+    assert db.executor._ndv_stats["t"]["valid"] is False
+    without_zone = tuple(db.execute_one(q).rows)
+    assert with_zone == without_zone
+    assert with_zone == ((3,),)  # 三个值各命中一行
+
+
+def test_in_list_zone_actually_prunes():
+    db = _make_db(54)
+    ex = db.executor
+    ex._zone_pruned_pages = 0
+    db.execute_one("SELECT count(*) FROM t WHERE id IN (5, 205, 405)")
+    assert ex._zone_pruned_pages > 0
+
+
+def test_in_list_impossible_values_all_pruned():
+    """IN 值全在 zone 之外 → 全部已封页剪掉，计数为 0。"""
+    db = _make_db(55)
+    q = "SELECT count(*) FROM t WHERE id IN (9001, 9002, 9003)"
+    assert tuple(db.execute_one(q).rows) == ((0,),)
+    assert db.executor._zone_pruned_pages > 0
+
+
+def test_nc_in_list_overprune_detected(monkeypatch):
+    """负向对照：IN 剪枝集合被篡改成全部页 → 结果偏离。"""
+    db = _make_db(56)
+    baseline = tuple(db.execute_one("SELECT count(*) FROM t WHERE id IN (5, 205)").rows)
+    monkeypatch.setattr(
+        db.executor, "_in_prunable_pages", lambda table, hints: set(range(10**6))
+    )
+    broken = tuple(db.execute_one("SELECT count(*) FROM t WHERE id IN (5, 205)").rows)
+    assert broken != baseline
+
+
 # ---------------------------------------------------------------- VACUUM 一致性
 
 def test_vacuum_invalidates_zone_map():

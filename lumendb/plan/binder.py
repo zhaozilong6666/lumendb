@@ -2516,17 +2516,21 @@ class Binder:
                 # LIKE」收集（OR 内的 LIKE 不能单独剪页，不做）。
                 hints = []
                 range_hints = []
+                in_hints: list[tuple[str, tuple]] = []
                 pair_eqs: list[tuple] = []
                 for conjunct in _conjuncts(select.where):
                     hint = self._like_hint(conjunct, schema)
                     if hint is not None:
                         hints.append(hint)
                     range_hints.extend(self._range_hints(conjunct, schema))
+                    in_hints.extend(self._in_hints(conjunct, schema))
                     pair_eqs.extend(self._eq_hints(conjunct, schema))
                 if hints:
                     base_node.like_hints = tuple(hints)
                 if range_hints:
                     base_node.range_hints = tuple(range_hints)
+                if in_hints:
+                    base_node.in_hints = tuple(in_hints)
                 if len(pair_eqs) >= 2:
                     # 相关列对共现 zone（Pando 式逻辑分区思想）：两个不同列
                     # 的等值项组合，页内没出现过该 (v1, v2) 组合的页可剪。
@@ -4745,6 +4749,37 @@ class Binder:
                 continue
             hints.append((column.name.lower(), bound))
         return hints
+
+    def _in_hints(self, expr, schema) -> list[tuple[str, tuple]]:
+        """「列 IN (常量列表)」→ [(column, (v1, v2, ...))]（IN 是析取：页 zone
+        不含任何一个值才可剪，与单列合取项「任一不满足即剪」方向相反）。"""
+        if not isinstance(expr, InList) or expr.negated:
+            return []
+        if not isinstance(expr.operand, ColumnRef):
+            return []
+        if not expr.items or not all(isinstance(it, Literal) for it in expr.items):
+            return []
+        column = self._resolve_zone_column(expr.operand, schema)
+        if column is None:
+            return []
+        kind = column.type.kind
+        values = []
+        for it in expr.items[:64]:
+            bound = it.value
+            if isinstance(bound, bool):
+                continue
+            if isinstance(bound, (int, float)):
+                if not kind.is_numeric:
+                    return []
+            elif isinstance(bound, str):
+                if not kind.is_string:
+                    return []
+            else:
+                continue
+            values.append(bound)
+        if not values:
+            return []
+        return [(column.name.lower(), tuple(values))]
 
     def _resolve_zone_column(self, operand, schema):
         if not isinstance(operand, ColumnRef):
