@@ -86,6 +86,7 @@ from .ast import (
     ShowColumns,
     ShowCommitLog,
     ShowHistoryWindow,
+    ShowIndexSuggestion,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -484,8 +485,16 @@ class Parser:
                     catalog_version=version,
                     catalog_time=timestamp,
                 )
+            if self._match_word("INDEX"):
+                if not self._match_word("SUGGESTIONS"):
+                    raise self._error("SHOW INDEX 之后期望 SUGGESTIONS")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowIndexSuggestion(table=table)
             raise self._error(
-                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE 或 CATALOG VERSIONS"
+                "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE 或 "
+                "CATALOG VERSIONS"
             )
         if kw == "CHECKPOINT":
             self._advance()

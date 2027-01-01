@@ -1169,6 +1169,18 @@ class ShowStatistics(Statement):
 
 
 @dataclass
+class ShowIndexSuggestion(Statement):
+    """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
+
+    执行期统计每张表上各列被等值/范围/IN 谓词命中的次数（AIM 式的
+    反馈信号），对"高频谓词列 + 尚无单列索引"的列给出 ``CREATE INDEX``
+    建议；已有索引的列不重复建议。
+    """
+
+    table: Optional[str] = None
+
+
+@dataclass
 @dataclass
 class Checkpoint(Statement):
     """``CHECKPOINT [SHRINK]``；``SHRINK`` 让维护动作顺手把文件尾还给文件系统。"""

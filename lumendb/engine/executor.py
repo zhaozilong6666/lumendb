@@ -100,6 +100,7 @@ from ..sql.ast import (
     ShowColumns,
     ShowCommitLog,
     ShowHistoryWindow,
+    ShowIndexSuggestion,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -296,6 +297,9 @@ class Executor:
         self._profile: Optional[dict[int, list]] = None
         #: EXPLAIN ANALYZE 期间 Scan 节点跳过的页数（指纹/zone map 剪枝）
         self._profile_pruned: dict[int, int] = {}
+        #: 索引顾问的 workload 统计：table -> column -> {"eq"/"range"/"in": n}
+        #: 每次 Scan 节点求值时累计（只读，不影响执行计划）。
+        self._workload: dict[str, dict[str, dict[str, int]]] = {}
         #: 当前语句的 ``$n`` 绑定值；run() 每次覆盖，子查询 binder 共享
         self._params: list[Any] = []
         #: 当前语句的 CTE 作用域；子查询执行时复用
@@ -510,6 +514,8 @@ class Executor:
                 return self._show_storage(stmt)
             if isinstance(stmt, ShowStatistics):
                 return self._show_statistics(stmt)
+            if isinstance(stmt, ShowIndexSuggestion):
+                return self._show_index_suggestions(stmt)
             if isinstance(stmt, Explain):
                 return self._explain(stmt)
             if isinstance(stmt, Statement) and type(stmt).__name__ == "Checkpoint":
@@ -892,6 +898,7 @@ class Executor:
                 )
             else:
                 yield from self._scan(node, txn)
+            self._tally_workload(node)
             return
         if isinstance(node, IndexLookup):
             yield from self._index_lookup(node, txn)
@@ -1239,6 +1246,27 @@ class Executor:
                 ):
                     continue
             yield tuple(values)
+
+    def _tally_workload(self, node: Scan) -> None:
+        """索引顾问的 workload 累计：等值/范围/IN 谓词列各计一次。
+
+        只读统计，不影响执行计划；用于 ``SHOW INDEX SUGGESTIONS`` 的反馈
+        信号（AIM 式：真实 workload 决定建什么索引，而不是拍脑袋）。
+        """
+        table = node.table.lower() if node.table else ""
+        if not table:
+            return
+        cols = self._workload.setdefault(table, {})
+        for column in node.eq_hints:
+            entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
+            entry["eq"] += 1
+        for hint in node.range_hints:
+            # range_hints 是 (column, op, bound) 三元组
+            entry = cols.setdefault(hint[0], {"eq": 0, "range": 0, "in": 0})
+            entry["range"] += 1
+        for column, _values in node.in_hints:
+            entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
+            entry["in"] += 1
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
@@ -5581,6 +5609,57 @@ class Executor:
                 "dead_rows_since_vacuum 是自上次 VACUUM 以来删掉/改写的行数"
                 "（内存账，重启归零），自动回收按它判断要不要整表重排"
             ),
+        )
+
+    def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
+        """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动。
+
+        建议规则（对齐 AIM/AutoIndexer 的"真实信号驱动"思想）：
+        - 只对有谓词命中的列给建议；已有单列索引的列不重复建议；
+        - 分值 = eq×3 + range×2 + in×1（等值对索引收益最大，范围次之）；
+        - 分值 > 0 的列按分值降序输出，并给出可直接执行的 CREATE INDEX。
+        """
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        rows: list[tuple] = []
+        for table in tables:
+            indexed = {
+                column.lower()
+                for idx in table.indexes.values()
+                if len(idx.columns) == 1
+                for column in [idx.columns[0]]
+            }
+            cols = self._workload.get(table.name.lower(), {})
+            scored: list[tuple[str, int]] = []
+            for column, counts in cols.items():
+                if column in indexed:
+                    continue
+                score = counts["eq"] * 3 + counts["range"] * 2 + counts["in"] * 1
+                if score > 0:
+                    scored.append((column, score))
+            for column, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
+                counts = cols[column]
+                rows.append(
+                    (
+                        table.name,
+                        column,
+                        f"eq={counts['eq']} range={counts['range']} in={counts['in']}",
+                        f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})",
+                    )
+                )
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("column", TypeSpec(DataType.TEXT)),
+                ColumnMeta("usage", TypeSpec(DataType.TEXT)),
+                ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
+            ],
         )
 
     def _show_statistics(self, stmt: ShowStatistics) -> Result:

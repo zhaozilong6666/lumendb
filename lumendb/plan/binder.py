@@ -2542,6 +2542,10 @@ class Binder:
                     base_node.like_hints = tuple(hints)
                 if range_hints:
                     base_node.range_hints = tuple(range_hints)
+                if pair_eqs:
+                    # 等值列（索引顾问 workload 统计：等值命中次数）
+                    eq_cols = [col for col, _value in pair_eqs]
+                    base_node.eq_hints = tuple(eq_cols)
                 if in_hints:
                     base_node.in_hints = tuple(in_hints)
                 if is_null_hints:

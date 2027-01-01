@@ -608,6 +608,11 @@ SHOW STATISTICS [FROM table] [AT CATALOG VERSION n | AT TIME '...'];
                          -- 表/列/行数/n_distinct/null_frac/min/max/桶数/sample_rows；只读
                          -- sample_rows=0 表示全量统计，>0 表示抽样统计
                          -- AT 读取该目录版本的列统计，不代表旧数据页当前内容
+SHOW INDEX SUGGESTIONS [FOR table];
+                         -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
+                         -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数，
+                         -- 对高频谓词列 + 尚无单列索引的列给出 CREATE INDEX。
+                         -- 分值 = eq×3 + range×2 + in×1，降序输出；只读
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
                          -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
                          -- notice 报“保留 N 版、回收 M 页、水位 F”
