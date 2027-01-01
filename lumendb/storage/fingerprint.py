@@ -154,6 +154,12 @@ def page_matches_range(zone_min, zone_max, op: str, bound) -> bool:
     return True
 
 
+#: 页级指纹的有界容量（页数）。长跑库上指纹按页累积，无上限会让内存
+#: 线性增长（Sieve 式 learned skipping 的内存约束）；超限淘汰最久没被
+#: 观测的页，淘汰页无 zone、保守扫描，剪枝单向安全。
+FINGERPRINT_MAX_PAGES = 8192
+
+
 class PageFingerprints:
     """写入路径的页级指纹收集器：只观察追加行，按页累积。
 
@@ -164,7 +170,7 @@ class PageFingerprints:
     行"的上近似（写过的行都进指纹），只宽不窄，剪枝单向安全。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_pages: int = 0) -> None:
         self.sealed: dict[int, dict[str, BloomMask]] = {}
         #: 页级 zone map：page -> column -> (min, max)（可比较标量）
         self.sealed_zones: dict[int, dict[str, tuple]] = {}
@@ -177,6 +183,29 @@ class PageFingerprints:
         self._tracked_pairs: set[tuple[str, str]] = set()
         #: 每页见过 NULL 的列：page -> {column, ...}（IS NULL 剪枝排除用）
         self._page_nulls: dict[int, set[str]] = {}
+        #: 有界模式（Sieve 式 learned skipping 的内存约束）：>0 时指纹
+        #: 最多保留这么多个页的记录，超限淘汰最久没被观测的页。淘汰的页
+        #: 没有 zone → 保守扫描，剪枝单向安全（只宽不窄）。
+        self._max_pages = max_pages
+        self._recency: dict[int, int] = {}
+        self._clock = 0
+
+    def _touch(self, page_id: int) -> None:
+        if self._max_pages <= 0:
+            return
+        self._clock += 1
+        self._recency[page_id] = self._clock
+        if len(self._recency) > self._max_pages:
+            # 淘汰最久没被观测的页：从 recency 最小的开始
+            victim = min(self._recency, key=self._recency.get)
+            self._evict(victim)
+
+    def _evict(self, page_id: int) -> None:
+        self.sealed.pop(page_id, None)
+        self.sealed_zones.pop(page_id, None)
+        self.sealed_pairs.pop(page_id, None)
+        self._page_nulls.pop(page_id, None)
+        self._recency.pop(page_id, None)
 
     def track_pairs(self, pairs: Iterable[tuple[str, str]]) -> None:
         """登记需要跟踪的列对（小写列名；调用方先去重并限量）。"""
@@ -187,6 +216,7 @@ class PageFingerprints:
         return tuple(sorted(self._tracked_pairs))
 
     def observe(self, page_id: int, column: str, value) -> None:
+        self._touch(page_id)
         if value is None:
             # NULL 不进 zone，但要在页内留痕：IS NULL 剪枝只对
             # "该列无 NULL"的页做，有 NULL 的页必须保留。
@@ -211,6 +241,7 @@ class PageFingerprints:
 
     def observe_pair(self, page_id: int, pair: tuple[str, str], v1, v2) -> None:
         """登记该行在已点名列对上的共现值（任一为 NULL/bool 则整对跳过）。"""
+        self._touch(page_id)
         if v1 is None or isinstance(v1, bool):
             return
         if v2 is None or isinstance(v2, bool):

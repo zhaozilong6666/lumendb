@@ -741,6 +741,9 @@ ANALYZE。元数据估计的 `n_distinct` 不参与 xBound 硬下界
   VACUUM 不搬活行，zone 保持有效。UPDATE/DELETE/MERGE/UPSERT 与
   LIKE 指纹共用失效路径。
 - 剪枝单向安全：只会少剪不会错剪；失效时自动退回全页扫描，结果不变。
+- 内存有界（Sieve 式 learned skipping 的约束）：指纹按页累积，容量上限
+  ``FINGERPRINT_MAX_PAGES``（8192 页）；超限淘汰最久没被观测的页——淘汰页
+  没有 zone、按保守扫描处理，长跑库上指纹内存不再线性增长。
   oracle：`tests/unit/test_page_zone_map_oracle.py`（差分 + VACUUM
   失效 + 三个负向对照）、`tests/unit/test_page_pair_zone_oracle.py`
   （共现 zone + 功能依赖形状 + 负向对照）。

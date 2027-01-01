@@ -116,6 +116,7 @@ from ..storage.bufferpool import BufferPoolManager
 from ..storage.heap import HeapFile, VACUUM_ONLINE_MAX_VERSIONS
 from ..storage.history import HistoryWindow
 from ..storage.fingerprint import (
+    FINGERPRINT_MAX_PAGES,
     PageFingerprints,
     like_required_grams,
     page_matches_range,
@@ -3025,7 +3026,7 @@ class Executor:
                 "valid": True,
                 "columns": [ColumnSegments() for _ in table.columns],
                 "names": [c.name.lower() for c in table.columns],
-                "fp": PageFingerprints(),
+                "fp": PageFingerprints(max_pages=FINGERPRINT_MAX_PAGES),
             }
             # 相关列对共现 zone：列数不多时跟踪全部可比较列对——对数 O(n²)，
             # 每页每对要存页内实际共现值，列太多时内存代价盖过剪枝收益。
@@ -4966,7 +4967,7 @@ class Executor:
             for c in table.columns
             if c.type.kind.is_numeric or c.type.kind.is_string
         ]
-        fp = PageFingerprints()
+        fp = PageFingerprints(max_pages=FINGERPRINT_MAX_PAGES)
         if 0 < len(comparable) <= 6:
             fp.track_pairs(
                 [
