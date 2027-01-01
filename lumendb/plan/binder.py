@@ -2541,6 +2541,7 @@ class Binder:
                 in_hints: list[tuple[str, tuple]] = []
                 is_null_hints: list[str] = []
                 pair_eqs: list[tuple] = []
+                or_range_hints: list[tuple[str, list]] = []
                 for conjunct in _conjuncts(select.where):
                     hint = self._like_hint(conjunct, schema)
                     if hint is not None:
@@ -2549,6 +2550,7 @@ class Binder:
                     in_hints.extend(self._in_hints(conjunct, schema))
                     is_null_hints.extend(self._is_null_hints(conjunct, schema))
                     pair_eqs.extend(self._eq_hints(conjunct, schema))
+                    or_range_hints.extend(self._or_range_hints(conjunct, schema))
                 if hints:
                     base_node.like_hints = tuple(hints)
                 if range_hints:
@@ -2559,6 +2561,8 @@ class Binder:
                     base_node.eq_hints = tuple(eq_cols)
                 if in_hints:
                     base_node.in_hints = tuple(in_hints)
+                if or_range_hints:
+                    base_node.or_range_hints = tuple(or_range_hints)
                 if is_null_hints:
                     base_node.is_null_hints = tuple(is_null_hints)
                 if len(pair_eqs) >= 2:
@@ -4781,6 +4785,33 @@ class Binder:
                 continue
             hints.append((column.name.lower(), bound))
         return hints
+
+    def _or_range_hints(self, expr, schema) -> list[tuple[str, list[tuple[str, object]]]]:
+        """同列 OR-of-ranges（``id > 100 OR id < 50``）→ [(column, [(op, bound), ...])]。
+
+        析取语义：页必须被**所有**分支排除才可剪（任一分支命中就保留）。
+        只有全部分支都是同列的范围/等值项才有意义（跨列 OR 无法用单列
+        zone）；OR 链任意深度（左深树）都拍平。
+        """
+        if not isinstance(expr, BinaryOp) or expr.op != "OR":
+            return []
+        items: list[tuple] = []
+
+        def collect(e) -> None:
+            if isinstance(e, BinaryOp) and e.op == "OR":
+                collect(e.left)
+                collect(e.right)
+            else:
+                items.extend(self._range_hints(e, schema))
+
+        collect(expr)
+        if len(items) < 2:
+            return []
+        cols = {hint[0] for hint in items}
+        if len(cols) != 1:
+            return []
+        column = items[0][0]
+        return [(column, [(op, bound) for _c, op, bound in items])]
 
     def _in_hints(self, expr, schema) -> list[tuple[str, tuple]]:
         """「列 IN (常量列表)」→ [(column, (v1, v2, ...))]（IN 是析取：页 zone

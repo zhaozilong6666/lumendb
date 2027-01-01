@@ -1306,6 +1306,9 @@ class Executor:
         for column, _values in node.in_hints:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["in"] += 1
+        for column, items in node.or_range_hints:
+            entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
+            entry["range"] += len(items)
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
@@ -1321,11 +1324,15 @@ class Executor:
         pair_pages = len(skip) - like_pages - range_pages
         skip |= self._in_prunable_pages(table, node.in_hints)
         in_pages = len(skip) - like_pages - range_pages - pair_pages
+        skip |= self._or_range_prunable_pages(table, node.or_range_hints)
+        or_range_pages = (
+            len(skip) - like_pages - range_pages - pair_pages - in_pages
+        )
         skip |= self._is_null_prunable_pages(table, node.is_null_hints)
-        is_null_pages = len(skip) - like_pages - range_pages - pair_pages - in_pages
+        is_null_pages = len(skip) - like_pages - range_pages - pair_pages - in_pages - or_range_pages
         self._fp_pruned_pages += like_pages
         self._zone_pruned_pages += (
-            range_pages + pair_pages + in_pages + is_null_pages
+            range_pages + pair_pages + in_pages + or_range_pages + is_null_pages
         )
         for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
@@ -1369,6 +1376,32 @@ class Executor:
                 if any(zmin <= v <= zmax for v in values):
                     continue
                 prunable.add(page_id)
+        return prunable
+
+    def _or_range_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """同列 OR-of-ranges 剪枝：页必须被所有分支排除才可剪（析取语义）。
+
+        ``id > 100 OR id < 50`` 的任一分支命中就保留页；全部分支都不可能
+        命中才剪。分支判据复用 ``page_matches_range``（单向安全）。
+        """
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        zones = entry["fp"].sealed_zones
+        prunable: set[int] = set()
+        for column, items in hints:
+            for page_id, page_zones in zones.items():
+                zone = page_zones.get(column)
+                if zone is None:
+                    continue
+                zmin, zmax = zone
+                if all(
+                    not page_matches_range(zmin, zmax, op, bound)
+                    for op, bound in items
+                ):
+                    prunable.add(page_id)
         return prunable
 
     def _pair_prunable_pages(self, table: TableDef, hints) -> set[int]:

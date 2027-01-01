@@ -144,6 +144,9 @@ class Scan(PlanNode):
     #: IN 列表剪枝提示 (column, (v1, v2, ...))：页 zone 不含任何一个值才可剪
     #: （IN 是析取，与单列合取项的剪枝方向相反，单独成字段）。
     in_hints: tuple = ()
+    #: 同列 OR-of-ranges 剪枝提示 (column, [(op, bound), ...])：页必须被
+    #: 所有分支排除才可剪（析取语义，任一分支命中就保留）。
+    or_range_hints: tuple = ()
     #: IS NULL 剪枝提示 (column,)：页被证明该列无 NULL（无 zone 页/有 NULL
     #: 页都不剪）才可跳过；存纯列名。
     is_null_hints: tuple = ()
