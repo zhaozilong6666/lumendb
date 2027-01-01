@@ -1254,22 +1254,31 @@ class Executor:
     def _record_feedback(self, plan: PlanNode, profile: dict[int, list]) -> None:
         """EXPLAIN ANALYZE 后把 Filter 节点的实际选择率记入反馈模型。
 
-        selectivity = Filter 实际输出行 / 子 Scan 实际读入行。Scan 的
-        eq/range hints 提供 (列, 操作符, 值)；等值提示只有列名（值未知），
-        按列聚合记录。
+        selectivity = Filter 实际输出行 / 表真实行数。Scan 的 eq/range hints
+        提供 (列, 操作符, 值)；等值提示只有列名（值未知），按列聚合记录。
+        分母用表真实行数而不是 Scan 读入量——zone map 剪枝后的读入量
+        系统性偏高（剪掉的页本来就不含匹配行），拿它做分母会把选择率高估。
         """
         def walk(node: PlanNode) -> None:
             if isinstance(node, Filter):
                 child = node.children()[0] if node.children() else None
                 if isinstance(child, Scan):
                     out = profile.get(id(node))
-                    inp = profile.get(id(child))
-                    if out is not None and inp is not None and inp[2] > 0:
-                        sel = out[2] / inp[2]
+                    if out is not None and out[2] > 0:
+                        table = child.table.lower() if child.table else ""
+                        if not table:
+                            return
+                        # 分母用表真实行数；无行数提示时退回 Scan 读入量
+                        try:
+                            total = self._catalog.get_table(child.table).row_count_hint
+                        except Exception:
+                            total = 0
+                        inp = profile.get(id(child))
+                        denominator = total if total > 0 else (inp[2] if inp else 0)
+                        if denominator <= 0:
+                            return
+                        sel = out[2] / denominator
                         if 0.0 < sel < 1.0:
-                            table = child.table.lower() if child.table else ""
-                            if not table:
-                                return
                             for column in child.eq_hints:
                                 self._catalog.feedback.record(
                                     table, column, "=", None, sel
