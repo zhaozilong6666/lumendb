@@ -46,6 +46,7 @@ def _index_names(db: Database) -> set[str]:
 def test_tune_creates_index_and_clears_signal():
     """等值命中 ≥ 1 次（score ≥ 3）→ TUNE 真建索引，统计清空。"""
     db = _db()
+    db.execute_one("ANALYZE t")
     for _ in range(4):
         db.execute_one("SELECT * FROM t WHERE id = 5")
     db.execute_one("TUNE INDEXES FOR t")
@@ -61,6 +62,7 @@ def test_tune_creates_index_and_clears_signal():
 def test_tune_score_threshold():
     """只有范围命中（score = 2 < 3）的列不建索引。"""
     db = _db()
+    db.execute_one("ANALYZE t")
     db.execute_one("SELECT * FROM t WHERE v > 100")
     db.execute_one("TUNE INDEXES FOR t")
     assert _index_names(db) == set()
@@ -93,6 +95,16 @@ def test_tune_skips_high_churn():
     assert "跳过" in result.tag
 
 
+def test_tune_skips_without_stats():
+    """统计未采集（从未 ANALYZE）→ TUNE 不动（UTune 式不确定性门槛）。"""
+    db = _db()
+    for _ in range(4):
+        db.execute_one("SELECT * FROM t WHERE id = 5")
+    result = db.execute_one("TUNE INDEXES FOR t")
+    assert _index_names(db) == set()
+    assert any("统计未采集" in row[0] for row in result.rows)
+
+
 def test_tune_rejected_in_transaction():
     """事务块内 TUNE 被拒绝（结构变更无法按语句回滚）。"""
     db = _db()
@@ -106,6 +118,7 @@ def test_tune_rejected_in_transaction():
 def test_tune_noop_without_workload():
     """无 workload 信号时 TUNE 不做事（AutoIndexer 不凭空建索引）。"""
     db = _db()
+    db.execute_one("ANALYZE t")
     result = db.execute_one("TUNE INDEXES FOR t")
     assert _index_names(db) == set()
     assert "0 个索引已建" in result.tag

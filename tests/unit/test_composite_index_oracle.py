@@ -72,6 +72,7 @@ def test_no_composite_without_cooccurrence():
 def test_tune_creates_composite_index():
     """TUNE INDEXES 把复合建议落成真正的复合索引。"""
     db = _db()
+    db.execute_one("ANALYZE t")
     for i in range(4):
         db.execute_one("SELECT * FROM t WHERE a = 1 AND b = 2")
     db.execute_one("TUNE INDEXES FOR t")

@@ -5916,9 +5916,11 @@ class Executor:
         """``TUNE INDEXES [FOR table]`` / ``TUNE CLUSTER [FOR table]``：把
         SHOW 建议真正落成动作（AutoIndexer 式自动索引落地的最小版本）。
 
-        - TUNE INDEXES：分值 ≥ 3（至少一次等值或两次范围命中）且写放大可控
-          （churn ≤ 行数 10%）的建议真的建索引；已有索引的列不动；建完
-          清空该表 workload 统计（信号已消费，避免重复建）；
+        - TUNE INDEXES：统计新鲜（已 ANALYZE 且 churn < 自动统计阈值——UTune
+          式不确定性门槛，统计过期时收益估计不可靠，宁可不动）且分值 ≥ 3
+          的建议真的建索引；已有索引的列不动；建完清空该表 workload 统计
+          （信号已消费，避免重复建）；同时削掉统计窗口内从未命中的非约束
+          索引（删索引的另一半，唯一/约束索引不动，本轮刚建的不删）；
         - TUNE CLUSTER：对 SHOW CLUSTER SUGGESTIONS 命中的列执行 CLUSTER；
         - 事务块内拒绝（索引/页链结构变更无法按语句回滚，同 CLUSTER）。
         """
@@ -5944,12 +5946,20 @@ class Executor:
         skipped: list[str] = []
         dropped: list[str] = []
         for table in tables:
-            analyzed = table.stats_rows >= 0
+            # 不确定性门槛（UTune 式）：统计没采集或已过期时，索引收益估计
+            # （entries≈行数、写放大账）都不可靠——宁可不动，先 ANALYZE。
+            base = table.stats_rows
+            if base < 0:
+                skipped.append(f"{table.name}（统计未采集，先 ANALYZE）")
+                continue
+            if table.rows_modified_since_analyze >= max(50, int(base * 0.10)):
+                skipped.append(f"{table.name}（统计过期，先 ANALYZE）")
+                continue
             created_now: set[str] = set()
             for columns, score, _counts, sql, warning in self._index_suggestion_entries(table):
                 if score < 3:
                     continue
-                if warning and analyzed:
+                if warning:
                     # 写放大不可控：AutoIndexer 式代价门槛拦住，宁可先不动
                     skipped.append(f"{table.name}.{'+'.join(columns)}（churn 高）")
                     continue
@@ -5968,21 +5978,20 @@ class Executor:
             self._workload.pop(table.name.lower(), None)
             # AutoIndexer 的另一半：削掉统计窗口内从未被命中的非约束索引
             # （只写不读是纯写放大）；唯一/约束索引不动；本轮刚建的索引
-            # 还没机会被用，不删。
-            if analyzed:
-                usage = self._index_usage.get(table.name.lower(), {})
-                for idx in list(table.indexes.values()):
-                    if idx.constraint_kind is not None or idx.unique:
-                        continue
-                    if idx.name.lower() in created_now:
-                        continue
-                    if usage.get(idx.name.lower(), 0) > 0:
-                        continue
-                    self._drop_index(
-                        DropIndex(name=idx.name),
-                        txn,
-                    )
-                    dropped.append(f"{table.name}.{idx.name}")
+            # 还没机会被用，不删。统计新鲜度已在表级门槛保证。
+            usage = self._index_usage.get(table.name.lower(), {})
+            for idx in list(table.indexes.values()):
+                if idx.constraint_kind is not None or idx.unique:
+                    continue
+                if idx.name.lower() in created_now:
+                    continue
+                if usage.get(idx.name.lower(), 0) > 0:
+                    continue
+                self._drop_index(
+                    DropIndex(name=idx.name),
+                    txn,
+                )
+                dropped.append(f"{table.name}.{idx.name}")
         return Result(
             rows=[(name,) for name in applied]
             + [(f"跳过：{name}",) for name in skipped]
