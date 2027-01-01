@@ -2,12 +2,13 @@
 
 EXPLAIN ANALYZE 每次执行按计划形状（节点类型 + 表名的结构签名）记样本；
 同一查询最新执行 > 历史中位数 2×（历史 ≥3 样本）时报回归。数据增长、统计过期、
-索引被删都以"同一查询变慢"暴露。oracle 四层：
+索引被删都以"同一查询变慢"暴露。oracle 五层：
 
 1. 样本记录：EXPLAIN ANALYZE 执行后计划形状进入历史；
 2. 回归检测：稳定执行后突变的查询被报（latest > median×2）；
 3. 稳定查询不报（负向对照）；
-4. 真实集成：bulk insert 让全表扫描变慢后，SHOW PLAN REGRESSIONS 报回归。
+4. 诊断闭环：回归归因——统计过期的表报"建议 ANALYZE"；
+5. 真实集成：bulk insert 让全表扫描变慢后，SHOW PLAN REGRESSIONS 报回归。
 """
 
 from __future__ import annotations
@@ -73,6 +74,24 @@ def test_show_plan_regressions_lists_shape():
     row = res.rows[0]
     assert "Scan" in row[0]
     assert row[3].endswith("x") and float(row[3][:-1]) > 2
+    assert row[4]  # 诊断非空
+
+
+def test_regression_diagnosis_stale_stats():
+    """诊断闭环：回归归因——统计过期的表 → 建议 ANALYZE。"""
+    from lumendb.sql.ast import ShowPlanRegressions
+
+    ex = _db().executor
+    fp = ("Aggregate", ("Filter", ("Scan", "t")))
+    for ms in (1.0, 1.1, 1.2):
+        ex._note_plan_sample(fp, ms)
+    ex._note_plan_sample(fp, 9.0)
+    # 直接给表设过期账：churn ≥ max(50, 10%×stats_rows)
+    db = ex._catalog.get_table("t")
+    db.stats_rows = 400
+    db.rows_modified_since_analyze = 100  # ≥ max(50, 40)
+    res = ex._show_plan_regressions(ShowPlanRegressions())
+    assert any("ANALYZE" in row[4] for row in res.rows)
 
 
 def test_real_regression_after_bulk_insert():

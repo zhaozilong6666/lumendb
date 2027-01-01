@@ -5910,7 +5910,7 @@ class Executor:
     def _plan_regressions(self, table: str | None = None) -> list[tuple]:
         """检测回归：最新样本 > 历史中位数 2×（历史 ≥3 个样本）。
 
-        返回 ``(shape, latest_ms, median_ms, ratio)``；table 非空时只报
+        返回 ``(fingerprint, latest_ms, median_ms, ratio)``；table 非空时只报
         计划里含该表的查询。
         """
         out: list[tuple] = []
@@ -5929,12 +5929,55 @@ class Executor:
         out.sort(key=lambda item: -item[3])
         return out
 
+    @staticmethod
+    def _fingerprint_tables(fingerprint: tuple) -> list[str]:
+        """从计划指纹里收集表名（``("Scan", 表名)`` 节点）。"""
+        tables: list[str] = []
+        stack = [fingerprint]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, tuple):
+                if item and item[0] == "Scan" and len(item) > 1:
+                    tables.append(str(item[1]))
+                stack.extend(item)
+        return tables
+
+    def _regression_diagnosis(self, fingerprint: tuple) -> str:
+        """回归诊断（自驱库的闭环）：把回归归因到可执行的动作。
+
+        计划变慢的三大来源——统计过期（churn ≥ 阈值 → 建议 ANALYZE）、
+        统计未采集（→ 建议 ANALYZE）、其它（数据增长/索引变化，→ 建议
+        SHOW INDEX SUGGESTIONS / CLUSTER SUGGESTIONS 复查）。诊断让回归
+        哨兵不止报警，还指路。
+        """
+        tables: list[str] = []
+        seen: set[str] = set()
+        for name in self._fingerprint_tables(fingerprint):
+            if name not in seen:
+                seen.add(name)
+                tables.append(name)
+        for name in tables:
+            table = self._catalog.get_table(name)
+            if table is None:
+                continue
+            base = table.stats_rows
+            if base < 0:
+                return f"统计未采集，建议 ANALYZE {name}"
+            if table.rows_modified_since_analyze >= max(50, int(base * 0.10)):
+                return (
+                    f"统计过期（churn {table.rows_modified_since_analyze}/"
+                    f"{base}），建议 ANALYZE {name}"
+                )
+        return "数据增长或索引变化，建议复查索引/聚集建议"
+
     def _show_plan_regressions(self, stmt: ShowPlanRegressions) -> Result:
         """``SHOW PLAN REGRESSIONS [FOR table]``：查询计划回归检测。
 
         EXPLAIN ANALYZE 每次执行按计划形状记样本；同一查询最新执行时间
         > 历史中位数 2×（历史 ≥3 样本）时报回归。数据增长、统计过期、索引
         被删都会以"同一查询变慢"暴露——QPR-detection 的性能回归检测。
+        每条回归附诊断（统计过期 → ANALYZE；其它 → 复查索引/聚集建议），
+        让哨兵不止报警还指路。
         """
         rows: list[tuple] = []
         for fingerprint, latest, median, ratio in self._plan_regressions(
@@ -5946,6 +5989,7 @@ class Executor:
                     f"{median:.2f}",
                     f"{latest:.2f}",
                     f"{ratio:.1f}x",
+                    self._regression_diagnosis(fingerprint),
                 )
             )
         return Result(
@@ -5955,6 +5999,7 @@ class Executor:
                 ColumnMeta("median_ms", TypeSpec(DataType.TEXT)),
                 ColumnMeta("latest_ms", TypeSpec(DataType.TEXT)),
                 ColumnMeta("ratio", TypeSpec(DataType.TEXT)),
+                ColumnMeta("diagnosis", TypeSpec(DataType.TEXT)),
             ],
             tag=f"PLAN REGRESSIONS: {len(rows)} 个查询变慢",
         )
