@@ -1194,6 +1194,20 @@ class ShowClusterSuggestion(Statement):
 
 
 @dataclass
+class Tune(Statement):
+    """``TUNE INDEXES [FOR table]``：workload 反馈驱动的自动建索引。
+
+    AutoIndexer 式落地：``SHOW INDEX SUGGESTIONS`` 的建议不只是给人看的
+    ——TUNE 把分值足够高（score ≥ 3，即至少一次等值命中或两次范围命中）
+    且写放大可控（churn ≤ 行数 10%）的建议真正落成索引，已有索引的列
+    不动，事务内拒绝。
+    """
+
+    kind: str = "indexes"
+    table: Optional[str] = None
+
+
+@dataclass
 @dataclass
 class Checkpoint(Statement):
     """``CHECKPOINT [SHRINK]``；``SHRINK`` 让维护动作顺手把文件尾还给文件系统。"""

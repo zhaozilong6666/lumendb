@@ -626,6 +626,14 @@ SHOW CLUSTER SUGGESTIONS [FOR table];
                          -- 对被范围谓词命中的数值列检查页级 zone map 聚集度，
                          -- 页内 zone 平均宽度 / 全表值域跨度 > 0.5 → 行散落，
                          -- 建议 CLUSTER table (col) 重排；只读
+TUNE INDEXES [FOR table];
+                         -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
+                         -- （AutoIndexer 式自动索引落地）：分值 ≥ 3（至少一次等值
+                         -- 或两次范围命中）且写放大可控（churn ≤ 行数 10%）的
+                         -- 建议真的建索引；已有索引的列不动；建完清空该表
+                         -- workload 统计（信号已消费，避免重复建）；事务内拒绝
+TUNE CLUSTER [FOR table];
+                         -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
                          -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
                          -- notice 报“保留 N 版、回收 M 页、水位 F”

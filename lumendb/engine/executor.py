@@ -102,6 +102,7 @@ from ..sql.ast import (
     ShowHistoryWindow,
     ShowIndexSuggestion,
     ShowClusterSuggestion,
+    Tune,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -520,6 +521,8 @@ class Executor:
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
                 return self._show_cluster_suggestions(stmt)
+            if isinstance(stmt, Tune):
+                return self._tune(stmt, txn)
             if isinstance(stmt, Explain):
                 return self._explain(stmt)
             if isinstance(stmt, Statement) and type(stmt).__name__ == "Checkpoint":
@@ -5703,6 +5706,41 @@ class Executor:
             ),
         )
 
+    def _index_suggestion_entries(self, table: TableDef) -> list[tuple]:
+        """计算一张表的索引建议条目（AutoIndexer 式评分 + 写放大代价）。
+
+        返回 ``(column, score, counts, sql, warning)``：分值 = eq×3 +
+        range×2 + in×1；churn > 行数 10% 时 warning 非空。
+        """
+        indexed = {
+            column.lower()
+            for idx in table.indexes.values()
+            if len(idx.columns) == 1
+            for column in [idx.columns[0]]
+        }
+        cols = self._workload.get(table.name.lower(), {})
+        scored: list[tuple[str, int]] = []
+        for column, counts in cols.items():
+            if column in indexed:
+                continue
+            score = counts["eq"] * 3 + counts["range"] * 2 + counts["in"] * 1
+            if score > 0:
+                scored.append((column, score))
+        churn = table.rows_modified_since_analyze
+        row_count = table.row_count_hint or 0
+        entries: list[tuple] = []
+        for column, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
+            counts = cols[column]
+            sql = f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})"
+            warning = ""
+            if row_count > 0 and churn > row_count * 0.1:
+                warning = (
+                    f"注意：表更新 churn 高（{churn}/{row_count}），"
+                    "索引维护成本大，确认读写比"
+                )
+            entries.append((column, score, counts, sql, warning))
+        return entries
+
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
         """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动。
 
@@ -5723,37 +5761,14 @@ class Executor:
             )
         rows: list[tuple] = []
         for table in tables:
-            indexed = {
-                column.lower()
-                for idx in table.indexes.values()
-                if len(idx.columns) == 1
-                for column in [idx.columns[0]]
-            }
-            cols = self._workload.get(table.name.lower(), {})
-            scored: list[tuple[str, int]] = []
-            for column, counts in cols.items():
-                if column in indexed:
-                    continue
-                score = counts["eq"] * 3 + counts["range"] * 2 + counts["in"] * 1
-                if score > 0:
-                    scored.append((column, score))
-            churn = table.rows_modified_since_analyze
-            row_count = table.row_count_hint or 0
-            for column, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
-                counts = cols[column]
-                sql = f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})"
-                if row_count > 0 and churn > row_count * 0.1:
-                    sql += (
-                        "  -- 注意：表更新 churn 高（"
-                        f"{churn}/{row_count}），索引维护成本大，确认读写比"
-                    )
+            for column, _score, counts, sql, warning in self._index_suggestion_entries(table):
                 rows.append(
                     (
                         table.name,
                         column,
                         f"eq={counts['eq']} range={counts['range']} in={counts['in']}",
-                        f"entries≈{row_count}",
-                        sql,
+                        f"entries≈{table.row_count_hint or 0}",
+                        sql if not warning else f"{sql}  -- {warning}",
                     )
                 )
         return Result(
@@ -5765,6 +5780,84 @@ class Executor:
                 ColumnMeta("entries", TypeSpec(DataType.TEXT)),
                 ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
             ],
+        )
+
+    def _tune(self, stmt: Tune, txn: Transaction) -> Result:
+        """``TUNE INDEXES [FOR table]`` / ``TUNE CLUSTER [FOR table]``：把
+        SHOW 建议真正落成动作（AutoIndexer 式自动索引落地的最小版本）。
+
+        - TUNE INDEXES：分值 ≥ 3（至少一次等值或两次范围命中）且写放大可控
+          （churn ≤ 行数 10%）的建议真的建索引；已有索引的列不动；建完
+          清空该表 workload 统计（信号已消费，避免重复建）；
+        - TUNE CLUSTER：对 SHOW CLUSTER SUGGESTIONS 命中的列执行 CLUSTER；
+        - 事务块内拒绝（索引/页链结构变更无法按语句回滚，同 CLUSTER）。
+        """
+        if not txn.statement_scoped:
+            raise NotSupportedError(
+                "TUNE 不能在事务块里执行",
+                detail="建索引/重排页链的结构变更无法按语句回滚",
+                hint="COMMIT/ROLLBACK 之后单独执行 TUNE",
+            )
+        if stmt.kind == "cluster":
+            return self._tune_cluster(stmt, txn)
+        return self._tune_indexes(stmt, txn)
+
+    def _tune_indexes(self, stmt: Tune, txn: Transaction) -> Result:
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        applied: list[str] = []
+        skipped: list[str] = []
+        for table in tables:
+            analyzed = table.stats_rows >= 0
+            for column, score, _counts, sql, warning in self._index_suggestion_entries(table):
+                if score < 3:
+                    continue
+                if warning and analyzed:
+                    # 写放大不可控：AutoIndexer 式代价门槛拦住，宁可先不动
+                    skipped.append(f"{table.name}.{column}（churn 高）")
+                    continue
+                self._create_index(
+                    CreateIndex(
+                        name=f"ix_{table.name}_{column}",
+                        table=table.name,
+                        columns=[column],
+                    ),
+                    txn,
+                )
+                applied.append(f"{table.name}.{column}（score={score}）")
+            # 信号已消费：清空该表 workload 统计，避免下个 TUNE 重复建
+            self._workload.pop(table.name.lower(), None)
+        return Result(
+            rows=[(name,) for name in applied] + [(f"跳过：{name}") for name in skipped],
+            columns=[ColumnMeta("tuned", TypeSpec(DataType.TEXT))],
+            tag=f"TUNE INDEXES: {len(applied)} 个索引已建，{len(skipped)} 个跳过",
+        )
+
+    def _tune_cluster(self, stmt: Tune, txn: Transaction) -> Result:
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        applied: list[str] = []
+        for table in tables:
+            for column in self._cluster_suggestion_columns(table):
+                self._cluster(
+                    Cluster(table=table.name, columns=[column]),
+                    txn,
+                )
+                applied.append(f"{table.name} ({column})")
+        return Result(
+            rows=[(name,) for name in applied],
+            columns=[ColumnMeta("clustered", TypeSpec(DataType.TEXT))],
+            tag=f"TUNE CLUSTER: {len(applied)} 张表已重排",
         )
 
     def _show_cluster_suggestions(self, stmt: ShowClusterSuggestion) -> Result:
@@ -5784,39 +5877,17 @@ class Executor:
             )
         rows: list[tuple] = []
         for table in tables:
-            cols = self._workload.get(table.name.lower(), {})
-            entry = self._ndv_stats.get(table.name.lower())
-            fp = entry.get("fp") if entry is not None else None
-            if fp is None or not entry.get("valid"):
-                continue
-            for column, counts in cols.items():
-                if counts["range"] <= 0:
-                    continue
-                zones = [
-                    page_zones[column]
-                    for page_zones in fp.sealed_zones.values()
-                    if column in page_zones
-                ]
-                if len(zones) < 4:
-                    continue
-                try:
-                    widths = [hi - lo for lo, hi in zones]
-                    span = max(hi for _lo, hi in zones) - min(
-                        lo for lo, _hi in zones
+            workload = self._workload.get(table.name.lower(), {})
+            for column in self._cluster_suggestion_columns(table):
+                counts = workload.get(column, {"range": 0})
+                rows.append(
+                    (
+                        table.name,
+                        column,
+                        counts["range"],
+                        f"CLUSTER {table.name} ({column})",
                     )
-                except TypeError:
-                    continue  # 非数值列（TEXT）的 zone 宽度不好定义，跳过
-                if span <= 0:
-                    continue
-                if sum(widths) / len(widths) / span > 0.5:
-                    rows.append(
-                        (
-                            table.name,
-                            column,
-                            counts["range"],
-                            f"CLUSTER {table.name} ({column})",
-                        )
-                    )
+                )
         return Result(
             rows=rows,
             columns=[
@@ -5826,6 +5897,37 @@ class Executor:
                 ColumnMeta("suggestion", TypeSpec(DataType.TEXT)),
             ],
         )
+
+    def _cluster_suggestion_columns(self, table: TableDef) -> list[str]:
+        """聚集度建议列：范围谓词命中的数值列，页 zone 平均宽度/值域跨度 > 0.5。"""
+        cols = self._workload.get(table.name.lower(), {})
+        entry = self._ndv_stats.get(table.name.lower())
+        fp = entry.get("fp") if entry is not None else None
+        if fp is None or not entry.get("valid"):
+            return []
+        out: list[str] = []
+        for column, counts in cols.items():
+            if counts["range"] <= 0:
+                continue
+            zones = [
+                page_zones[column]
+                for page_zones in fp.sealed_zones.values()
+                if column in page_zones
+            ]
+            if len(zones) < 4:
+                continue
+            try:
+                widths = [hi - lo for lo, hi in zones]
+                span = max(hi for _lo, hi in zones) - min(
+                    lo for lo, _hi in zones
+                )
+            except TypeError:
+                continue  # 非数值列（TEXT）的 zone 宽度不好定义，跳过
+            if span <= 0:
+                continue
+            if sum(widths) / len(widths) / span > 0.5:
+                out.append(column)
+        return out
 
     def _show_statistics(self, stmt: ShowStatistics) -> Result:
         has_history = stmt.catalog_version is not None or stmt.catalog_time is not None

@@ -88,6 +88,7 @@ from .ast import (
     ShowHistoryWindow,
     ShowIndexSuggestion,
     ShowClusterSuggestion,
+    Tune,
     ShowStatistics,
     ShowStorage,
     ShowTables,
@@ -605,6 +606,19 @@ class Parser:
                     hint="按这些列排序后，页内天然聚集，zone map 剪枝收益最大化",
                 )
             return Cluster(table, tuple(columns))
+        if kw == "TUNE":
+            self._advance()
+            kind = "indexes"
+            if self._match_word("INDEXES"):
+                kind = "indexes"
+            elif self._match_word("CLUSTER"):
+                kind = "cluster"
+            else:
+                raise self._error("TUNE 之后期望 INDEXES 或 CLUSTER")
+            table = None
+            if self._match_kw("FOR") or self._match_word("FOR"):
+                table = self._parse_ident("表名")
+            return Tune(kind=kind, table=table)
         if kw == "TRUNCATE":
             self._advance()
             self._match_kw("TABLE")
