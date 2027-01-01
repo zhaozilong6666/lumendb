@@ -548,6 +548,9 @@ ROLLBACK TO [SAVEPOINT] name;  -- 撤销到保存点，事务继续
 RELEASE [SAVEPOINT] name;       -- 释放保存点及其之后建立的保存点
 EXPLAIN <query>;          -- 计划树每行带 rows≈ / cpu≈ / confidence 估算
 EXPLAIN ANALYZE <query>;  -- 真正执行，计划树每行带 actual time / rows / loops
+                         -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
+                         -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
+                         -- 给出 ANALYZE / SHOW INDEX/CLUSTER SUGGESTIONS 下一步
 SHOW TABLES [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
 SHOW VIEWS  [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
                          -- 列出表/视图；带版本或时间时读历史目录，不读旧数据页

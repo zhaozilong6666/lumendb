@@ -6087,6 +6087,7 @@ class Executor:
                     self._active_ctes = {}
                 elapsed = (time.perf_counter() - started) * 1000
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
+                lines.extend(_plan_quality_warnings(plan, profile))
                 lines.append(
                     f"Execution: {elapsed:.2f} ms, {count} rows"
                 )
@@ -8242,6 +8243,46 @@ def _describe_plan(
         yield "  " * depth + "  " + detail
     for child in node.children():
         yield from _describe_plan(child, depth + 1, profile, pruned)
+
+
+def _plan_quality_warnings(
+    plan: PlanNode, profile: dict[int, list]
+) -> list[str]:
+    """计划质量告警（SWatcher+/QPR-detection 式反馈闭环）。
+
+    EXPLAIN ANALYZE 时对每个带估计的节点比较「估计行数 vs 实际行数」：
+    偏差超过 10×（两个方向都算）说明优化器选计划时依据的统计已失真——
+    要么统计过期（跑 ANALYZE），要么物理选择与 workload 不匹配
+    （SHOW INDEX/CLUSTER SUGGESTIONS）。告警文本直接给出下一步动作。
+    """
+    warnings: list[str] = []
+
+    def walk(node: PlanNode) -> None:
+        # Scan 节点不告警：它的"实际行数"是页级剪枝后的读入量，zone map
+        # 合法地把它压到估计值以下（聚集表的顺序扫描读 91 行而不是 2000
+        # 行是正确行为，不是估计失真）。告警只看输出基数节点。
+        if isinstance(node, Scan):
+            for child in node.children():
+                walk(child)
+            return
+        est = getattr(node, "estimated", None)
+        if est is not None and est.rows > 0:
+            entry = profile.get(id(node))
+            if entry is not None and entry[2] > 0:
+                ratio = entry[2] / est.rows
+                if ratio > 10 or ratio < 0.1:
+                    deviation = max(ratio, 1 / ratio)
+                    warnings.append(
+                        f"⚠ 计划质量告警：{node.describe()} 估计 "
+                        f"{est.rows:.0f} 行、实际 {entry[2]} 行"
+                        f"（偏差 {deviation:.0f}×）——统计可能过期或物理选择"
+                        "不当；跑 ANALYZE，或查看 SHOW INDEX/CLUSTER SUGGESTIONS"
+                    )
+        for child in node.children():
+            walk(child)
+
+    walk(plan)
+    return warnings
 
 
 def _to_column(col_def):
