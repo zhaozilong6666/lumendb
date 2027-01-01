@@ -92,6 +92,7 @@ ORACLE_TESTS = (
     "tests/unit/test_combined_semantics_equivalence_bound_oracle.py",
     "tests/unit/test_mview_semiring_ivm_oracle.py",
     "tests/unit/test_ndv_metadata_oracle.py",
+    "tests/unit/test_like_page_fingerprint_oracle.py",
 )
 
 

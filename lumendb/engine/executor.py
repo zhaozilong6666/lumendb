@@ -112,6 +112,7 @@ from ..storage.btree import BPlusTree, KeyCodec
 from ..storage.bufferpool import BufferPoolManager
 from ..storage.heap import HeapFile, VACUUM_ONLINE_MAX_VERSIONS
 from ..storage.history import HistoryWindow
+from ..storage.fingerprint import PageFingerprints, like_required_grams
 from ..storage.page import INVALID_PAGE_ID
 from ..storage.pager import PAGE_SIZE
 from ..storage.record import RID
@@ -321,6 +322,8 @@ class Executor:
         #: 写入路径虚拟分段元数据（零成本 NDV，arXiv:2603.24606）：
         #: table -> {"valid": bool, "columns": [ColumnSegments]}
         self._ndv_stats: dict[str, dict] = {}
+        #: LIKE 页级指纹剪枝跳过的页数（可观测）
+        self._fp_pruned_pages = 0
         self.binder = self._new_binder()
 
     # ------------------------------------------------------------------
@@ -1217,8 +1220,29 @@ class Executor:
         if node.as_of_lsn is not None:
             yield from self._scan_as_of(node, table, heap)
             return
-        for _rid, values in heap.scan(txn):
+        skip = self._like_prunable_pages(table, node.like_hints)
+        self._fp_pruned_pages += len(skip)
+        for _rid, values in heap.scan(txn, skip_page_ids=skip):
             yield tuple(values)
+
+    def _like_prunable_pages(self, table: TableDef, hints) -> set[int]:
+        """页级指纹剪枝：返回不可能匹配任一 LIKE 提示的已封页集合。"""
+        if not hints:
+            return set()
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return set()
+        fp = entry["fp"]
+        prunable: set[int] = set()
+        for column_name, pattern, escape, case_insensitive in hints:
+            grams = like_required_grams(pattern, escape, case_insensitive)
+            if not grams:
+                continue
+            for page_id, page_blooms in fp.sealed.items():
+                bloom = page_blooms.get(column_name)
+                if bloom is not None and not bloom.holds_all(grams):
+                    prunable.add(page_id)
+        return prunable
 
     def _as_of_context(self, target: int) -> tuple[dict[int, int], int]:
         """校验历史目标窗口，返回提交账本与持久化下界。"""
@@ -2816,6 +2840,8 @@ class Executor:
             entry = {
                 "valid": True,
                 "columns": [ColumnSegments() for _ in table.columns],
+                "names": [c.name.lower() for c in table.columns],
+                "fp": PageFingerprints(),
             }
             self._ndv_stats[key] = entry
         if not entry["valid"]:
@@ -6252,6 +6278,11 @@ class Executor:
         if self._mv_pending is not None and self._mv_pending["eligible"]:
             self._mv_pending["rows"].append(tuple(prepared))
         self._ndv_observe(table.name, prepared)
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is not None and entry["valid"] and "fp" in entry:
+            page_id = rid[0]
+            for name, value in zip(entry["names"], prepared):
+                entry["fp"].observe(page_id, name, value)
         for idx in table.indexes.values():
             tree = self._tree_for(table, idx)
             key = self._key_for(table, idx, prepared)

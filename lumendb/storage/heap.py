@@ -427,7 +427,7 @@ class HeapFile:
             page_id = next_id
         return page_ids
 
-    def _scan_with(self, visible) -> Iterator[Tuple[RID, list[Any]]]:
+    def _scan_with(self, visible, skip_page_ids=None) -> Iterator[Tuple[RID, list[Any]]]:
         """按调用方给的可见性谓词顺序扫描，产出 ``(根 RID, 值列表)``。
 
         产出根 RID 而不是物理 RID，是因为索引与后续 UPDATE/DELETE 都按根 RID
@@ -442,11 +442,15 @@ class HeapFile:
                 # 调用方也不会因为拿着页 latch 做业务逻辑而堵住写者。
                 with page.latch:
                     next_id = page.next_page
-                    # 只在 latch 内拷贝每条记录的原始字节；解码、可见性判断、
-                    # yield 都放到 latch 外，避免长扫描把写者饿死。
-                    raws = [
-                        page.get_record(slot) for slot in range(page.nslots)
-                    ]
+                    if skip_page_ids is not None and page_id in skip_page_ids:
+                        # LIKE 指纹剪枝：页内不可能有匹配行，跳过整页解码
+                        raws = []
+                    else:
+                        # 只在 latch 内拷贝每条记录的原始字节；解码、可见性
+                        # 判断、yield 都放到 latch 外，避免长扫描把写者饿死。
+                        raws = [
+                            page.get_record(slot) for slot in range(page.nslots)
+                        ]
                 for slot, raw in enumerate(raws):
                     if raw is None:
                         continue
@@ -460,10 +464,13 @@ class HeapFile:
             page_id = next_id
 
     def scan(
-        self, txn: Transaction, *, ri: bool = False
+        self, txn: Transaction, *, ri: bool = False, skip_page_ids=None
     ) -> Iterator[Tuple[RID, list[Any]]]:
-        """按当前事务快照扫描所有可见行。"""
-        yield from self._scan_with(lambda rec: self._visible(txn, rec, ri=ri))
+        """按当前事务快照扫描所有可见行；skip_page_ids 里的页不解码。"""
+        yield from self._scan_with(
+            lambda rec: self._visible(txn, rec, ri=ri),
+            skip_page_ids=skip_page_ids,
+        )
 
     def scan_at(
         self,

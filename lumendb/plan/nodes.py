@@ -129,6 +129,9 @@ class Scan(PlanNode):
     #: 是否走索引（EXPLAIN 用）
     index_name: Optional[str] = None
     index_columns: tuple = ()
+    #: LIKE 页级指纹剪枝提示 (column, pattern, escape, case_insensitive)：
+    #: 绑定器只对常量模式、正向 LIKE 且该下推合取项整体为 LIKE 时填入。
+    like_hints: tuple = ()
 
     def describe(self) -> str:
         text = f"SeqScan {self.table}"

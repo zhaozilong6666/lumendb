@@ -2511,6 +2511,16 @@ class Binder:
             and len(select.from_) == 1
             and not select.from_[0].joins
         ):
+            if isinstance(base_node, Scan):
+                # LIKE 页级指纹剪枝提示：只对「合取项整体是常量模式正向
+                # LIKE」收集（OR 内的 LIKE 不能单独剪页，不做）。
+                hints = []
+                for conjunct in _conjuncts(select.where):
+                    hint = self._like_hint(conjunct, schema)
+                    if hint is not None:
+                        hints.append(hint)
+                if hints:
+                    base_node.like_hints = tuple(hints)
             lookup = self._try_index_lookup(select.where, schema, base_node)
             if lookup is None:
                 lookup = self._try_index_in(select.where, schema, base_node)
@@ -4581,6 +4591,14 @@ class Binder:
         result = list(bindings)
         for source, exprs in by_source.items():
             node, schema = result[source]
+            if isinstance(node, Scan):
+                hints = []
+                for expr in exprs:
+                    hint = self._like_hint(expr, schema)
+                    if hint is not None:
+                        hints.append(hint)
+                if hints:
+                    node.like_hints = tuple(hints)
             combined = exprs[0]
             for expr in exprs[1:]:
                 combined = BinaryOp(op="AND", left=combined, right=expr)
@@ -4598,6 +4616,38 @@ class Binder:
                 schema,
             )
         return result
+
+    def _like_hint(self, expr, schema):
+        """常量模式的正向 LIKE 合取项 → (column, pattern, escape, ci)。"""
+        if not isinstance(expr, Like):
+            return None
+        if expr.negated or expr.similar:
+            return None
+        if not isinstance(expr.pattern, Literal) or not isinstance(
+            expr.pattern.value, str
+        ):
+            return None
+        escape = None
+        if expr.escape is not None:
+            if (
+                not isinstance(expr.escape, Literal)
+                or not isinstance(expr.escape.value, str)
+                or len(expr.escape.value) != 1
+            ):
+                return None
+            escape = expr.escape.value
+        operand = expr.operand
+        if not isinstance(operand, ColumnRef):
+            return None
+        name = operand.name.lower()
+        qualifier = operand.table.lower() if operand.table else None
+        for col in schema.columns:
+            if col.name.lower() != name:
+                continue
+            if qualifier is not None and col.qualifier.lower() != qualifier:
+                continue
+            return (col.name.lower(), expr.pattern.value, escape, expr.case_insensitive)
+        return None
 
     def _source_for(
         self,
