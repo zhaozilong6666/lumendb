@@ -304,6 +304,9 @@ class Executor:
         #: 索引顾问的 workload 统计：table -> column -> {"eq"/"range"/"in": n}
         #: 每次 Scan 节点求值时累计（只读，不影响执行计划）。
         self._workload: dict[str, dict[str, dict[str, int]]] = {}
+        #: 等值列对共现统计（复合索引建议）：table -> (col_a, col_b) ->
+        #: 同一查询里两列同时被等值命中的次数（AutoIndexer 式复合索引选择）。
+        self._workload_pairs: dict[str, dict[tuple[str, str], int]] = {}
         #: 索引使用统计（AutoIndexer 式 idx_scan）：table -> index_name ->
         #: 被 IndexScan/IndexRangeScan 命中的次数；ANALYZE 时清零（统计窗口）。
         self._index_usage: dict[str, dict[str, int]] = {}
@@ -1342,9 +1345,18 @@ class Executor:
         if not table:
             return
         cols = self._workload.setdefault(table, {})
-        for column in node.eq_hints:
+        eq_columns = [c for c in node.eq_hints]
+        for column in eq_columns:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["eq"] += 1
+        # 复合索引建议：同一 Scan 里两列同时被等值命中 → 列对共现 +1
+        # （AutoIndexer 式复合索引选择；单列等值不够时复合索引才体现收益）。
+        if len(eq_columns) >= 2:
+            pairs = self._workload_pairs.setdefault(table, {})
+            for i in range(len(eq_columns)):
+                for j in range(i + 1, len(eq_columns)):
+                    pair = tuple(sorted((eq_columns[i], eq_columns[j])))
+                    pairs[pair] = pairs.get(pair, 0) + 1
         for hint in node.range_hints:
             # range_hints 是 (column, op, bound) 三元组；等值（op == "="）
             # 已由 eq_hints 记过，这里只统计真范围（>、>=、<、<=）
@@ -5755,36 +5767,58 @@ class Executor:
     def _index_suggestion_entries(self, table: TableDef) -> list[tuple]:
         """计算一张表的索引建议条目（AutoIndexer 式评分 + 写放大代价）。
 
-        返回 ``(column, score, counts, sql, warning)``：分值 = eq×3 +
-        range×2 + in×1；churn > 行数 10% 时 warning 非空。
+        返回 ``(columns, score, counts, sql, warning)``：单列条目 columns 是
+        单元素列表；复合条目（两列等值共现 ≥3 次）columns 是两列列表。
+        分值 = eq×3 + range×2 + in×1；churn > 行数 10% 时 warning 非空。
         """
-        indexed = {
+        single_indexed = {
             column.lower()
             for idx in table.indexes.values()
             if len(idx.columns) == 1
             for column in [idx.columns[0]]
         }
+        existing_prefixes = {
+            tuple(c.lower() for c in idx.columns) for idx in table.indexes.values()
+        }
         cols = self._workload.get(table.name.lower(), {})
-        scored: list[tuple[str, int]] = []
+        scored: list[tuple[list[str], int]] = []
         for column, counts in cols.items():
-            if column in indexed:
+            if column in single_indexed:
                 continue
             score = counts["eq"] * 3 + counts["range"] * 2 + counts["in"] * 1
             if score > 0:
-                scored.append((column, score))
+                scored.append(([column], score))
+        # 复合索引建议：AutoIndexer 式——两列等值在同一查询里高频共现时，
+        # 复合索引比两个单列索引更省（一次索引定位而不是两次）；两侧都还没
+        # 索引、且没有前缀覆盖已有索引的列对才建议，避免噪声。
+        pairs = self._workload_pairs.get(table.name.lower(), {})
+        pair_scored: list[tuple[list[str], int]] = []
+        for pair, count in pairs.items():
+            if count < 3:
+                continue
+            if pair[0] in single_indexed or pair[1] in single_indexed:
+                continue
+            if pair in existing_prefixes:
+                continue
+            pair_scored.append((list(pair), count * 3))
+        scored.extend(pair_scored)
         churn = table.rows_modified_since_analyze
         row_count = table.row_count_hint or 0
         entries: list[tuple] = []
-        for column, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
-            counts = cols[column]
-            sql = f"CREATE INDEX ix_{table.name}_{column} ON {table.name} ({column})"
+        for columns, score in sorted(scored, key=lambda kv: (-kv[1], kv[0])):
+            counts = cols.get(columns[0], {"eq": 0, "range": 0, "in": 0})
+            sql = (
+                f"CREATE INDEX ix_{table.name}_"
+                f"{'_'.join(columns)} ON {table.name} "
+                f"({', '.join(columns)})"
+            )
             warning = ""
             if row_count > 0 and churn > row_count * 0.1:
                 warning = (
                     f"注意：表更新 churn 高（{churn}/{row_count}），"
                     "索引维护成本大，确认读写比"
                 )
-            entries.append((column, score, counts, sql, warning))
+            entries.append((columns, score, counts, sql, warning))
         return entries
 
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
@@ -5807,12 +5841,17 @@ class Executor:
             )
         rows: list[tuple] = []
         for table in tables:
-            for column, _score, counts, sql, warning in self._index_suggestion_entries(table):
+            for columns, _score, counts, sql, warning in self._index_suggestion_entries(table):
+                usage = (
+                    f"eq-pair={self._workload_pairs.get(table.name.lower(), {}).get(tuple(sorted(columns)), 0)}"
+                    if len(columns) > 1
+                    else f"eq={counts['eq']} range={counts['range']} in={counts['in']}"
+                )
                 rows.append(
                     (
                         table.name,
-                        column,
-                        f"eq={counts['eq']} range={counts['range']} in={counts['in']}",
+                        ", ".join(columns),
+                        usage,
                         f"entries≈{table.row_count_hint or 0}",
                         sql if not warning else f"{sql}  -- {warning}",
                     )
@@ -5907,24 +5946,24 @@ class Executor:
         for table in tables:
             analyzed = table.stats_rows >= 0
             created_now: set[str] = set()
-            for column, score, _counts, sql, warning in self._index_suggestion_entries(table):
+            for columns, score, _counts, sql, warning in self._index_suggestion_entries(table):
                 if score < 3:
                     continue
                 if warning and analyzed:
                     # 写放大不可控：AutoIndexer 式代价门槛拦住，宁可先不动
-                    skipped.append(f"{table.name}.{column}（churn 高）")
+                    skipped.append(f"{table.name}.{'+'.join(columns)}（churn 高）")
                     continue
-                name = f"ix_{table.name}_{column}"
+                name = f"ix_{table.name}_{'_'.join(columns)}"
                 self._create_index(
                     CreateIndex(
                         name=name,
                         table=table.name,
-                        columns=[column],
+                        columns=columns,
                     ),
                     txn,
                 )
                 created_now.add(name.lower())
-                applied.append(f"{table.name}.{column}（score={score}）")
+                applied.append(f"{table.name}.{'+'.join(columns)}（score={score}）")
             # 信号已消费：清空该表 workload 统计，避免下个 TUNE 重复建
             self._workload.pop(table.name.lower(), None)
             # AutoIndexer 的另一半：削掉统计窗口内从未被命中的非约束索引
