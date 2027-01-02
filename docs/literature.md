@@ -120,7 +120,7 @@
 
 ### 15. 实测索引写放大账本（已落地）
 - 依据：Chakkappen et al. (Oracle/Databricks/Meta/Google), *Automatic Indexing in Oracle*, PVLDB 18(12):4924–4937 (2025)——索引生命周期需要真实写成本账本而非只用 churn 粗估。
-- LumenDB 映射：`_note_index_write` 在 INSERT/UPDATE 维护 B+ 树处累计 `idx_write`，`SHOW INDEX WRITE COST [FOR table]` 与 `idx_scan` 并列给出只写不读/读写均衡判定，ANALYZE 窗口同步清零；oracle `tests/unit/test_index_write_cost_oracle.py`（INSERT/UPDATE 计数、读命中转均衡、窗口清零与跨表隔离）。
+- LumenDB 映射：`_note_index_write` 在 INSERT/UPDATE 维护 B+ 树处累计 `idx_write`，`SHOW INDEX WRITE COST [FOR table]` 与 `idx_scan` 并列给出只写不读/读写均衡判定，ANALYZE 窗口同步清零；`_table_write_multiplier` 用 `Σ idx_write/(索引数×churn)` 校准 `SHOW INDEX BENEFIT` 与 `VERIFY BUDGET` 的写惩罚（实测只改部分索引列时惩罚自动减半）；oracle `tests/unit/test_index_write_cost_oracle.py`（INSERT/UPDATE 计数、读命中转均衡、窗口清零、跨表隔离与写惩罚差分对照）。
 
 ### 16. 桶内四分位非均匀直方图（已落地）
 - 依据：Li et al., *TKHist: Non-Uniform Histograms for Cardinality Estimation*（CIKM 2025, arXiv:2510.15368, doi:10.1145/3746252.3761219）——放宽等宽桶内均匀分布假设。

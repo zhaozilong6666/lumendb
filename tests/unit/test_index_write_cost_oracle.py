@@ -15,6 +15,8 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import json
+
 from lumendb.engine.database import Database
 
 
@@ -94,3 +96,41 @@ def test_analyze_resets_window():
         assert _row(db, "t", "ix_t_v")[4] == "窗口内未动"
     finally:
         db.close()
+
+
+def test_observed_write_ledger_calibrates_benefit_penalty(tmp_path):
+    """同一 churn 下，实测只维护 1/2 个索引时写惩罚减半（差分对照）。"""
+    base = Path(tempfile.mkdtemp())
+    wl = tmp_path / "wl.jsonl"
+    wl.write_text(
+        json.dumps({"sql": "SELECT count(*) FROM t"}) + "\n", encoding="utf-8"
+    )
+
+    def _setup(path: Path, two_indexes: bool) -> Database:
+        db = Database(path)
+        db.execute_one("CREATE TABLE t (a INT, b INT, c INT)")
+        db.execute_one("CREATE INDEX ix_b ON t(b)")
+        if two_indexes:
+            db.execute_one("CREATE INDEX ix_a ON t(a)")
+        db.execute_one(
+            "INSERT INTO t VALUES " + ", ".join(f"({i}, {i}, {i})" for i in range(400))
+        )
+        for _ in range(5):
+            db.execute_one("SELECT * FROM t WHERE c = 1")
+        db.execute_one("ANALYZE t")
+        for i in range(20):
+            db.execute_one(f"UPDATE t SET b = b + 1 WHERE a = {i}")
+        return db
+
+    one = _setup(base / "one", two_indexes=False)
+    two = _setup(base / "two", two_indexes=True)
+    try:
+        r1 = one.execute_one(f"SHOW INDEX BENEFIT FOR t USING '{wl}'").rows
+        r2 = two.execute_one(f"SHOW INDEX BENEFIT FOR t USING '{wl}'").rows
+        assert len(r1) == len(r2) == 1
+        assert r1[0][1] == r2[0][1] == "c"
+        assert float(r1[0][5]) == float(r2[0][5])  # what-if 读收益一致
+        assert abs(float(r2[0][6]) - float(r1[0][6]) / 2) < 0.01
+    finally:
+        one.close()
+        two.close()

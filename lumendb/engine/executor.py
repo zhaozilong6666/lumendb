@@ -6318,6 +6318,22 @@ class Executor:
             tag=f"WORKLOAD DRIFT: JSD={jsd:.4f}（{verdict}）",
         )
 
+    def _table_write_multiplier(self, table: TableDef) -> float:
+        """由实测索引写账校准表的写放大系数（Oracle Automatic Indexing 式）。
+
+        每个已建索引在每次行改动上通常维护一次，故
+        ``Σ idx_write / (索引数 × churn)`` 衡量实际维护强度：
+        UPDATE 只改某索引列时该比值 < 1，说明新增索引的实际写代价低于
+        最坏估计；无观测时取 1.0（与旧口径一致），夹在 [0.25, 4.0]。
+        """
+        writes = self._index_writes.get(table.name.lower(), {})
+        index_count = len(table.indexes)
+        churn = max(1, table.rows_modified_since_analyze)
+        if index_count == 0 or not writes:
+            return 1.0
+        observed = sum(writes.values()) / (index_count * churn)
+        return min(max(observed, 0.25), 4.0)
+
     def _whatif_index_cost(
         self, queries: list[tuple[str, Query]], table: TableDef, columns: tuple[str, ...]
     ) -> float:
@@ -6382,7 +6398,8 @@ class Executor:
                 key = tuple(c.lower() for c in columns)
                 after = self._whatif_index_cost(queries, table, key)
                 read_gain = baseline - after
-                write_penalty = churn * len(key) * INDEX_WRITE_UNIT_COST
+                unit = INDEX_WRITE_UNIT_COST * self._table_write_multiplier(table)
+                write_penalty = churn * len(key) * unit
                 net = read_gain - write_penalty
                 rows.append(
                     (
@@ -7094,12 +7111,21 @@ class Executor:
                 trial = {k: list(v) for k, v in specs.items()}
                 trial.setdefault(tname, []).append(cols)
                 gain = current - self._whatif_indexes_cost(queries, trial)
-                if gain > 0 and (
+                table = self._catalog.get_table(tname)
+                churn = max(0, table.rows_modified_since_analyze)
+                penalty = (
+                    churn
+                    * len(cols)
+                    * INDEX_WRITE_UNIT_COST
+                    * self._table_write_multiplier(table)
+                )
+                net_gain = gain - penalty
+                if net_gain > 0 and (
                     best is None
-                    or gain > best[0] + 1e-9
-                    or (abs(gain - best[0]) <= 1e-9 and item < best[1])
+                    or net_gain > best[0] + 1e-9
+                    or (abs(net_gain - best[0]) <= 1e-9 and item < best[1])
                 ):
-                    best = (gain, item)
+                    best = (net_gain, item)
             if best is None:
                 break
             if (
