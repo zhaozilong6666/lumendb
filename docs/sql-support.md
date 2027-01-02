@@ -746,7 +746,9 @@ CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置�
                          -- 只能在自动提交下用；没有可回收页时 notice 说明原因
 ANALYZE [TABLE] table [SAMPLE n];
                          -- 扫描可见行；SAMPLE n 只保留 n 行做列统计（近似），
-                         -- 行数仍精确；不写 SAMPLE 时全量统计。抽样时
+                         -- 行数仍精确；不写 SAMPLE 时全量统计。数值列直方图
+                         -- 另记每桶四分位点放宽桶内均匀假设（TKHist 式）；
+                         -- 抽样时
                          -- n_distinct 用 Haas–Stokes 估计量外推回全表
                          -- （样本全不重复 → 判为唯一列；否则按
                          -- n*d/(n-f1+f1*n/N) 折算），不是直接数样本里的

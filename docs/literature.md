@@ -122,6 +122,10 @@
 - 依据：Chakkappen et al. (Oracle/Databricks/Meta/Google), *Automatic Indexing in Oracle*, PVLDB 18(12):4924–4937 (2025)——索引生命周期需要真实写成本账本而非只用 churn 粗估。
 - LumenDB 映射：`_note_index_write` 在 INSERT/UPDATE 维护 B+ 树处累计 `idx_write`，`SHOW INDEX WRITE COST [FOR table]` 与 `idx_scan` 并列给出只写不读/读写均衡判定，ANALYZE 窗口同步清零；oracle `tests/unit/test_index_write_cost_oracle.py`（INSERT/UPDATE 计数、读命中转均衡、窗口清零与跨表隔离）。
 
+### 16. 桶内四分位非均匀直方图（已落地）
+- 依据：Li et al., *TKHist: Non-Uniform Histograms for Cardinality Estimation*（CIKM 2025, arXiv:2510.15368, doi:10.1145/3746252.3761219）——放宽等宽桶内均匀分布假设。
+- LumenDB 映射：`ColumnStats.bucket_quantiles` 随 ANALYZE 记录每数值桶的 `(q1,q2,q3)` 等频四分位并持久化，`range_selectivity` 按 4 个等频子区间积分（退化子区间按点质量处理），空则兼容旧均匀插值；oracle `tests/unit/test_nonuniform_histogram_oracle.py`（重尾空区间高估消除、点质量不丢、落盘重开、均匀分布负向对照）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

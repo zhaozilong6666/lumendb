@@ -5121,12 +5121,14 @@ class Executor:
                         buckets = 16
                         width = (maximum - minimum) / buckets
                         counts = [0] * buckets
+                        bucket_values: list[list[float]] = [[] for _ in range(buckets)]
                         for number in numbers:
                             slot = min(
                                 buckets - 1,
                                 int((number - minimum) / width),
                             )
                             counts[slot] += 1
+                            bucket_values[slot].append(number)
                         stats.histogram = [
                             (
                                 minimum + width * slot,
@@ -5135,6 +5137,24 @@ class Executor:
                             )
                             for slot in range(buckets)
                         ]
+                        # TKHist 式桶内四分位：全量/抽样 ANALYZE 都用已收集的
+                        # 真实值定等频子区间，放宽桶内均匀分布假设（零额外 IO）。
+                        stats.bucket_quantiles = []
+                        for slot in range(buckets):
+                            vals = sorted(bucket_values[slot])
+                            lo_b = minimum + width * slot
+                            hi_b = minimum + width * (slot + 1)
+                            if not vals:
+                                stats.bucket_quantiles.append((lo_b, lo_b, lo_b))
+                                continue
+                            qs = tuple(
+                                min(
+                                    max(vals[min(len(vals) - 1, int(frac * len(vals)))], lo_b),
+                                    hi_b,
+                                )
+                                for frac in (0.25, 0.5, 0.75)
+                            )
+                            stats.bucket_quantiles.append(qs)
                 elif column.type.is_string and n_distinct > 1:
                     # 字符串没有“等宽”概念；用排序后的等频分桶。桶边界取每桶
                     # 首尾实际值，桶内计数相同，范围估算按整桶命中。

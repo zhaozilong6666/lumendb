@@ -190,6 +190,9 @@ class ColumnStats:
     #: 直方图：每项 ``(lo, hi, count)``。数值列等宽，字符串列等频；
     #: 空表示没有范围统计。
     histogram: list[tuple[object, object, int]] = field(default_factory=list)
+    #: 数值桶内四分位点 ``(q1, q2, q3)``，与 histogram 一一对应；
+    #: 用来放宽"桶内均匀分布"假设（TKHist 式箱内分位数），空则退回均匀插值。
+    bucket_quantiles: list[tuple[float, float, float]] = field(default_factory=list)
 
     @property
     def equality_selectivity(self) -> float:
@@ -213,7 +216,8 @@ class ColumnStats:
         if total <= 0:
             return None
         touched = 0.0
-        for lo, hi, count in self.histogram:
+        quantiles = self.bucket_quantiles
+        for slot, (lo, hi, count) in enumerate(self.histogram):
             if count <= 0 or lo is None or hi is None:
                 continue
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
@@ -228,7 +232,26 @@ class ColumnStats:
                 overlap_hi = float(hi) if high is None else min(float(hi), float(high))
                 if overlap_hi <= overlap_lo:
                     continue
-                touched += count * ((overlap_hi - overlap_lo) / span)
+                qs = quantiles[slot] if slot < len(quantiles) else None
+                if qs is None:
+                    touched += count * ((overlap_hi - overlap_lo) / span)
+                else:
+                    # 桶内四分位等频子区间：每段承担 count/4，避免重尾桶均匀
+                    # 外推把集中在桶左端的行摊到整个桶宽。
+                    bounds = [float(lo), *[float(q) for q in qs], float(hi)]
+                    sub_weight = count / 4.0
+                    for i in range(4):
+                        a, b = bounds[i], bounds[i + 1]
+                        if b <= a:
+                            # 退化子区间表示集中在 a 的点质量（大量重复值），
+                            # 查询覆盖该点即计入整段权重，不静默丢掉。
+                            if overlap_lo <= a <= overlap_hi:
+                                touched += sub_weight
+                            continue
+                        ov_lo = max(a, overlap_lo)
+                        ov_hi = min(b, overlap_hi)
+                        if ov_hi > ov_lo:
+                            touched += sub_weight * ((ov_hi - ov_lo) / (b - a))
             else:
                 if high is not None and lo > high:
                     continue
@@ -247,6 +270,9 @@ class ColumnStats:
             "degree_prefix": [int(v) for v in self.degree_prefix],
             "part_groups": [[int(v) for v in g] for g in self.part_groups],
             "histogram": [[lo, hi, int(count)] for lo, hi, count in self.histogram],
+            "bucket_quantiles": [
+                [float(q) for q in qs] for qs in self.bucket_quantiles
+            ],
         }
 
     @classmethod
@@ -255,6 +281,11 @@ class ColumnStats:
         for item in data.get("histogram", []):
             if len(item) == 3:
                 histogram.append((item[0], item[1], int(item[2])))
+        quantiles = [
+            (float(qs[0]), float(qs[1]), float(qs[2]))
+            for qs in data.get("bucket_quantiles", [])
+            if len(qs) == 3
+        ]
         return cls(
             n_distinct=int(data.get("n_distinct", 0)),
             null_frac=float(data.get("null_frac", 0.0)),
@@ -264,6 +295,7 @@ class ColumnStats:
             degree_prefix=[int(v) for v in data.get("degree_prefix", [])],
             part_groups=[[int(v) for v in g] for g in data.get("part_groups", [])],
             histogram=histogram,
+            bucket_quantiles=quantiles,
         )
 
 
