@@ -138,6 +138,10 @@
 - 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 LEO（SIGMOD 2003, doi:10.1145/872757.872770）——连接基数误差来自列间相关与偏斜，应由真实执行反馈按连接键集合校准。
 - LumenDB 映射：`EXPLAIN ANALYZE` 经 `_record_join_feedback` 对 INNER 哈希连接按规范化 `(table,col)` 键集合 EMA 记 `实际输出/估计输出`（夹 `[0.05, 20]`），`Scan.alias` 还原别名；`SHOW JOIN FEEDBACK [FOR table]` 只读暴露；绑定器 `_ndv_join_estimate` 将该因子乘入 `join_estimate(selectivity_scale=...)`；oracle `tests/unit/test_join_feedback_oracle.py`（相关双键 10× 低估经一次观测校准到真值、别名/方向归一化、EMA 与清空）。
 
+### 20. q-error 根因归因（已落地）
+- 依据：Moerkotte, Neumann & Steidl, *Preventing Bad Plans by Bounding the Impact of Cardinality Estimation Errors*（VLDB 2009, doi:10.14778/1687627.1687674）——q-error 沿计划树向上传播，最深层首个超阈值算子即误差源头。
+- LumenDB 映射：`_plan_quality_warnings` 按树深度收集偏差 >10× 的节点，把最深的标为「【误差源头】」、其余标为「（上游级联）」，保留 ANALYZE / 索引建议动作；oracle `tests/unit/test_cardinality_error_attribution_oracle.py`（Filter→Project 级联、ANALYZE 负向对照、单偏差与多分支最深根因）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

@@ -10150,40 +10150,50 @@ def _describe_plan(
 def _plan_quality_warnings(
     plan: PlanNode, profile: dict[int, list]
 ) -> list[str]:
-    """计划质量告警（SWatcher+/QPR-detection 式反馈闭环）。
+    """计划质量告警与 q-error 根因归因（SWatcher+/QPR-detection 式反馈闭环）。
 
     EXPLAIN ANALYZE 时对每个带估计的节点比较「估计行数 vs 实际行数」：
     偏差超过 10×（两个方向都算）说明优化器选计划时依据的统计已失真——
     要么统计过期（跑 ANALYZE），要么物理选择与 workload 不匹配
     （SHOW INDEX/CLUSTER SUGGESTIONS）。告警文本直接给出下一步动作。
+    按节点深度溯源：最深的超阈值节点是首个估计失真的「误差源头」，其余
+    告警标为「上游级联」，避免把连锁放大误认成多个独立病因（q-error，
+    Moerkotte et al., VLDB 2009）。
     """
-    warnings: list[str] = []
+    hits: list[tuple[int, PlanNode, float, int, float]] = []
 
-    def walk(node: PlanNode) -> None:
+    def walk(node: PlanNode, depth: int) -> None:
         # Scan 节点不告警：它的"实际行数"是页级剪枝后的读入量，zone map
         # 合法地把它压到估计值以下（聚集表的顺序扫描读 91 行而不是 2000
         # 行是正确行为，不是估计失真）。告警只看输出基数节点。
-        if isinstance(node, Scan):
-            for child in node.children():
-                walk(child)
-            return
-        est = getattr(node, "estimated", None)
-        if est is not None and est.rows > 0:
-            entry = profile.get(id(node))
-            if entry is not None and entry[2] > 0:
-                ratio = entry[2] / est.rows
-                if ratio > 10 or ratio < 0.1:
-                    deviation = max(ratio, 1 / ratio)
-                    warnings.append(
-                        f"⚠ 计划质量告警：{node.describe()} 估计 "
-                        f"{est.rows:.0f} 行、实际 {entry[2]} 行"
-                        f"（偏差 {deviation:.0f}×）——统计可能过期或物理选择"
-                        "不当；跑 ANALYZE，或查看 SHOW INDEX/CLUSTER SUGGESTIONS"
-                    )
+        if not isinstance(node, Scan):
+            est = getattr(node, "estimated", None)
+            if est is not None and est.rows > 0:
+                entry = profile.get(id(node))
+                if entry is not None and entry[2] > 0:
+                    ratio = entry[2] / est.rows
+                    if ratio > 10 or ratio < 0.1:
+                        hits.append(
+                            (depth, node, est.rows, entry[2], max(ratio, 1 / ratio))
+                        )
         for child in node.children():
-            walk(child)
+            walk(child, depth + 1)
 
-    walk(plan)
+    walk(plan, 0)
+    if not hits:
+        return []
+    # 最深（最先失真）的节点为根因；同深度取先序遍历第一个。
+    source_depth = max(h[0] for h in hits)
+    source_index = next(i for i, h in enumerate(hits) if h[0] == source_depth)
+    warnings: list[str] = []
+    for index, (_depth, node, est_rows, actual_rows, deviation) in enumerate(hits):
+        attribution = "【误差源头】" if index == source_index else "（上游级联）"
+        warnings.append(
+            f"⚠ 计划质量告警：{node.describe()} 估计 "
+            f"{est_rows:.0f} 行、实际 {actual_rows} 行"
+            f"（偏差 {deviation:.0f}×）{attribution}——统计可能过期或物理选择"
+            "不当；跑 ANALYZE，或查看 SHOW INDEX/CLUSTER SUGGESTIONS"
+        )
     return warnings
 
 

@@ -552,12 +552,15 @@ EXPLAIN ROBUST <query>;   -- PAR²QO 式选择率不确定性敏感性画像（�
                           -- 在 0.25/0.5/1/2/4 五个选择率扰动点重绑查询，输出
                           -- 估计代价/计划形状/索引路径与最大代价遗憾比
                           -- （>1.5 判"敏感"）；不能与 ANALYZE 同用
-                         -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
-                         -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
-                         -- 给出 ANALYZE / SHOW INDEX/CLUSTER SUGGESTIONS 下一步
-                         -- 同时把 Filter 节点的实际选择率记入查询反馈模型
-                         -- （Bespoke-Card 式）：优化器估计谓词选择率时优先用
-                         -- 观测值，ANALYZE 的均匀假设只做 fallback
+                          -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
+                          -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
+                          -- 按深度溯源把最深的超阈值节点标为【误差源头】、
+                          -- 其余标为（上游级联），给出 ANALYZE /
+                          -- SHOW INDEX/CLUSTER SUGGESTIONS 下一步
+                          -- 同时把 Filter 节点的实际选择率记入查询反馈模型
+                          -- （Bespoke-Card 式）：优化器估计谓词选择率时优先用
+                          -- 观测值，ANALYZE 的均匀假设只做 fallback；
+                          -- 并把 INNER 等值连接真实行数记入 SHOW JOIN FEEDBACK
 SHOW TABLES [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
 SHOW VIEWS  [AT CATALOG VERSION n | AT TIME 'ISO-8601'];
                          -- 列出表/视图；带版本或时间时读历史目录，不读旧数据页
