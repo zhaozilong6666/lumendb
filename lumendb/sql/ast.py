@@ -1176,6 +1176,13 @@ class ShowColumnPairStatistics(Statement):
 
 
 @dataclass
+class ShowQueryFeedback(Statement):
+    """``SHOW QUERY FEEDBACK [FOR table]``：查询反馈选择率模型只读视图。"""
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowIndexSuggestion(Statement):
     """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
 

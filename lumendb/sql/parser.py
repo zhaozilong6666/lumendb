@@ -85,6 +85,7 @@ from .ast import (
     ShowCatalogVersions,
     ShowColumns,
     ShowColumnPairStatistics,
+    ShowQueryFeedback,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -484,6 +485,13 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowColumnPairStatistics(table=table)
+            if self._match_word("QUERY"):
+                if not self._match_word("FEEDBACK"):
+                    raise self._error("SHOW QUERY 之后期望 FEEDBACK")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowQueryFeedback(table=table)
             if self._match_word("STORAGE"):
                 table = None
                 if self._match_kw("FROM") or self._match_word("FROM"):

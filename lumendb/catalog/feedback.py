@@ -85,3 +85,18 @@ class FeedbackModel:
             self._store.pop(table.lower(), None)
             for key in [k for k in self._bounds if k[0] == table.lower()]:
                 self._bounds.pop(key, None)
+
+    def entries(
+        self, table: Optional[str] = None
+    ) -> list[tuple[str, str, str, str, float]]:
+        """只读导出 EMA 反馈条目 ``(table, column, op, value_key, selectivity)``。"""
+        with self._lock:
+            out: list[tuple[str, str, str, str, float]] = []
+            for tname, cols in sorted(self._store.items()):
+                if table is not None and tname != table.lower():
+                    continue
+                for col, ops in sorted(cols.items()):
+                    for op, cells in sorted(ops.items()):
+                        for key, value in sorted(cells.items()):
+                            out.append((tname, col, op, key, float(value)))
+            return out

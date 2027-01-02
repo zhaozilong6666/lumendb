@@ -619,6 +619,11 @@ SHOW COLUMN PAIR STATISTICS [FOR table];
                          -- 采集的 workload 热列对 pair_ndv + 相关因子
                          -- corr=ndv_a·ndv_b/ndv(a,b) + 强相关/相关/独立
                          -- 判定；抽样 ANALYZE 不留列对统计
+SHOW QUERY FEEDBACK [FOR table];
+                         -- Bespoke-Card 式 EMA 选择率反馈的只读观测视图
+                         -- （table/column/op/value_bucket/selectivity）；
+                         -- EXPLAIN ANALYZE 写入，ANALYZE 保留，
+                         -- TRUNCATE/CLUSTER 等表大改清空
 SHOW INDEX SUGGESTIONS [FOR table];
                          -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数

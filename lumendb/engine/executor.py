@@ -99,6 +99,7 @@ from ..sql.ast import (
     ShowCatalogVersions,
     ShowColumns,
     ShowColumnPairStatistics,
+    ShowQueryFeedback,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -542,6 +543,8 @@ class Executor:
                 return self._show_statistics(stmt)
             if isinstance(stmt, ShowColumnPairStatistics):
                 return self._show_column_pair_statistics(stmt)
+            if isinstance(stmt, ShowQueryFeedback):
+                return self._show_query_feedback(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
@@ -5975,6 +5978,21 @@ class Executor:
                 ColumnMeta("relation", TypeSpec(DataType.TEXT)),
             ],
             tag=f"COLUMN PAIR STATISTICS: {len(rows)} 个列对",
+        )
+
+    def _show_query_feedback(self, stmt: ShowQueryFeedback) -> Result:
+        """``SHOW QUERY FEEDBACK [FOR table]``：Bespoke-Card 式 EMA 选择率只读视图。"""
+        entries = self._catalog.feedback.entries(stmt.table)
+        return Result(
+            rows=[(t, c, op, key, sel) for t, c, op, key, sel in entries],
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("column", TypeSpec(DataType.TEXT)),
+                ColumnMeta("op", TypeSpec(DataType.TEXT)),
+                ColumnMeta("value_bucket", TypeSpec(DataType.TEXT)),
+                ColumnMeta("selectivity", TypeSpec(DataType.FLOAT)),
+            ],
+            tag=f"QUERY FEEDBACK: {len(entries)} 条观测",
         )
 
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
