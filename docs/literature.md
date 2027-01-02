@@ -96,6 +96,10 @@
 - 依据：AutoIndexer（arXiv:2507.23084）与 Anytime/AutoAdmin 系索引选择把候选索引的读收益与写放大放在同一代价尺度上比较；"Breaking It Down"（PVLDB 17(12):2405-）要求对同一 workload 做 A/B 评估；UTune（arXiv:2601.18199）强调统计不确定时不自动调优。
 - LumenDB 映射：`SHOW INDEX BENEFIT [FOR table] USING '<workload>'` 不建真实 B+ 树，用绑定器 what-if 模拟虚拟索引在只读 workload 上的估计代价下降 `read_gain = before − after`，扣掉 `churn × 列数 × INDEX_WRITE_UNIT_COST`（与 `CostEstimate.total` 同量纲）得 `net_benefit`，只推荐净收益为正的候选；`TUNE INDEXES ... VERIFY '<workload>' BUDGET n` 按边际代价下降贪心选至多 n 个候选再走 A/B 门控，回滚时同步还原 workload 信号；oracle `tests/unit/test_index_benefit_oracle.py`（高收益保留、留出集负收益、churn 只影响写惩罚、DML 拒绝、未 ANALYZE 跳过）与 `tests/unit/test_tune_verify_budget_oracle.py`（BUDGET 1/2 边际选择、回滚信号还原、非正预算拒绝）。
 
+### 10. 负载漂移检测（已落地）
+- 依据：*Are Learned DBMS Components Robust to Workload Drift?*（PACMMOD 2026, doi:10.1145/3802014）与 GenIA（TKDE 2026, doi:10.1109/tkde.2026.3698793）指出动态负载下旧反馈/索引决策会失效，需要先识别分布变化再动作。
+- LumenDB 映射：`SHOW WORKLOAD DRIFT USING '<baseline>' [FOR table]` 把基线 workload JSONL 与当前执行窗口归约为 SQL 模板分布，计算 Jensen-Shannon 散度与 L1 距离，输出新增/消失模板数与稳定/轻度漂移/显著漂移判定；oracle `tests/unit/test_workload_drift_oracle.py`（字面量归一化稳定、新模板显著漂移、FOR table 跨表隔离、样本不足）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

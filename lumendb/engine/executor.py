@@ -101,6 +101,7 @@ from ..sql.ast import (
     ShowColumnPairStatistics,
     ShowQueryFeedback,
     ShowTuningHistory,
+    ShowWorkloadDrift,
     ShowIndexBenefit,
     ShowCommitLog,
     ShowHistoryWindow,
@@ -552,6 +553,8 @@ class Executor:
                 return self._show_query_feedback(stmt)
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
+            if isinstance(stmt, ShowWorkloadDrift):
+                return self._show_workload_drift(stmt)
             if isinstance(stmt, ShowIndexBenefit):
                 return self._show_index_benefit(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
@@ -6030,6 +6033,117 @@ class Executor:
                 ColumnMeta("rolled_back", TypeSpec(DataType.TEXT)),
             ],
             tag=f"TUNING HISTORY: {len(rows)} 条决策",
+        )
+
+    @staticmethod
+    def _sql_template(sql: str) -> str:
+        """把数字/字符串字面量归一化为 ``?``，得到查询模板。"""
+        import re as _re
+
+        return " ".join(
+            _re.sub(
+                r"'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b", "?", sql, flags=_re.IGNORECASE
+            ).upper().split()
+        )
+
+    @classmethod
+    def _sql_template_distribution(
+        cls, sqls: list[str], table: Optional[str] = None
+    ) -> dict[str, int]:
+        import re as _re
+
+        counts: dict[str, int] = {}
+        pattern = (
+            _re.compile(rf"\b{_re.escape(table)}\b", _re.IGNORECASE)
+            if table
+            else None
+        )
+        for sql in sqls:
+            if pattern is not None and not pattern.search(sql):
+                continue
+            tmpl = cls._sql_template(sql)
+            counts[tmpl] = counts.get(tmpl, 0) + 1
+        return counts
+
+    @staticmethod
+    def _jensen_shannon(p: dict[str, int], q: dict[str, int]) -> float:
+        """模板分布的 Jensen-Shannon 散度（bit，[0, 1]）。"""
+        keys = set(p) | set(q)
+        if not keys:
+            return 0.0
+        total_p = sum(p.values())
+        total_q = sum(q.values())
+        if total_p == 0 or total_q == 0:
+            return 0.0
+        norm_p = {k: p.get(k, 0) / total_p for k in keys}
+        norm_q = {k: q.get(k, 0) / total_q for k in keys}
+        mid = {k: (norm_p[k] + norm_q[k]) / 2 for k in keys}
+
+        def _kl(a: dict[str, float], b: dict[str, float]) -> float:
+            return sum(
+                a[k] * math.log2(a[k] / b[k]) for k in keys if a[k] > 0 and b[k] > 0
+            )
+
+        return 0.5 * _kl(norm_p, mid) + 0.5 * _kl(norm_q, mid)
+
+    def _show_workload_drift(self, stmt: ShowWorkloadDrift) -> Result:
+        """``SHOW WORKLOAD DRIFT USING '<baseline>' [FOR table]``：负载漂移检测。
+
+        PACMMOD 2026 的 workload drift 研究指出：自适应组件一旦脱离原分布，
+        旧反馈与索引决策会失效。这里把基线 workload 文件与当前执行窗口
+        (``_workload_log``) 都归约为 SQL 模板分布，用 JSD 与 L1 距离量化漂移，
+        并列出新增/消失的模板，给自驱顾问一个"信号是否仍可信"的只读判据。
+        """
+        import json
+        from pathlib import Path as _Path
+
+        baseline_sqls = []
+        for line in _Path(stmt.baseline_path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                baseline_sqls.append(json.loads(line)["sql"])
+        base = self._sql_template_distribution(baseline_sqls, stmt.table)
+        curr = self._sql_template_distribution(self._workload_log, stmt.table)
+        if not base or not curr:
+            return Result(
+                rows=[(sum(base.values()), sum(curr.values()), "0.0000", "0.0000", 0, 0, "样本不足")],
+                columns=[
+                    ColumnMeta("baseline_stmts", TypeSpec(DataType.INT)),
+                    ColumnMeta("current_stmts", TypeSpec(DataType.INT)),
+                    ColumnMeta("jsd", TypeSpec(DataType.TEXT)),
+                    ColumnMeta("l1", TypeSpec(DataType.TEXT)),
+                    ColumnMeta("new_templates", TypeSpec(DataType.INT)),
+                    ColumnMeta("vanished_templates", TypeSpec(DataType.INT)),
+                    ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+                ],
+                tag="WORKLOAD DRIFT: 基线或当前窗口无样本，无法判定",
+            )
+        jsd = self._jensen_shannon(base, curr)
+        total_b, total_c = sum(base.values()), sum(curr.values())
+        l1 = sum(
+            abs(base.get(k, 0) / total_b - curr.get(k, 0) / total_c)
+            for k in set(base) | set(curr)
+        )
+        new_templates = len(set(curr) - set(base))
+        vanished = len(set(base) - set(curr))
+        verdict = (
+            "显著漂移" if jsd >= 0.30 else "轻度漂移" if jsd >= 0.10 else "稳定"
+        )
+        return Result(
+            rows=[(
+                total_b, total_c, f"{jsd:.4f}", f"{l1:.4f}",
+                new_templates, vanished, verdict,
+            )],
+            columns=[
+                ColumnMeta("baseline_stmts", TypeSpec(DataType.INT)),
+                ColumnMeta("current_stmts", TypeSpec(DataType.INT)),
+                ColumnMeta("jsd", TypeSpec(DataType.TEXT)),
+                ColumnMeta("l1", TypeSpec(DataType.TEXT)),
+                ColumnMeta("new_templates", TypeSpec(DataType.INT)),
+                ColumnMeta("vanished_templates", TypeSpec(DataType.INT)),
+                ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"WORKLOAD DRIFT: JSD={jsd:.4f}（{verdict}）",
         )
 
     def _whatif_index_cost(

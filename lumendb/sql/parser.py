@@ -87,6 +87,7 @@ from .ast import (
     ShowColumnPairStatistics,
     ShowQueryFeedback,
     ShowTuningHistory,
+    ShowWorkloadDrift,
     ShowIndexBenefit,
     ShowCommitLog,
     ShowHistoryWindow,
@@ -498,6 +499,18 @@ class Parser:
                 if not self._match_word("HISTORY"):
                     raise self._error("SHOW TUNING 之后期望 HISTORY")
                 return ShowTuningHistory()
+            if self._match_word("WORKLOAD"):
+                if not self._match_word("DRIFT"):
+                    raise self._error("SHOW WORKLOAD 之后期望 DRIFT")
+                if not self._match_word("USING"):
+                    raise self._error("SHOW WORKLOAD DRIFT 之后期望 USING")
+                if self._cur.kind != "string":
+                    raise self._error("USING 之后期望基线 workload 路径字符串")
+                baseline_path = self._advance().value
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowWorkloadDrift(baseline_path=baseline_path, table=table)
             if self._match_word("STORAGE"):
                 table = None
                 if self._match_kw("FROM") or self._match_word("FROM"):

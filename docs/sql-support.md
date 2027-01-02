@@ -628,6 +628,12 @@ SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、
                           -- 保留/回滚结论与具体建/删/回滚项
+SHOW WORKLOAD DRIFT USING '<baseline>' [FOR table];
+                          -- 负载漂移检测（PACMMOD 2026 式）：基线 workload
+                          -- JSONL 与当前执行窗口均归约为 SQL 模板（字面量
+                          -- 归一化为 ?），输出 JSD/L1、新增/消失模板数与
+                          -- 稳定/轻度漂移/显著漂移判定；FOR table 只比较
+                          -- 引用该表的语句；只读
 SHOW INDEX BENEFIT [FOR table] USING '<workload>';
                           -- what-if 索引净收益评估（AutoIndexer/Anytime 式）：
                           -- 对候选索引逐个在绑定器里模拟虚拟索引（不建 B+ 树）

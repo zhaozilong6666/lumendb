@@ -1188,6 +1188,20 @@ class ShowTuningHistory(Statement):
 
 
 @dataclass
+class ShowWorkloadDrift(Statement):
+    """``SHOW WORKLOAD DRIFT USING '<baseline>' [FOR table]``：负载漂移检测。
+
+    "Are Learned DBMS Components Robust to Workload Drift?"（PACMMOD 2026）
+    指出自适应组件在负载分布变化时旧模型会失效。用 SQL 模板（字面量归一
+    化为 ``?``）分布对照基线 workload 与当前执行窗口，Jensen-Shannon 散度
+    给出稳定 / 轻度漂移 / 显著漂移判定，供顾问在自动调优前判断信号是否过期。
+    """
+
+    baseline_path: str = ""
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowIndexBenefit(Statement):
     """``SHOW INDEX BENEFIT [FOR table] USING '<workload>'``：what-if 索引收益。
 
