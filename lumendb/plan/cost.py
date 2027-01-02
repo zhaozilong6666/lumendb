@@ -23,7 +23,12 @@ MIN_ROWS = 1.0
 
 #: 单列等值谓词的选择率。多个等值键会相乘，并限制在 [MIN_SELECTIVITY, 1]。
 EQ_SELECTIVITY = 0.1
+#: 连接等值键联合选择率的保守下限（无列统计时的兜底）。
 MIN_SELECTIVITY = 0.01
+#: 单表谓词过滤/索引访问的估计下限。ANALYZE 得到的高 NDV 等值选择率
+#: （如 20000 行唯一列 = 1/20000）不应被连接兜底的 0.01 截断，否则
+#: 冷启动点查会被高估 200× 并触发假计划质量告警；行数另有 ≥1 的下限保护。
+MIN_PREDICATE_SELECTIVITY = 1e-6
 RANGE_SELECTIVITY = 0.33
 OTHER_SELECTIVITY = 0.5
 
@@ -85,8 +90,8 @@ def filter_estimate(
     *,
     reason: str = "",
 ) -> CostEstimate:
-    """过滤估算；选择率限制在 ``[MIN_SELECTIVITY, 1]``。"""
-    selectivity = min(max(float(selectivity), MIN_SELECTIVITY), 1.0)
+    """过滤估算；选择率限制在 ``[MIN_PREDICATE_SELECTIVITY, 1]``。"""
+    selectivity = min(max(float(selectivity), MIN_PREDICATE_SELECTIVITY), 1.0)
     rows = _positive(child.rows * selectivity)
     return CostEstimate(
         rows=rows,
@@ -112,7 +117,7 @@ def index_access_estimate(
     每个值付一次树下降，命中行合起来才按回堆代价算。调用方拿它与同选择率
     下的 ``filter_estimate(base, ...)``（顺序扫描 + 过滤）比 ``total``。
     """
-    selectivity = min(max(float(selectivity), MIN_SELECTIVITY), 1.0)
+    selectivity = min(max(float(selectivity), MIN_PREDICATE_SELECTIVITY), 1.0)
     rows = _positive(base.rows * selectivity)
     # B+ 树典型扇出在 100 量级，树高因此是 log_N / log_100，而非 log2。
     probe = math.log(max(base.rows, 10.0), 100.0) * max(1, int(probes))

@@ -841,6 +841,12 @@ PostgreSQL `compute_scalar_stats` 分三种情形外推：样本里没有任何�
 等值谓词
 （`col = 常量`）不再固定使用 0.1，而是优先用
 `(1 - null_frac) / n_distinct`；没有 ANALYZE 统计时仍回退默认选择率。
+单表谓词过滤/索引访问的选择率下限是 `MIN_PREDICATE_SELECTIVITY=1e-6`
+（与连接等值键兜底 `MIN_SELECTIVITY=0.01` 解耦）：否则 20000 行唯一列
+的 1/20000 会被截断成 0.01，冷启动点查高估 200× 并触发假计划质量告警；
+行数仍有 ≥1 的下限保护。此外写入路径维护的页级 zone map 可用来收紧等值
+选择率（命中 zone 页数 + 无 zone 页数）/ 总页数，只减不增；仅在 ≥8 页且
+已 ANALYZE 时启用，重开库无内存 zone 时保守回退原统计。
 全量 `ANALYZE` 另对 workload 热列对（每表有界 top-4，复合索引列补充）
 采集精确联合 NDV `pair_ndv`，随目录持久化；同表两列等值合取的独立性假设
 乘相关因子 `ndv_a·ndv_b / ndv(a,b)`（夹在 `[1, min(ndv_a, ndv_b)]`）：

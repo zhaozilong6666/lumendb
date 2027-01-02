@@ -288,6 +288,12 @@ class Executor:
         if not hasattr(self._catalog, "macros"):
             self._catalog.macros = {}
         self.macros: dict[str, CreateMacro] = self._catalog.macros
+        #: 页级 zone map 的选择率提示钩子（规划器调用；只读、单向收紧）。
+        #: 与 macros 同样挂在 catalog 上，供 Binder 在不依赖执行器实例的情况下
+        #: 访问写路径已经维护的每页 [min,max]，不进目录序列化。
+        self._catalog.zone_equality_selectivity = (
+            self._zone_equality_selectivity
+        )
         self._locks = locks if locks is not None else LockManager()
         #: 写并发模式：DML 不拿数据库写者锁，由行/键锁 + 页 latch 保护。
         self._concurrent_dml = concurrent_dml
@@ -1440,6 +1446,52 @@ class Executor:
                 if nulls is None or not any(c in nulls for c in hints):
                     prunable.add(page_id)
         return prunable
+
+    def _zone_equality_selectivity(
+        self, table_name: str, column: str, value, base: float
+    ):
+        """用页级 zone map 收紧等值选择率（存储共设计与优化器协同）。
+
+        页 zone [min,max] 是真值的上近似：``col = v`` 只可能命中 zone 覆盖
+        ``v`` 的页。设这类页占 ``f``（无 zone 的页保守计为命中），则选
+        择率收紧为 ``base · f``——只减不增，永不放大估计；重开库/抽样/
+        小表没有有效 zone 时返回 ``None``，退回原统计。
+        仅在多页（≥8 页）且已 ANALYZE（stats_rows ≥ 500）时启用，避免
+        小表噪声与既有计划回归。
+        """
+        if value is None or isinstance(value, bool) or base <= 0:
+            return None
+        try:
+            table = self._catalog.get_table(table_name)
+        except Exception:
+            return None
+        if table.stats_rows < 500:
+            return None
+        entry = self._ndv_stats.get(table.name.lower())
+        if entry is None or not entry.get("valid") or "fp" not in entry:
+            return None
+        zones = entry["fp"].sealed_zones
+        if len(zones) < 8:
+            return None
+        col = column.lower()
+        total_pages = max(len(zones), table.last_page)
+        if total_pages < 8:
+            return None
+        covered = 0
+        matching = 0
+        for page_zones in zones.values():
+            zone = page_zones.get(col)
+            if zone is None:
+                continue
+            covered += 1
+            lo, hi = zone
+            try:
+                if lo <= value <= hi:
+                    matching += 1
+            except TypeError:
+                covered -= 1
+        fraction = (matching + (total_pages - covered)) / total_pages
+        return base * fraction
 
     def _in_prunable_pages(self, table: TableDef, hints) -> set[int]:
         """IN 列表剪枝：页 zone 不含任何一个等值值的页跳过（析取语义）。"""

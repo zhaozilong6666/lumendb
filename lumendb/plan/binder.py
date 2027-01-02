@@ -357,7 +357,14 @@ def _stats_equality_selectivity(
     stats = table.column_stats.get(ref.name.lower())
     if stats is None or stats.n_distinct <= 0:
         return None
-    return stats.equality_selectivity
+    base = stats.equality_selectivity
+    # 页级 zone map 只收紧不放大（覆盖不足/重开库时钩子返回 None）
+    hint = getattr(catalog, "zone_equality_selectivity", None)
+    if hint is not None and literal_value is not None:
+        refined = hint(source, ref.name.lower(), literal_value, base)
+        if refined is not None:
+            return refined
+    return base
 
 
 def _pair_equality_correction(
