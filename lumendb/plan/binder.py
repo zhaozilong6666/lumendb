@@ -4314,6 +4314,21 @@ class Binder:
                 )
         return est
 
+    @staticmethod
+    def _choose_join_algorithm(left: PlanNode, right: PlanNode, hash_keys) -> str:
+        """双侧均按等值键升序有序时选归并连接，输出继承连接键序。"""
+        if not hash_keys:
+            return "hash"
+        lnames = tuple(left.columns[li].name.lower() for li, _ in hash_keys)
+        rnames = tuple(right.columns[ri].name.lower() for _, ri in hash_keys)
+        wanted_l = tuple((n, False) for n in lnames)
+        wanted_r = tuple((n, False) for n in rnames)
+        lo = left.delivered_ordering()
+        ro = right.delivered_ordering()
+        if lo[: len(wanted_l)] == wanted_l and ro[: len(wanted_r)] == wanted_r:
+            return "merge"
+        return "hash"
+
 
 
     def _predicate_selectivity(self, expr, schema: Optional[Schema] = None) -> float:
@@ -4885,6 +4900,7 @@ class Binder:
                 hash_keys=hash_keys,
                 hash_labels=hash_labels,
                 build_left=build_left,
+                algorithm=self._choose_join_algorithm(node, sub_node, hash_keys),
                 join_eqs=_join_eq_pairs(on_expr),
                 order_reason=(
                     "o3" if getattr(self, "_o3_selected", False) else "dp"
@@ -5861,6 +5877,7 @@ class Binder:
                 hash_keys=hash_keys,
                 hash_labels=hash_labels,
                 build_left=build_left,
+                algorithm=self._choose_join_algorithm(node, right_node, hash_keys),
                 join_eqs=join_eqs,
                 estimated=_ndv_join_estimate(
                     self.catalog,

@@ -333,6 +333,17 @@ class CteScan(PlanNode):
     def describe(self) -> str:
         return "CteScan"
 
+    def delivered_ordering(self) -> OrderKey:
+        # 物化 CTE 按 child 产出顺序落表，内联 CTE 直接流式复用，均保序。
+        if self.recursive or not self.child:
+            return ()
+        return self.child.delivered_ordering()
+
+    def request_ordering(self, wanted: OrderKey) -> int:
+        if self.recursive or not self.child:
+            return 0
+        return self.child.request_ordering(wanted)
+
 
 @dataclass
 class RecursiveCte(PlanNode):
@@ -483,6 +494,8 @@ class Join(PlanNode):
     dp_candidates: int = 0
     #: 候选顺序的逐项代价，形如 ``(顺序标签, rows, cpu)``；EXPLAIN 展开用
     dp_trace: tuple = ()
+    #: 物理连接算法：``hash`` 为哈希连接，``merge`` 为有序归并连接
+    algorithm: str = "hash"
 
     def children(self):
         return [c for c in (self.left, self.right) if c is not None]
@@ -490,14 +503,24 @@ class Join(PlanNode):
     def describe(self) -> str:
         if self.hash_keys and self.kind in ("INNER", "LEFT"):
             keys = ", ".join(self.hash_labels) or "?"
-            build = "left" if self.build_left else "right"
-            suffix = f" [build={build}]"
+            if self.algorithm == "merge":
+                suffix = " [merge]"
+            else:
+                build = "left" if self.build_left else "right"
+                suffix = f" [build={build}]"
             if self.order_reason:
                 suffix += f" [order={self.order_reason}]"
             if self.dp_candidates:
                 suffix += f" [candidates={self.dp_candidates}]"
-            return f"HashJoin ({self.kind}) on {keys}{suffix}"
+            name = "MergeJoin" if self.algorithm == "merge" else "HashJoin"
+            return f"{name} ({self.kind}) on {keys}{suffix}"
         return f"{self.kind} Join"
+
+    def delivered_ordering(self) -> OrderKey:
+        # 归并连接按连接键保序输出：INNER/LEFT 继承左输入的键序。
+        if self.algorithm == "merge" and self.kind in ("INNER", "LEFT") and self.left:
+            return self.left.delivered_ordering()
+        return ()
 
     def explain_details(self) -> list[str]:
         """把 DP 候选顺序的逐项代价展开到 EXPLAIN 里。

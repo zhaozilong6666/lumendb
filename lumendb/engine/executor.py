@@ -2027,6 +2027,9 @@ class Executor:
 
     def _join(self, node: Join, txn: Transaction) -> Iterator[tuple]:
         assert node.left is not None and node.right is not None
+        if getattr(node, "algorithm", "hash") == "merge":
+            yield from self._merge_join(node, txn)
+            return
         if node.kind in ("RIGHT", "FULL"):
             yield from self._outer_join(node, txn)
             return
@@ -2205,6 +2208,81 @@ class Executor:
                         yield tuple(probe_row) + (None,) * right_width
         finally:
             spill.close()
+
+    @staticmethod
+    def _merge_key_cmp(a: tuple, b: tuple) -> int:
+        for x, y in zip(a, b):
+            if x is None or y is None:
+                if x is None and y is None:
+                    continue
+                return -1 if x is None else 1
+            try:
+                if x < y:
+                    return -1
+                if x > y:
+                    return 1
+            except TypeError:
+                sx, sy = str(x), str(y)
+                if sx < sy:
+                    return -1
+                if sx > sy:
+                    return 1
+        return 0
+
+    def _merge_join(self, node: Join, txn: Transaction) -> Iterator[tuple]:
+        """保序归并连接：双侧按等值键升序输入，输出继承左侧连接键序。"""
+        assert node.left is not None and node.right is not None
+        left_iter = iter(self._execute(node.left, txn))
+        right_iter = iter(self._execute(node.right, txn))
+        lkeys = [pair[0] for pair in node.hash_keys]
+        rkeys = [pair[1] for pair in node.hash_keys]
+        right_width = len(node.right.columns)
+        lr = next(left_iter, None)
+        rr = next(right_iter, None)
+
+        def key(row: tuple, idx: list[int]) -> tuple:
+            return tuple(row[i] for i in idx)
+
+        while lr is not None and rr is not None:
+            lk, rk = key(lr, lkeys), key(rr, rkeys)
+            # NULL 不参与等值匹配（与哈希连接三值语义一致），按索引 NULL-first 前进
+            if any(v is None for v in lk):
+                if node.kind == "LEFT":
+                    yield tuple(lr) + (None,) * right_width
+                lr = next(left_iter, None)
+                continue
+            if any(v is None for v in rk):
+                rr = next(right_iter, None)
+                continue
+            c = self._merge_key_cmp(lk, rk)
+            if c < 0:
+                if node.kind == "LEFT":
+                    yield tuple(lr) + (None,) * right_width
+                lr = next(left_iter, None)
+            elif c > 0:
+                rr = next(right_iter, None)
+            else:
+                lgroup = []
+                while lr is not None and key(lr, lkeys) == lk:
+                    lgroup.append(tuple(lr))
+                    lr = next(left_iter, None)
+                rgroup = []
+                while rr is not None and key(rr, rkeys) == rk:
+                    rgroup.append(tuple(rr))
+                    rr = next(right_iter, None)
+                for lrow in lgroup:
+                    matched = False
+                    for rrow in rgroup:
+                        combined = lrow + rrow
+                        if node.on is None or _truthy(node.on(EvalContext(combined))):
+                            matched = True
+                            yield combined
+                    if node.kind == "LEFT" and not matched:
+                        yield lrow + (None,) * right_width
+        if node.kind == "LEFT":
+            while lr is not None:
+                yield tuple(lr) + (None,) * right_width
+                lr = next(left_iter, None)
 
     def _aggregate(self, node: Aggregate, txn: Transaction) -> Iterator[tuple]:
         assert node.child is not None

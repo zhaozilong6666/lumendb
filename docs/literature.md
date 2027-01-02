@@ -174,6 +174,10 @@
 - 依据：Join&Sort DP / PostgreSQL Incremental Sort（VLDB J 34(3), 2025；PostgreSQL 13）——输入已按 ORDER BY 前缀有序时，仅在每个前缀分组内排序剩余键，代价从 O(N log N) 降到 O(N log(N/G))。
 - LumenDB 映射：新增 `IncrementalSort(Sort)` 计划节点，绑定器在 `ordered_prefix < len(sort_keys)` 时取 `match_ordering(node.delivered_ordering(), wanted)` 作为 `presorted_keys`；执行器先验证前缀单调（NULL 序不一致时回退全排序），再按前缀分段逐组稳定排序；方向不匹配仍走普通 `Sort`；oracle `tests/unit/test_incremental_sort_oracle.py`（presorted=2/1、结果等价全排序、方向不匹配回退）。
 
+### 29. 保序归并连接（已落地）
+- 依据：Join&Sort DP（VLDB J 34(3):31, 2025, doi:10.1007/s00778-025-00906-y）——连接与排序兴趣序联合选择，有序输入上的归并连接省去哈希内存且输出保序，可消除后续 ORDER BY。
+- LumenDB 映射：`Join.algorithm` 增 `"merge"`；`Binder._choose_join_algorithm` 在双侧 `delivered_ordering()` 前缀均覆盖等值键且升序时选中，`Join.delivered_ordering()` 继承左侧键序；`CteScan` 透传保序；`Executor._merge_join` 双指针分组归并（NULL 不参与匹配、残余 `on` 逐对复核，支持 INNER/LEFT）；EXPLAIN 显示 `MergeJoin`；oracle `tests/unit/test_merge_join_oracle.py`（INNER/LEFT 与无序连接结果逐行等价、ORDER BY 无 Sort）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
