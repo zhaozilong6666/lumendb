@@ -555,8 +555,11 @@ EXPLAIN ROBUST <query>;   -- PAR²QO 式选择率不确定性敏感性画像（�
                           -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
                           -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
                           -- 按深度溯源把最深的超阈值节点标为【误差源头】、
-                          -- 其余标为（上游级联），给出 ANALYZE /
-                          -- SHOW INDEX/CLUSTER SUGGESTIONS 下一步
+                           -- 其余标为（上游级联），给出 ANALYZE /
+                           -- SHOW INDEX/CLUSTER SUGGESTIONS 下一步
+                           -- 另附「子计划次序翻转」告警（PLANSIEVE）：兄弟
+                           -- 子计划估计与实际行数大小次序相反且两侧均拉开
+                           -- ≥2× 时提示构建侧/访问路径可能次优
                           -- 同时把 Filter 节点的实际选择率记入查询反馈模型
                           -- （Bespoke-Card 式）：优化器估计谓词选择率时优先用
                           -- 观测值，ANALYZE 的均匀假设只做 fallback；

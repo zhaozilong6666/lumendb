@@ -150,6 +150,10 @@
 - 依据：B+ 树复合索引最左前缀原则（AutoAdmin/DB2 索引列序），把单列等值、IN 列表、范围、LIKE 前缀统一映射到复合索引首列，避免为同一前缀重复建单列索引。
 - LumenDB 映射：`Binder._index_for_leftmost` 按 schema 位置还原表列别名并回退首列匹配的复合索引，接入 `_try_index_lookup`/`_try_index_in`/`_try_index_range`/`_try_index_like`；`BPlusTree._child_index` 对短键改用 `bisect_left` 截前缀分隔符（修复首段同前缀行被跳过），执行器 `_index_in_lookup` 以短键 `scan_range` + 前缀复核、`_index_range` 按边界长度复核；oracle `tests/unit/test_leftmost_prefix_predicates_oracle.py`（IN/范围/LIKE 前缀 + 列别名，逐行比对无索引基线并核验计划走复合索引）。
 
+### 23. 子计划相对次序翻转告警（已落地）
+- 依据：PLANSIEVE（arXiv:2501.16544）——按估计/真值下子计划的相对次序修正代理基数，在单算子 q-error 尚未越阈值时即可识别次优计划。
+- LumenDB 映射：`_plan_order_inversion_warnings` 在 `EXPLAIN ANALYZE` 中比较兄弟子计划的估计与实际行数次序，两侧估计与实际都拉开 ≥2× 且次序相反时告警「子计划次序翻转」，提示 ANALYZE；oracle `tests/unit/test_plansieve_order_inversion_oracle.py`（未 ANALYZE 的偏斜派生表支路低估 20× 触发告警、ANALYZE 后消失、准确统计负向对照，结果逐行一致）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

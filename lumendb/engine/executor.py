@@ -8023,6 +8023,7 @@ class Executor:
                     self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
                 lines.extend(_plan_quality_warnings(plan, profile))
+                lines.extend(_plan_order_inversion_warnings(plan, profile))
                 lines.append(
                     f"Execution: {elapsed:.2f} ms, {count} rows"
                 )
@@ -10229,6 +10230,55 @@ def _plan_quality_warnings(
             f"（偏差 {deviation:.0f}×）{attribution}——统计可能过期或物理选择"
             "不当；跑 ANALYZE，或查看 SHOW INDEX/CLUSTER SUGGESTIONS"
         )
+    return warnings
+
+
+def _plan_order_inversion_warnings(
+    plan: PlanNode, profile: dict[int, list]
+) -> list[str]:
+    """PLANSIEVE 式子计划相对次序翻转告警（arXiv:2501.16544）。
+
+    即使单个算子的 q-error 未越过阈值，两个兄弟子计划在「估计基数」与
+    「实际基数」下的大小次序相反，也意味着优化器按错误次序选了连接构建侧
+    / 访问路径，存在次优计划风险。只在两侧估计与实际都拉开 ≥2× 时告警，
+    避免近似并列引发噪声。
+    """
+    warnings: list[str] = []
+
+    def walk(node: PlanNode) -> None:
+        children = node.children()
+        for left, right in zip(children, children[1:]):
+            l_est = getattr(getattr(left, "estimated", None), "rows", None)
+            r_est = getattr(getattr(right, "estimated", None), "rows", None)
+            l_entry = profile.get(id(left))
+            r_entry = profile.get(id(right))
+            if (
+                l_est is None
+                or r_est is None
+                or l_est <= 0
+                or r_est <= 0
+                or l_entry is None
+                or r_entry is None
+            ):
+                continue
+            l_act, r_act = l_entry[2], r_entry[2]
+            if l_act <= 0 or r_act <= 0:
+                continue
+            est_gap = max(l_est, r_est) / min(l_est, r_est)
+            act_gap = max(l_act, r_act) / min(l_act, r_act)
+            if est_gap < 2 or act_gap < 2:
+                continue
+            if (l_est > r_est) == (l_act > r_act):
+                continue
+            warnings.append(
+                f"⚠ 子计划次序翻转（PLANSIEVE）：{node.describe()} 两侧估计 "
+                f"{l_est:.0f}/{r_est:.0f} 行、实际 {l_act}/{r_act} 行"
+                "——连接构建侧/访问路径可能次优；跑 ANALYZE 更新统计"
+            )
+        for child in children:
+            walk(child)
+
+    walk(plan)
     return warnings
 
 
