@@ -1270,6 +1270,9 @@ class Tune(Statement):
     #: 只读 workload 的规划代价 A/B 门控；代价退化时回滚本次索引变更。
     verify_path: Optional[str] = None
     report_path: Optional[str] = None
+    #: ``TUNE STATISTICS [FOR t] INVALIDATE FEEDBACK``：重采统计后清空
+    #: 该表的 Bespoke-Card EMA 反馈（数据分布大变时旧观测不再可信）。
+    invalidate_feedback: bool = False
 
 
 @dataclass

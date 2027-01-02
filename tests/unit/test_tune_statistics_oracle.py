@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 
 from lumendb.engine.database import Database
-from lumendb.errors import NotSupportedError
+from lumendb.errors import NotSupportedError, SQLSyntaxError
 
 
 def _db(tmp_path) -> Database:
@@ -99,5 +99,35 @@ def test_tune_statistics_rejects_explicit_transaction(tmp_path):
         with pytest.raises(NotSupportedError, match="TUNE 不能在事务块里执行"):
             db.execute_one("TUNE STATISTICS")
         db.execute_one("ROLLBACK")
+    finally:
+        db.close()
+
+
+def test_tune_statistics_invalidate_feedback_clears_only_target(tmp_path):
+    """INVALIDATE FEEDBACK 在重采后只清目标表的 EMA 观测，保留其它表。"""
+    db = _db(tmp_path)
+    try:
+        db.execute_one("EXPLAIN ANALYZE SELECT * FROM t WHERE a = 7")
+        db.execute_one("EXPLAIN ANALYZE SELECT * FROM u WHERE x > 500")
+        assert db.execute_one("SHOW QUERY FEEDBACK FOR t").rows
+        assert db.execute_one("SHOW QUERY FEEDBACK FOR u").rows
+        res = db.execute_one("TUNE STATISTICS FOR t INVALIDATE FEEDBACK")
+        assert [c.name for c in res.columns] == [
+            "table", "reason", "action", "feedback",
+        ]
+        assert res.rows[0][2:] == ("已重采", "已清空")
+        assert "反馈已清空 1 张表" in res.tag
+        assert db.execute_one("SHOW QUERY FEEDBACK FOR t").rows == []
+        assert db.execute_one("SHOW QUERY FEEDBACK FOR u").rows
+    finally:
+        db.close()
+
+
+def test_invalidate_feedback_only_valid_on_tune_statistics(tmp_path):
+    """INVALIDATE FEEDBACK 只属于 TUNE STATISTICS，明确报错。"""
+    db = _db(tmp_path)
+    try:
+        with pytest.raises(SQLSyntaxError, match="仅支持 TUNE STATISTICS"):
+            db.execute_one("TUNE INDEXES INVALIDATE FEEDBACK")
     finally:
         db.close()

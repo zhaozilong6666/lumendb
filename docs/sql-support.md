@@ -681,11 +681,13 @@ TUNE INDEXES [FOR table] [VERIFY '<workload>' [REPORT '<out>']];
                           -- 全部非约束索引变更；REPORT 落盘逐条前后代价
 TUNE CLUSTER [FOR table];
                           -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
-TUNE STATISTICS [FOR table];
+TUNE STATISTICS [FOR table] [INVALIDATE FEEDBACK];
                           -- 把"统计未采集/过期"诊断落成 ANALYZE：按与
                           -- TUNE INDEXES 同一新鲜度门槛（churn ≥ max(50,
                           -- 10%×stats_rows)）只重采过期表，新鲜表跳过；
                           -- 全量重采顺带刷新 pair_ndv 列对统计；事务内拒绝
+                          -- INVALIDATE FEEDBACK：重采后清空目标表的 EMA
+                          -- 查询反馈（分布大变时旧观测不再可信）
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
                          -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
                          -- notice 报“保留 N 版、回收 M 页、水位 F”

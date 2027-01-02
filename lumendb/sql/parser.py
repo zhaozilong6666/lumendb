@@ -695,6 +695,13 @@ class Parser:
             table = None
             if self._match_kw("FOR") or self._match_word("FOR"):
                 table = self._parse_ident("表名")
+            invalidate_feedback = False
+            if self._match_word("INVALIDATE"):
+                if not self._match_word("FEEDBACK"):
+                    raise self._error("INVALIDATE 之后期望 FEEDBACK")
+                if kind != "statistics":
+                    raise self._error("INVALIDATE FEEDBACK 仅支持 TUNE STATISTICS")
+                invalidate_feedback = True
             verify_path = None
             report_path = None
             if self._match_word("VERIFY"):
@@ -710,6 +717,7 @@ class Parser:
                 table=table,
                 verify_path=verify_path,
                 report_path=report_path,
+                invalidate_feedback=invalidate_feedback,
             )
         if kw == "TRUNCATE":
             self._advance()

@@ -6633,12 +6633,14 @@ class Executor:
         return [self.binder.bind_query(q)[0].estimated.total for _sql, q in queries]
 
     def _tune_statistics(self, stmt: Tune, txn: Transaction) -> Result:
-        """``TUNE STATISTICS [FOR table]``：把过期诊断落成统计重采。
+        """``TUNE STATISTICS [FOR table] [INVALIDATE FEEDBACK]``：统计维护。
 
         UTune 式不确定性感知的最后一环：``SHOW PLAN REGRESSIONS`` 与
         ``TUNE INDEXES`` 都会指出"统计过期，先 ANALYZE"，此前需人工执行；
         这里按同一新鲜度判据只重采未采集/过期的表，新鲜表跳过，避免全库
-        ANALYZE 的 IO 放大。重采顺带刷新 ``pair_ndv`` 列对统计。
+        ANALYZE 的 IO 放大。重采顺带刷新 ``pair_ndv`` 列对统计；
+        ``INVALIDATE FEEDBACK`` 另清空目标表的 EMA 反馈（分布大变时旧观测
+        不再可信，与 ``TRUNCATE/CLUSTER`` 的既有失效契约一致）。
         """
         tables = []
         if stmt.table is not None:
@@ -6669,17 +6671,29 @@ class Executor:
             self._analyze(Analyze(table.name), txn)
             rows.append((table.name, reason, "已重采"))
             refreshed += 1
+        if stmt.invalidate_feedback:
+            # ANALYZE 之后清反馈：让下一轮估计只依赖新统计，不夹带旧观测
+            for table in tables:
+                self._catalog.feedback.invalidate_table(table.name)
+            rows = [
+                (row[0], row[1], row[2], "已清空") for row in rows
+            ]
+        columns = [
+            ColumnMeta("table", TypeSpec(DataType.TEXT)),
+            ColumnMeta("reason", TypeSpec(DataType.TEXT)),
+            ColumnMeta("action", TypeSpec(DataType.TEXT)),
+        ]
+        tag = (
+            f"TUNE STATISTICS: {refreshed} 张表已重采，"
+            f"{len(tables) - refreshed} 张跳过"
+        )
+        if stmt.invalidate_feedback:
+            columns.append(ColumnMeta("feedback", TypeSpec(DataType.TEXT)))
+            tag += f"；反馈已清空 {len(tables)} 张表"
         return Result(
             rows=rows,
-            columns=[
-                ColumnMeta("table", TypeSpec(DataType.TEXT)),
-                ColumnMeta("reason", TypeSpec(DataType.TEXT)),
-                ColumnMeta("action", TypeSpec(DataType.TEXT)),
-            ],
-            tag=(
-                f"TUNE STATISTICS: {refreshed} 张表已重采，"
-                f"{len(tables) - refreshed} 张跳过"
-            ),
+            columns=columns,
+            tag=tag,
         )
 
     def _tune_cluster(self, stmt: Tune, txn: Transaction) -> Result:
