@@ -682,7 +682,22 @@ class Parser:
             table = None
             if self._match_kw("FOR") or self._match_word("FOR"):
                 table = self._parse_ident("表名")
-            return Tune(kind=kind, table=table)
+            verify_path = None
+            report_path = None
+            if self._match_word("VERIFY"):
+                if self._cur.kind != "string":
+                    raise self._error("VERIFY 之后期望 workload 文件路径字符串")
+                verify_path = self._advance().value
+                if self._match_word("REPORT"):
+                    if self._cur.kind != "string":
+                        raise self._error("REPORT 之后期望报告路径字符串")
+                    report_path = self._advance().value
+            return Tune(
+                kind=kind,
+                table=table,
+                verify_path=verify_path,
+                report_path=report_path,
+            )
         if kw == "TRUNCATE":
             self._advance()
             self._match_kw("TABLE")

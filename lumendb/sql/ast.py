@@ -1256,6 +1256,10 @@ class Tune(Statement):
 
     kind: str = "indexes"
     table: Optional[str] = None
+    #: ``TUNE INDEXES [FOR t] VERIFY '<workload>' [REPORT '<out>']``：
+    #: 只读 workload 的规划代价 A/B 门控；代价退化时回滚本次索引变更。
+    verify_path: Optional[str] = None
+    report_path: Optional[str] = None
 
 
 @dataclass

@@ -660,15 +660,18 @@ REPLAY WORKLOAD FROM '<path>' [REPORT '<out>'] [BASELINE '<baseline>'];
                          -- REPORT 落盘逐条耗时 JSONL（可作下一次 BASELINE）；
                          -- BASELINE 逐条比对 SQL/状态与耗时，输出 before_ms/
                          -- after_ms/speedup（1.2× 且 ≥0.05ms 判改善/回归）
-TUNE INDEXES [FOR table];
-                         -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
+TUNE INDEXES [FOR table] [VERIFY '<workload>' [REPORT '<out>']];
+                          -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
                          -- （AutoIndexer 式自动索引落地）：先过不确定性门槛
                          -- （UTune 式——统计未采集或已过期时收益估计不可靠，跳过
                          -- 并提示先 ANALYZE）；然后分值 ≥ 3 且写放大可控（churn
                          -- ≤ 行数 10%）的建议真的建索引；已有索引的列不动；建完
                          -- 清空该表 workload 统计（信号已消费，避免重复建）；同时
                          -- 削掉统计窗口内从未命中的非约束索引（删索引的另一半，
-                         -- 唯一/约束索引不动，本轮刚建的不删）；事务内拒绝
+                          -- 唯一/约束索引不动，本轮刚建的不删）；事务内拒绝
+                          -- VERIFY：用只读 SELECT workload 做确定性代价 A/B
+                          -- （Σ plan.estimated.total），退化 >5% 则回滚本次
+                          -- 全部非约束索引变更；REPORT 落盘逐条前后代价
 TUNE CLUSTER [FOR table];
                           -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
 TUNE STATISTICS [FOR table];

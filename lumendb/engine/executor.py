@@ -6344,6 +6344,14 @@ class Executor:
                 detail="建索引/重排页链的结构变更无法按语句回滚",
                 hint="COMMIT/ROLLBACK 之后单独执行 TUNE",
             )
+        if stmt.verify_path is not None:
+            if stmt.kind != "indexes":
+                raise NotSupportedError(
+                    "VERIFY 仅支持 TUNE INDEXES",
+                    detail="聚集重排与统计重采的代价 A/B 门控尚未接入",
+                    hint="用 TUNE INDEXES ... VERIFY '<workload>'",
+                )
+            return self._tune_indexes_verified(stmt, txn)
         if stmt.kind == "cluster":
             return self._tune_cluster(stmt, txn)
         if stmt.kind == "statistics":
@@ -6418,6 +6426,117 @@ class Executor:
                 f"{len(skipped)} 个跳过，{len(dropped)} 个未用索引已删"
             ),
         )
+
+    def _tune_indexes_verified(self, stmt: Tune, txn: Transaction) -> Result:
+        """``TUNE INDEXES ... VERIFY '<workload>'``：代价 A/B 门控与回滚。
+
+        "Breaking It Down" (PVLDB 17(12)) 与 QPR-detection 的方法论落到
+        调优动作本身：先在同一只读 workload 上用绑定器算总估计代价
+        ``Σ plan.estimated.total``（确定性，不受机器噪声影响），执行
+        ``TUNE INDEXES`` 后再算一次；若代价退化超过 5%（例如误删了正在
+        服务的非约束索引），把本次所有非约束索引变更回滚到调优前快照。
+        ``REPORT`` 落盘逐条前后代价供核查。
+        """
+        import json
+        from pathlib import Path as _Path
+
+        queries = self._load_readonly_workload(stmt.verify_path)
+        before_list = self._workload_plan_cost(queries)
+        before_cost = sum(before_list)
+
+        # 只快照非约束索引：TUNE INDEXES 不碰 PRIMARY/UNIQUE 约束索引
+        snapshot = {
+            table.name.lower(): {
+                idx.name.lower(): (idx.name, idx.columns, idx.unique)
+                for idx in table.indexes.values()
+                if idx.constraint_kind is None
+            }
+            for table in self._catalog.list_tables()
+        }
+        result = self._tune_indexes(stmt, txn)
+        after_list = self._workload_plan_cost(queries)
+        after_cost = sum(after_list)
+        regressed = before_cost > 0 and after_cost > before_cost * 1.05
+        rows = list(result.rows)
+        rolled_back: list[str] = []
+        if regressed:
+            for table in self._catalog.list_tables():
+                key = table.name.lower()
+                old = snapshot.get(key, {})
+                now = {
+                    idx.name.lower(): idx
+                    for idx in table.indexes.values()
+                    if idx.constraint_kind is None
+                }
+                for name, idx in now.items():
+                    if name not in old:
+                        self._drop_index(DropIndex(name=idx.name), txn)
+                        rolled_back.append(f"回滚建索引：{table.name}.{idx.name}")
+                for name, (idx_name, columns, unique) in old.items():
+                    if name not in now:
+                        self._create_index(
+                            CreateIndex(
+                                name=idx_name,
+                                table=table.name,
+                                columns=list(columns),
+                                unique=unique,
+                            ),
+                            txn,
+                        )
+                        rolled_back.append(f"回滚删索引：{table.name}.{idx_name}")
+            rows.extend((name,) for name in rolled_back)
+        if stmt.report_path is not None:
+            with _Path(stmt.report_path).open("w", encoding="utf-8") as fh:
+                for (sql, _q), b, a in zip(queries, before_list, after_list):
+                    fh.write(
+                        json.dumps(
+                            {
+                                "sql": sql,
+                                "before_cost": round(b, 4),
+                                "after_cost": round(a, 4),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+        verdict = (
+            f"退化已回滚 {len(rolled_back)} 项"
+            if regressed
+            else "保留"
+        )
+        return Result(
+            rows=rows,
+            columns=result.columns,
+            tag=(
+                f"{result.tag}；A/B 估计代价 {before_cost:.1f} → {after_cost:.1f}"
+                f"（{verdict}）"
+            ),
+        )
+
+    def _load_readonly_workload(self, path: str) -> list[tuple[str, Query]]:
+        """读入 CAPTURE 格式的 workload JSONL，只接受只读 SELECT 语句。"""
+        import json
+        from pathlib import Path as _Path
+
+        queries: list[tuple[str, Query]] = []
+        for line in _Path(path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            sql = json.loads(line)["sql"]
+            parsed = parse_sql(sql)[0]
+            if not isinstance(parsed, Query):
+                raise NotSupportedError(
+                    "VERIFY workload 只接受只读 SELECT 语句",
+                    detail=f"遇到 {type(parsed).__name__}：{sql[:60]}",
+                    hint="先过滤出只读查询再比较调优前后代价",
+                )
+            queries.append((sql, parsed))
+        return queries
+
+    def _workload_plan_cost(self, queries: list[tuple[str, Query]]) -> list[float]:
+        """对每条查询绑定当前目录并取根计划节点估计代价（rows+cpu）。"""
+        return [self.binder.bind_query(q)[0].estimated.total for _sql, q in queries]
 
     def _tune_statistics(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE STATISTICS [FOR table]``：把过期诊断落成统计重采。
