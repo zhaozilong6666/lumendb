@@ -106,6 +106,10 @@
 - 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 Bespoke-Card 指出查询反馈应按值域分桶泛化到未见谓词，而非只记精确字面量。
 - LumenDB 映射：`_record_feedback` 以 ANALYZE 的 `min_value/max_value` 作数值边界，把等值/范围观测按 64 桶写入 `FeedbackModel`（越界夹边界桶、保留旧 `None` 键兼容），绑定器按桶查 EMA 选择率；oracle `tests/unit/test_bucketed_feedback_oracle.py`（同桶泛化与远桶隔离、等值双键、越界夹取、失效清空）。
 
+### 12. 等值前缀 + 范围后缀复合索引建议（已落地）
+- 依据：AutoAdmin/DB2 与 AutoIndexer 的复合索引列序原则——等值列在前、范围列在后，减少索引边界泄露；LumenDB 绑定器已有 `_try_composite_range` 支持该形状。
+- LumenDB 映射：`_tally_workload` 记录同 Scan 的 `(eq_col, rng_col)` 共现，`_index_suggestion_entries` 在共现 ≥3 时按有序 `[eq..., range]` 输出复合建议，`SHOW INDEX SUGGESTIONS` 显示 `eq-range=` 用量，`TUNE INDEXES ... VERIFY BUDGET` 用 what-if 选中并门控；oracle `tests/unit/test_eq_range_composite_advisor_oracle.py`（有序建议、执行计划与结果等价、纯范围负向对照、BUDGET 1 选中）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

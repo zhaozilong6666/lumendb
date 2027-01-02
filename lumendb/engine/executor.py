@@ -325,6 +325,9 @@ class Executor:
         #: 等值列对共现统计（复合索引建议）：table -> (col_a, col_b) ->
         #: 同一查询里两列同时被等值命中的次数（AutoIndexer 式复合索引选择）。
         self._workload_pairs: dict[str, dict[tuple[str, str], int]] = {}
+        #: 等值前缀 + 范围后缀共现统计：[等值列] + [范围列] 复合索引建议
+        #: （DB2 AutoAdmin 式列序规则，匹配绑定器的 composite prefix range）。
+        self._workload_eq_range: dict[str, dict[tuple[str, str], int]] = {}
         #: 索引使用统计（AutoIndexer 式 idx_scan）：table -> index_name ->
         #: 被 IndexScan/IndexRangeScan 命中的次数；ANALYZE 时清零（统计窗口）。
         self._index_usage: dict[str, dict[str, int]] = {}
@@ -1436,6 +1439,7 @@ class Executor:
                 for j in range(i + 1, len(eq_columns)):
                     pair = tuple(sorted((eq_columns[i], eq_columns[j])))
                     pairs[pair] = pairs.get(pair, 0) + 1
+        range_columns: list[str] = []
         for hint in node.range_hints:
             # range_hints 是 (column, op, bound) 三元组；等值（op == "="）
             # 已由 eq_hints 记过，这里只统计真范围（>、>=、<、<=）
@@ -1443,12 +1447,25 @@ class Executor:
                 continue
             entry = cols.setdefault(hint[0], {"eq": 0, "range": 0, "in": 0})
             entry["range"] += 1
+            if hint[0] not in range_columns:
+                range_columns.append(hint[0])
         for column, _values in node.in_hints:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["in"] += 1
         for column, items in node.or_range_hints:
             entry = cols.setdefault(column, {"eq": 0, "range": 0, "in": 0})
             entry["range"] += len(items)
+            if column not in range_columns:
+                range_columns.append(column)
+        # 等值列在前、范围列在后：绑定器 _try_composite_range 正好识别这种列序
+        if eq_columns and range_columns:
+            eq_range = self._workload_eq_range.setdefault(table, {})
+            for eq_col in eq_columns:
+                for rng_col in range_columns:
+                    if eq_col == rng_col:
+                        continue
+                    key = (eq_col, rng_col)
+                    eq_range[key] = eq_range.get(key, 0) + 1
 
     def _note_index_use(self, table_name: str, index_name: str) -> None:
         """索引使用统计（AutoIndexer 式 idx_scan）：IndexScan 命中一次 +1。"""
@@ -5962,6 +5979,17 @@ class Executor:
                 continue
             pair_scored.append((list(pair), count * 3))
         scored.extend(pair_scored)
+        # 等值前缀 + 范围后缀复合索引（DB2 AutoAdmin 式列序）：绑定器只识别
+        # [等值列...] + [范围列] 这种前缀范围形状，因此建议按该列序输出。
+        eq_range = self._workload_eq_range.get(table.name.lower(), {})
+        for (eq_col, rng_col), count in eq_range.items():
+            if count < 3:
+                continue
+            if eq_col in single_indexed or rng_col in single_indexed:
+                continue
+            if (eq_col, rng_col) in existing_prefixes:
+                continue
+            scored.append(([eq_col, rng_col], count * 3))
         churn = table.rows_modified_since_analyze
         row_count = table.row_count_hint or 0
         entries: list[tuple] = []
@@ -6303,11 +6331,17 @@ class Executor:
         rows: list[tuple] = []
         for table in tables:
             for columns, _score, counts, sql, warning in self._index_suggestion_entries(table):
-                usage = (
-                    f"eq-pair={self._workload_pairs.get(table.name.lower(), {}).get(tuple(sorted(columns)), 0)}"
-                    if len(columns) > 1
-                    else f"eq={counts['eq']} range={counts['range']} in={counts['in']}"
-                )
+                if len(columns) > 1:
+                    eq_range_count = self._workload_eq_range.get(
+                        table.name.lower(), {}
+                    ).get(tuple(columns), 0)
+                    usage = (
+                        f"eq-range={eq_range_count}"
+                        if eq_range_count
+                        else f"eq-pair={self._workload_pairs.get(table.name.lower(), {}).get(tuple(sorted(columns)), 0)}"
+                    )
+                else:
+                    usage = f"eq={counts['eq']} range={counts['range']} in={counts['in']}"
                 rows.append(
                     (
                         table.name,
@@ -6843,6 +6877,7 @@ class Executor:
                 applied.append(f"{table.name}.{'+'.join(columns)}（score={score}）")
             # 信号已消费：清空该表 workload 统计，避免下个 TUNE 重复建
             self._workload.pop(table.name.lower(), None)
+            self._workload_eq_range.pop(table.name.lower(), None)
             # AutoIndexer 的另一半：削掉统计窗口内从未被命中的非约束索引
             # （只写不读是纯写放大）；唯一/约束索引不动；本轮刚建的索引
             # 还没机会被用，不删。统计新鲜度已在表级门槛保证。
@@ -6979,7 +7014,11 @@ class Executor:
             }
             for table in self._catalog.list_tables()
         }
-        workload_snapshot = (deepcopy(self._workload), deepcopy(self._workload_pairs))
+        workload_snapshot = (
+            deepcopy(self._workload),
+            deepcopy(self._workload_pairs),
+            deepcopy(self._workload_eq_range),
+        )
         result = self._tune_indexes(stmt, txn, selected=selected)
         after_list = self._workload_plan_cost(queries)
         after_cost = sum(after_list)
@@ -6992,6 +7031,7 @@ class Executor:
                 deepcopy(workload_snapshot[0]),
                 deepcopy(workload_snapshot[1]),
             )
+            self._workload_eq_range = deepcopy(workload_snapshot[2])
             for table in self._catalog.list_tables():
                 key = table.name.lower()
                 old = snapshot.get(key, {})

@@ -648,9 +648,12 @@ SHOW INDEX SUGGESTIONS [FOR table];
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数
                          -- （等值含 JOIN ON 连接列——连接列建索引收益大），
                          -- 对高频谓词列 + 尚无单列索引的列给出 CREATE INDEX。
-                         -- 分值 = eq×3 + range×2 + in×1，降序输出；附估计索引
-                         -- 条目数；表更新 churn > 行数 10% 时建议附写放大警告；
-                         -- 只读
+                          -- 分值 = eq×3 + range×2 + in×1，降序输出；附估计索引
+                          -- 条目数；表更新 churn > 行数 10% 时建议附写放大警告；
+                          -- 另统计同 Scan 的「等值共现」与「等值前缀 + 范围
+                          -- 后缀」共现（≥3 次），给出有序复合索引建议
+                          -- （[eq...] + [range]，匹配绑定器复合前缀范围访问）；
+                          -- 只读
 SHOW CLUSTER SUGGESTIONS [FOR table];
                          -- 聚集度反馈驱动（workload-aware reclustering 式）：
                          -- 对谓词高频命中的数值列检查页级 zone map 聚集度
