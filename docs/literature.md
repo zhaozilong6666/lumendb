@@ -118,6 +118,10 @@
 - 依据：Xu et al. (ByteDance), *AdaNDV: Adaptive Distinct Value Estimation with Feedback*, VLDB 2025（arXiv:2502.16190）——用查询反馈真值识别估计器系统性偏差并校准。
 - LumenDB 映射：`EXPLAIN ANALYZE SELECT a FROM t GROUP BY a` 的精确输出行数作 NDV 真值，按 EMA 记 `实际/估计` 乘性因子（夹 [0.05, 20]）于 `FeedbackModel`，`SHOW NDV CALIBRATION` 只读暴露；抽样 ANALYZE 与零成本分段 NDV 刷新按因子缩放，全量 ANALYZE 保留精确真值；oracle `tests/unit/test_adandv_calibration_oracle.py`（因子与 EMA、抽样缩放差分、全量真值、失效清空、带 WHERE 负向对照）。
 
+### 15. 实测索引写放大账本（已落地）
+- 依据：Chakkappen et al. (Oracle/Databricks/Meta/Google), *Automatic Indexing in Oracle*, PVLDB 18(12):4924–4937 (2025)——索引生命周期需要真实写成本账本而非只用 churn 粗估。
+- LumenDB 映射：`_note_index_write` 在 INSERT/UPDATE 维护 B+ 树处累计 `idx_write`，`SHOW INDEX WRITE COST [FOR table]` 与 `idx_scan` 并列给出只写不读/读写均衡判定，ANALYZE 窗口同步清零；oracle `tests/unit/test_index_write_cost_oracle.py`（INSERT/UPDATE 计数、读命中转均衡、窗口清零与跨表隔离）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

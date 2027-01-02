@@ -672,7 +672,13 @@ SHOW UNUSED INDEXES [FOR table];
                          -- 执行期累计每索引被 IndexScan 命中的次数（idx_scan），
                          -- ANALYZE 时清零窗口；从未命中的非约束/非唯一索引
                          -- 建议 DROP（索引只写不读是纯写放大）；约束/唯一索引
-                         -- 不建议；统计窗口未开的表不报；只读
+                          -- 不建议；统计窗口未开的表不报；只读
+SHOW INDEX WRITE COST [FOR table];
+                          -- 索引写放大账本（Oracle Automatic Indexing 式）：
+                          -- 逐次累计 INSERT/UPDATE 路径上的真实索引维护次数
+                          -- idx_write，与 idx_scan 读命中并列，给出
+                          -- 只写不读/读写均衡/只读/窗口内未动判定；与
+                          -- idx_scan 同 ANALYZE 窗口清零；只读
 SHOW PLAN REGRESSIONS [FOR table];
                          -- 查询计划回归检测（QPR-detection 式）：
                          -- EXPLAIN ANALYZE 每次执行按计划形状（节点类型+表名

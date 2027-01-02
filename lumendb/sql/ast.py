@@ -1223,6 +1223,18 @@ class ShowIndexBenefit(Statement):
 
 
 @dataclass
+class ShowIndexWriteCost(Statement):
+    """``SHOW INDEX WRITE COST [FOR table]``：实测索引写放大账本。
+
+    Oracle Automatic Indexing（PVLDB 18(12)）式索引生命周期记账：把每个
+    索引在 INSERT/UPDATE 路径上的真实维护次数与 ``idx_scan`` 读命中并列，
+    让"只写不读"的负收益索引可核查。
+    """
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowIndexSuggestion(Statement):
     """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
 

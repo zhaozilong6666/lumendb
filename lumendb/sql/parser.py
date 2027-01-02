@@ -90,6 +90,7 @@ from .ast import (
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
+    ShowIndexWriteCost,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -546,8 +547,17 @@ class Parser:
                     return ShowIndexBenefit(
                         table=table, workload_path=self._advance().value
                     )
+                if self._match_word("WRITE"):
+                    if not self._match_word("COST"):
+                        raise self._error("SHOW INDEX WRITE 之后期望 COST")
+                    table = None
+                    if self._match_kw("FOR") or self._match_word("FOR"):
+                        table = self._parse_ident("表名")
+                    return ShowIndexWriteCost(table=table)
                 if not self._match_word("SUGGESTIONS"):
-                    raise self._error("SHOW INDEX 之后期望 SUGGESTIONS 或 BENEFIT")
+                    raise self._error(
+                        "SHOW INDEX 之后期望 SUGGESTIONS、BENEFIT 或 WRITE COST"
+                    )
                 table = None
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")

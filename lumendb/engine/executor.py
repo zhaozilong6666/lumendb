@@ -104,6 +104,7 @@ from ..sql.ast import (
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
+    ShowIndexWriteCost,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -332,6 +333,8 @@ class Executor:
         #: 索引使用统计（AutoIndexer 式 idx_scan）：table -> index_name ->
         #: 被 IndexScan/IndexRangeScan 命中的次数；ANALYZE 时清零（统计窗口）。
         self._index_usage: dict[str, dict[str, int]] = {}
+        #: 索引写放大账本：table -> index_name -> INSERT/UPDATE 维护次数
+        self._index_writes: dict[str, dict[str, int]] = {}
         #: 计划回归检测（QPR-detection 式）：计划形状签名 → 最近执行样本
         #: （毫秒）。同一查询的最新执行 > 历史中位数 2× 时报回归。
         self._plan_history: dict[tuple, list[float]] = {}
@@ -563,6 +566,8 @@ class Executor:
                 return self._show_workload_drift(stmt)
             if isinstance(stmt, ShowIndexBenefit):
                 return self._show_index_benefit(stmt)
+            if isinstance(stmt, ShowIndexWriteCost):
+                return self._show_index_write_cost(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
@@ -1515,6 +1520,11 @@ class Executor:
         """索引使用统计（AutoIndexer 式 idx_scan）：IndexScan 命中一次 +1。"""
         usage = self._index_usage.setdefault(table_name.lower(), {})
         usage[index_name.lower()] = usage.get(index_name.lower(), 0) + 1
+
+    def _note_index_write(self, table_name: str, index_name: str) -> None:
+        """索引写放大账（Oracle Automatic Indexing 式）：DML 维护一次 +1。"""
+        writes = self._index_writes.setdefault(table_name.lower(), {})
+        writes[index_name.lower()] = writes.get(index_name.lower(), 0) + 1
 
     def _scan(self, node: Scan, txn: Transaction) -> Iterator[tuple]:
         table = self._catalog.get_table(node.table)
@@ -3403,6 +3413,7 @@ class Executor:
         table.rows_modified_since_analyze = 0
         # 统计窗口同样重置索引使用统计
         self._index_usage.pop(table.name.lower(), None)
+        self._index_writes.pop(table.name.lower(), None)
         return True
 
     def _create_table_as(
@@ -5025,6 +5036,7 @@ class Executor:
             table.rows_modified_since_analyze = 0
             # 索引使用统计同窗口清零：ANALYZE 之后重新数 idx_scan
             self._index_usage.pop(table.name.lower(), None)
+            self._index_writes.pop(table.name.lower(), None)
             table.column_stats = {}
             for index, column in enumerate(table.columns):
                 nulls = 0
@@ -6380,6 +6392,46 @@ class Executor:
                 ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
             ],
             tag=f"INDEX BENEFIT: {len(rows)} 个候选（净收益 > 0 建议建）",
+        )
+
+    def _show_index_write_cost(self, stmt: ShowIndexWriteCost) -> Result:
+        """``SHOW INDEX WRITE COST [FOR table]``：实测索引写放大账本。
+
+        Oracle Automatic Indexing（PVLDB 18(12)）式的索引生命周期记账：
+        ``idx_write`` 累计 INSERT/UPDATE 路径上的真实索引项维护次数，
+        与 ``idx_scan`` 读命中并列，直接看出"只写不读"的负收益索引。
+        ANALYZE 窗口与 ``idx_scan`` 同步清零。
+        """
+        tables = (
+            [self._catalog.get_table(stmt.table)]
+            if stmt.table
+            else sorted(self._catalog.list_tables(), key=lambda t: t.name.lower())
+        )
+        rows: list[tuple] = []
+        for table in tables:
+            scans = self._index_usage.get(table.name.lower(), {})
+            writes = self._index_writes.get(table.name.lower(), {})
+            for idx in table.indexes.values():
+                r = scans.get(idx.name.lower(), 0)
+                w = writes.get(idx.name.lower(), 0)
+                verdict = (
+                    "只写不读" if w > 0 and r == 0
+                    else "读写均衡" if w > 0 and r > 0
+                    else "只读" if r > 0
+                    else "窗口内未动"
+                )
+                rows.append((table.name, idx.name, r, w, verdict))
+        rows.sort(key=lambda row: (-row[3], row[0], row[1]))
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("index", TypeSpec(DataType.TEXT)),
+                ColumnMeta("idx_scan", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("idx_write", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"INDEX WRITE COST: {len(rows)} 个索引",
         )
 
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
@@ -8073,6 +8125,7 @@ class Executor:
                 # 让索引扫描把同一行返回两次。
                 if rid not in tree.lookup(txn, new_key):
                     tree.insert(txn, new_key, rid)
+                    self._note_index_write(table.name, idx.name)
             idx.root_page = tree.root_page
         self._track_deferred_fk_row(table, rid, txn)
         for child, child_rid, child_old, child_new in pending:
@@ -8337,6 +8390,7 @@ class Executor:
             # 键锁：唯一性判断依赖"物理索引项"，而并发的 DELETE 会立刻摘掉它。
             self._lock_key(table, idx, key, txn)
             tree.insert(txn, key, rid)
+            self._note_index_write(table.name, idx.name)
             idx.root_page = tree.root_page
         self._track_deferred_fk_row(table, rid, txn)
         returning_row = (
