@@ -6129,23 +6129,47 @@ class Executor:
 
         JSONL（每行 ``{"sql": ...}``）；落盘后清空日志——一个 workload
         一份文件，多次 CAPTURE 不追加（避免重复重放）。
+        ``HOLDOUT '<path>'`` 按语句文本 SHA-256 首字节的确定性 70/30 划分
+        训练/留出集（"Breaking It Down" 式 held-out 评估：TUNE 用训练集信号，
+        VERIFY/REPLAY 在未见语句上衡量泛化收益，防调优过拟合）。
         """
+        import hashlib
         import json
         from pathlib import Path as _Path
 
+        train: list[str] = []
+        test: list[str] = []
+        for sql in self._workload_log:
+            if stmt.holdout_path is None:
+                train.append(sql)
+            elif hashlib.sha256(sql.encode("utf-8")).digest()[0] % 10 < 7:
+                train.append(sql)
+            else:
+                test.append(sql)
         path = _Path(stmt.path)
         with path.open("w", encoding="utf-8") as fh:
-            for sql in self._workload_log:
+            for sql in train:
                 fh.write(json.dumps({"sql": sql}, ensure_ascii=False) + "\n")
-        count = len(self._workload_log)
+        count = len(train)
+        rows = [(stmt.path, count)]
+        tag = f"CAPTURE WORKLOAD: {count} 条语句已写入 {stmt.path}"
+        if stmt.holdout_path is not None:
+            with _Path(stmt.holdout_path).open("w", encoding="utf-8") as fh:
+                for sql in test:
+                    fh.write(json.dumps({"sql": sql}, ensure_ascii=False) + "\n")
+            rows.append((stmt.holdout_path, len(test)))
+            tag = (
+                f"CAPTURE WORKLOAD: {count + len(test)} 条，"
+                f"训练 {count} → {stmt.path}，留出 {len(test)} → {stmt.holdout_path}"
+            )
         self._workload_log = []
         return Result(
-            rows=[(stmt.path, count)],
+            rows=rows,
             columns=[
                 ColumnMeta("path", TypeSpec(DataType.TEXT)),
                 ColumnMeta("statements", TypeSpec(DataType.BIGINT)),
             ],
-            tag=f"CAPTURE WORKLOAD: {count} 条语句已写入 {stmt.path}",
+            tag=tag,
         )
 
     def _replay_workload(self, stmt: ReplayWorkload, txn: Transaction) -> Result:

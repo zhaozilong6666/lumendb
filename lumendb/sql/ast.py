@@ -1221,9 +1221,12 @@ class CaptureWorkload(Statement):
     用 workload capture/replay 做 A/B 对比）：执行期记录真实的查询/DML
     语句文本，``REPLAY WORKLOAD FROM`` 可以在调优前后重放同一批语句，量化
     TUNE/索引/聚集的真实收益。
+    ``HOLDOUT '<path>'`` 按语句文本哈希确定性划出留出集，供
+    ``TUNE INDEXES ... VERIFY`` 在不参与调优的未见语句上做 A/B 评估。
     """
 
     path: str
+    holdout_path: Optional[str] = None
 
 
 @dataclass

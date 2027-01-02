@@ -556,7 +556,12 @@ class Parser:
             if self._cur.kind != "string":
                 raise self._error("CAPTURE WORKLOAD TO 之后期望文件路径字符串")
             path = self._advance().value
-            return CaptureWorkload(path=path)
+            holdout_path = None
+            if self._match_word("HOLDOUT"):
+                if self._cur.kind != "string":
+                    raise self._error("HOLDOUT 之后期望留出集路径字符串")
+                holdout_path = self._advance().value
+            return CaptureWorkload(path=path, holdout_path=holdout_path)
         if kw == "REPLAY":
             self._advance()
             if not self._match_word("WORKLOAD"):
