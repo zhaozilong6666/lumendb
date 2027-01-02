@@ -6035,19 +6035,37 @@ class Executor:
     def _whatif_index_cost(
         self, queries: list[tuple[str, Query]], table: TableDef, columns: tuple[str, ...]
     ) -> float:
-        """绑定器 what-if 模拟：只在目录里短暂挂一个虚拟索引算代价，不建 B+ 树。
+        """绑定器 what-if 模拟单张表上的一个虚拟索引（不建 B+ 树）。"""
+        return self._whatif_indexes_cost(queries, {table.name.lower(): [columns]})
+
+    def _whatif_indexes_cost(
+        self,
+        queries: list[tuple[str, Query]],
+        specs: dict[str, list[tuple[str, ...]]],
+    ) -> float:
+        """绑定器 what-if 模拟：只在目录里短暂挂虚拟索引算代价，不建 B+ 树。
 
         绑定器只读 ``IndexDef.columns`` 识别索引访问路径，因此 ``root_page``
         留空即可；``finally`` 必定摘除，保证只读视图不留下目录副作用。
+        ``specs`` 允许同时模拟跨表多个候选，供贪心子集选择累乘边际收益。
         """
-        probe = "__whatif_index_probe__"
-        table.indexes[probe] = IndexDef(
-            name=probe, table=table.name, columns=columns
-        )
+        mounted: list[TableDef] = []
         try:
+            for tname, column_sets in specs.items():
+                if not column_sets:
+                    continue
+                table = self._catalog.get_table(tname)
+                for idx_no, columns in enumerate(column_sets):
+                    probe = f"__whatif_index_probe_{idx_no}__"
+                    table.indexes[probe] = IndexDef(
+                        name=probe, table=table.name, columns=columns
+                    )
+                mounted.append(table)
             return sum(self._workload_plan_cost(queries))
         finally:
-            table.indexes.pop(probe, None)
+            for table in mounted:
+                for key in [k for k in table.indexes if k.startswith("__whatif_index_probe_")]:
+                    table.indexes.pop(key, None)
 
     def _show_index_benefit(self, stmt: ShowIndexBenefit) -> Result:
         """``SHOW INDEX BENEFIT [FOR table] USING '<workload>'``：what-if 净收益。
@@ -6567,7 +6585,13 @@ class Executor:
             return self._tune_statistics(stmt, txn)
         return self._tune_indexes(stmt, txn)
 
-    def _tune_indexes(self, stmt: Tune, txn: Transaction) -> Result:
+    def _tune_indexes(
+        self,
+        stmt: Tune,
+        txn: Transaction,
+        *,
+        selected: Optional[set[tuple[str, tuple[str, ...]]]] = None,
+    ) -> Result:
         tables = []
         if stmt.table is not None:
             tables = [self._catalog.get_table(stmt.table)]
@@ -6595,6 +6619,10 @@ class Executor:
                 if warning:
                     # 写放大不可控：AutoIndexer 式代价门槛拦住，宁可先不动
                     skipped.append(f"{table.name}.{'+'.join(columns)}（churn 高）")
+                    continue
+                if selected is not None and (
+                    table.name.lower(), tuple(c.lower() for c in columns)
+                ) not in selected:
                     continue
                 name = f"ix_{table.name}_{'_'.join(columns)}"
                 self._create_index(
@@ -6636,6 +6664,56 @@ class Executor:
             ),
         )
 
+    def _greedy_index_candidates(
+        self,
+        queries: list[tuple[str, Query]],
+        tables: list[TableDef],
+        budget: int,
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Anytime/AutoIndexer 式贪心 what-if 子集选择。
+
+        每轮从剩余候选中挑边际估计代价下降最大的一个，至多 ``budget`` 个、
+        且只保留边际收益 > 0 的候选；多次模拟共享同一只读 workload，不建真实
+        B+ 树。这样避免"全量建议一把梭"造成的过度建索引。
+        """
+        pool: list[tuple[str, tuple[str, ...]]] = []
+        for table in tables:
+            base = table.stats_rows
+            if base < 0 or table.rows_modified_since_analyze >= max(50, int(base * 0.10)):
+                continue
+            for columns, score, _counts, _sql, warning in self._index_suggestion_entries(
+                table
+            ):
+                if score >= 3 and not warning:
+                    pool.append(
+                        (table.name.lower(), tuple(c.lower() for c in columns))
+                    )
+        chosen: list[tuple[str, tuple[str, ...]]] = []
+        remaining = list(pool)
+        specs: dict[str, list[tuple[str, ...]]] = {}
+        current = sum(self._workload_plan_cost(queries))
+        for _ in range(budget):
+            best: Optional[tuple[float, tuple[str, tuple[str, ...]]]] = None
+            for item in remaining:
+                tname, cols = item
+                trial = {k: list(v) for k, v in specs.items()}
+                trial.setdefault(tname, []).append(cols)
+                gain = current - self._whatif_indexes_cost(queries, trial)
+                if gain > 0 and (
+                    best is None
+                    or gain > best[0] + 1e-9
+                    or (abs(gain - best[0]) <= 1e-9 and item < best[1])
+                ):
+                    best = (gain, item)
+            if best is None:
+                break
+            chosen.append(best[1])
+            tname, cols = best[1]
+            specs.setdefault(tname, []).append(cols)
+            current -= best[0]
+            remaining.remove(best[1])
+        return chosen
+
     def _tune_indexes_verified(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE INDEXES ... VERIFY '<workload>'``：代价 A/B 门控与回滚。
 
@@ -6653,6 +6731,17 @@ class Executor:
         before_list = self._workload_plan_cost(queries)
         before_cost = sum(before_list)
 
+        selected = None
+        if stmt.budget is not None:
+            tables = (
+                [self._catalog.get_table(stmt.table)]
+                if stmt.table
+                else sorted(
+                    self._catalog.list_tables(), key=lambda t: t.name.lower()
+                )
+            )
+            selected = set(self._greedy_index_candidates(queries, tables, stmt.budget))
+
         # 只快照非约束索引：TUNE INDEXES 不碰 PRIMARY/UNIQUE 约束索引
         snapshot = {
             table.name.lower(): {
@@ -6662,13 +6751,19 @@ class Executor:
             }
             for table in self._catalog.list_tables()
         }
-        result = self._tune_indexes(stmt, txn)
+        workload_snapshot = (deepcopy(self._workload), deepcopy(self._workload_pairs))
+        result = self._tune_indexes(stmt, txn, selected=selected)
         after_list = self._workload_plan_cost(queries)
         after_cost = sum(after_list)
         regressed = before_cost > 0 and after_cost > before_cost * 1.05
         rows = list(result.rows)
         rolled_back: list[str] = []
         if regressed:
+            # 回滚时把被消费的 workload 信号一并还原，避免后续 TUNE 误以为已处理
+            self._workload, self._workload_pairs = (
+                deepcopy(workload_snapshot[0]),
+                deepcopy(workload_snapshot[1]),
+            )
             for table in self._catalog.list_tables():
                 key = table.name.lower()
                 old = snapshot.get(key, {})

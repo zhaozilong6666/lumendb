@@ -1289,6 +1289,9 @@ class Tune(Statement):
     #: 只读 workload 的规划代价 A/B 门控；代价退化时回滚本次索引变更。
     verify_path: Optional[str] = None
     report_path: Optional[str] = None
+    #: ``BUDGET n``：what-if 贪心选择至多 n 个边际净收益最高的候选索引
+    #: （Anytime/AutoIndexer 式），只把选中的子集落地，再走同一 A/B 门控。
+    budget: Optional[int] = None
     #: ``TUNE STATISTICS [FOR t] INVALIDATE FEEDBACK``：重采统计后清空
     #: 该表的 Bespoke-Card EMA 反馈（数据分布大变时旧观测不再可信）。
     invalidate_feedback: bool = False

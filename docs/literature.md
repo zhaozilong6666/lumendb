@@ -94,7 +94,7 @@
 
 ### 9. Workload what-if 索引净收益（已落地）
 - 依据：AutoIndexer（arXiv:2507.23084）与 Anytime/AutoAdmin 系索引选择把候选索引的读收益与写放大放在同一代价尺度上比较；"Breaking It Down"（PVLDB 17(12):2405-）要求对同一 workload 做 A/B 评估；UTune（arXiv:2601.18199）强调统计不确定时不自动调优。
-- LumenDB 映射：`SHOW INDEX BENEFIT [FOR table] USING '<workload>'` 不建真实 B+ 树，用绑定器 what-if 模拟虚拟索引在只读 workload 上的估计代价下降 `read_gain = before − after`，扣掉 `churn × 列数 × INDEX_WRITE_UNIT_COST`（与 `CostEstimate.total` 同量纲）得 `net_benefit`，只推荐净收益为正的候选；oracle `tests/unit/test_index_benefit_oracle.py`（高收益保留、留出集负收益、churn 只影响写惩罚、DML 拒绝、未 ANALYZE 跳过）。
+- LumenDB 映射：`SHOW INDEX BENEFIT [FOR table] USING '<workload>'` 不建真实 B+ 树，用绑定器 what-if 模拟虚拟索引在只读 workload 上的估计代价下降 `read_gain = before − after`，扣掉 `churn × 列数 × INDEX_WRITE_UNIT_COST`（与 `CostEstimate.total` 同量纲）得 `net_benefit`，只推荐净收益为正的候选；`TUNE INDEXES ... VERIFY '<workload>' BUDGET n` 按边际代价下降贪心选至多 n 个候选再走 A/B 门控，回滚时同步还原 workload 信号；oracle `tests/unit/test_index_benefit_oracle.py`（高收益保留、留出集负收益、churn 只影响写惩罚、DML 拒绝、未 ANALYZE 跳过）与 `tests/unit/test_tune_verify_budget_oracle.py`（BUDGET 1/2 边际选择、回滚信号还原、非正预算拒绝）。
 
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 

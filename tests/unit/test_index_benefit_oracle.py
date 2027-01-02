@@ -61,7 +61,10 @@ def test_benefit_recommends_high_gain_candidate_readonly(tmp_path):
         assert float(row[5]) > 0
         assert float(row[7]) > 0 and row[8] == "建议建"
         # 虚拟 what-if 索引没有残留在目录里，重复查询结果一致
-        assert "__whatif_index_probe__" not in db.catalog.get_table("t").indexes
+        assert not any(
+            k.startswith("__whatif_index_probe_")
+            for k in db.catalog.get_table("t").indexes
+        )
         assert db.execute_one(f"SHOW INDEX BENEFIT FOR t USING '{wl}'").rows == res.rows
     finally:
         db.close()

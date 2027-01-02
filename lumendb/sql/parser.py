@@ -721,20 +721,29 @@ class Parser:
                 invalidate_feedback = True
             verify_path = None
             report_path = None
+            budget = None
             if self._match_word("VERIFY"):
                 if self._cur.kind != "string":
                     raise self._error("VERIFY 之后期望 workload 文件路径字符串")
                 verify_path = self._advance().value
-                if self._match_word("REPORT"):
-                    if self._cur.kind != "string":
-                        raise self._error("REPORT 之后期望报告路径字符串")
-                    report_path = self._advance().value
+                while True:
+                    if self._match_word("REPORT") is not None:
+                        if self._cur.kind != "string":
+                            raise self._error("REPORT 之后期望报告路径字符串")
+                        report_path = self._advance().value
+                    elif self._match_word("BUDGET") is not None:
+                        budget = self._expect_int()
+                        if budget < 1:
+                            raise self._error("BUDGET 必须为正整数")
+                    else:
+                        break
             return Tune(
                 kind=kind,
                 table=table,
                 verify_path=verify_path,
                 report_path=report_path,
                 invalidate_feedback=invalidate_feedback,
+                budget=budget,
             )
         if kw == "TRUNCATE":
             self._advance()
