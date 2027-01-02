@@ -16,13 +16,15 @@ SHOW COLUMN PAIR STATISTICS                -- 列对相关因子可观测
 | 指标 | 调优前 | 调优后 | 说明 |
 | --- | --- | --- | --- |
 | 训练/留出划分 | — | 27 / 13 | `CAPTURE ... HOLDOUT`，不重不漏 |
-| 绑定估计总代价 | 265720.0 | 16148.0 | `TUNE INDEXES VERIFY` 确定性门控，保留 2 个索引（≈16.5×） |
-| 单条估计代价 | 20440.0 | 1242.2 | `REPORT cost.jsonl` 逐条可核 |
-| 实测逐条耗时合计 | 1383.9 ms | 1445.0 ms | `REPLAY ... BASELINE`；改善 0 / 回归 1 |
+| 绑定估计总代价 | 260028.6 | 108.6 | `TUNE INDEXES VERIFY` 确定性门控，保留 2 个索引 |
+| 单条估计代价 | 20002.2 | 8.4 | `REPORT cost.jsonl` 逐条可核 |
+| 实测逐条耗时合计 | 1251.5 ms | 1214.8 ms | `REPLAY ... BASELINE`；改善 0 / 回归 0 |
 
-**为什么估计代价降 16.5×、墙钟却基本持平？** 这张表同时带页级 zone map 与
-q-gram 指纹剪枝：裸表 `SeqScan` 已能 `pages_pruned=5`，单条点查 `actual time≈0.11 ms`，
+**为什么估计代价大幅下降、墙钟却基本持平？** 这张表同时带页级 zone map 与
+q-gram 指纹剪枝：裸表 `SeqScan` 已能 `pages_pruned=5`，单条点查 `actual time≈0.10 ms`，
 建索引后 `IndexScan` 为 `0.00 ms`——两者差在微秒级，被 Python 调度与采样噪声淹没。
+同时，解耦 `MIN_PREDICATE_SELECTIVITY` 后冷启动高 NDV 点查估计从 200 行
+收敛到 1 行，估计代价的数字本身比此前更贴近实际。
 结论是两层评估互补：
 
 - **确定性代价门控（VERIFY）**适合做建/删索引的准入与回滚判据：不受机器噪声影响，
