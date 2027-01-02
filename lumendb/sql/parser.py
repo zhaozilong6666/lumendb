@@ -87,6 +87,7 @@ from .ast import (
     ShowColumnPairStatistics,
     ShowQueryFeedback,
     ShowTuningHistory,
+    ShowIndexBenefit,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -513,8 +514,19 @@ class Parser:
                     catalog_time=timestamp,
                 )
             if self._match_word("INDEX"):
+                if self._match_word("BENEFIT"):
+                    table = None
+                    if self._match_kw("FOR") or self._match_word("FOR"):
+                        table = self._parse_ident("表名")
+                    if not self._match_word("USING"):
+                        raise self._error("SHOW INDEX BENEFIT 之后期望 USING")
+                    if self._cur.kind != "string":
+                        raise self._error("USING 之后期望 workload 文件路径字符串")
+                    return ShowIndexBenefit(
+                        table=table, workload_path=self._advance().value
+                    )
                 if not self._match_word("SUGGESTIONS"):
-                    raise self._error("SHOW INDEX 之后期望 SUGGESTIONS")
+                    raise self._error("SHOW INDEX 之后期望 SUGGESTIONS 或 BENEFIT")
                 table = None
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
@@ -543,7 +555,7 @@ class Parser:
             raise self._error(
                 "SHOW 之后期望 TABLES、VIEWS、COLUMNS、STATISTICS、STORAGE、"
                 "CATALOG VERSIONS、INDEX SUGGESTIONS、CLUSTER SUGGESTIONS、"
-                "UNUSED INDEXES 或 PLAN REGRESSIONS"
+                "INDEX BENEFIT、UNUSED INDEXES 或 PLAN REGRESSIONS"
             )
         if kw == "CHECKPOINT":
             self._advance()

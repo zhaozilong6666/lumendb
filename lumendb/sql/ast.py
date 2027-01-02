@@ -1188,6 +1188,20 @@ class ShowTuningHistory(Statement):
 
 
 @dataclass
+class ShowIndexBenefit(Statement):
+    """``SHOW INDEX BENEFIT [FOR table] USING '<workload>'``：what-if 索引收益。
+
+    AutoIndexer / Anytime 式代价感知索引选择：对 ``SHOW INDEX SUGGESTIONS``
+    的候选索引逐个做绑定器 what-if 模拟（不建真实 B+ 树），量出同一只读
+    workload 上的估计代价下降，再扣掉 ``churn × 列数 × 写放大单位代价``，
+    给出净收益与是否值得建立。只读、不改目录。
+    """
+
+    table: Optional[str] = None
+    workload_path: str = ""
+
+
+@dataclass
 class ShowIndexSuggestion(Statement):
     """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
 

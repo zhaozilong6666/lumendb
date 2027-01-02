@@ -625,9 +625,16 @@ SHOW QUERY FEEDBACK [FOR table];
                          -- EXPLAIN ANALYZE 写入，ANALYZE 保留，
                          -- TRUNCATE/CLUSTER 等表大改清空
 SHOW TUNING HISTORY;
-                         -- 代价门控调优决策的只读审计日志（有界 100 条）：
-                         -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、
-                         -- 保留/回滚结论与具体建/删/回滚项
+                          -- 代价门控调优决策的只读审计日志（有界 100 条）：
+                          -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、
+                          -- 保留/回滚结论与具体建/删/回滚项
+SHOW INDEX BENEFIT [FOR table] USING '<workload>';
+                          -- what-if 索引净收益评估（AutoIndexer/Anytime 式）：
+                          -- 对候选索引逐个在绑定器里模拟虚拟索引（不建 B+ 树）
+                          -- 计算同一只读 workload 的估计代价下降 read_gain，
+                          -- 扣掉 churn × 列数 × INDEX_WRITE_UNIT_COST 写惩罚；
+                          -- 输出 before_cost/after_cost/read_gain/write_penalty/
+                          -- net_benefit/verdict，净收益 > 0 才建议建；只读
 SHOW INDEX SUGGESTIONS [FOR table];
                          -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数

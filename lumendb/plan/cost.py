@@ -35,6 +35,10 @@ OTHER_SELECTIVITY = 0.5
 #: 索引回堆在大表上的随机 IO 惩罚上限（相对顺序读的倍数）；小表按表规模
 #: 缩放。命中行数占大比例时索引会输给全表扫描，这时优化器应当选顺序扫描。
 INDEX_FETCH_FACTOR = 4.0
+#: 索引维护写放大的单列单位代价（与 ``scan_estimate`` 的索引扫描 CPU 系数
+#: 一致）：给定 ``churn`` 行修改与 ``k`` 列索引键，what-if 索引收益估算按
+#: ``churn × k × INDEX_WRITE_UNIT_COST`` 扣减写放大，与 plan.total 同量纲。
+INDEX_WRITE_UNIT_COST = 0.2
 
 
 @dataclass(frozen=True)

@@ -92,6 +92,10 @@
 - Huang, X., Xiang, X., Hu, Z., Pan, Z., Weng, S., Zhang, R., Yang, C., Zhou, X., Xu, Q., Yang, C. (2026). *Metis: Workload-Aware Multi-Dimensional Histograms for Cardinality Estimation*. PVLDB 20(2):122–135. doi:10.14778/3849423.3849428；参照实现 `github.com/DBHammer/Metis`。核心：从训练 workload 选高频列组合建多维统计，在可部署成本下估计未见谓词。
 - LumenDB 映射：全量 `ANALYZE` 从 `CAPTURE/执行期` 的 `eq_hints` 列对共现信号取有界 top-4 列对，记录精确联合 NDV（`TableDef.pair_ndv`，随目录落盘）；`_pair_equality_correction` 对同表两列等值合取乘相关因子 `ndv_a·ndv_b / ndv(a,b)`（夹在 `[1, min(ndv_a, ndv_b)]`）。函数依赖 `a = b` 时 `rows≈` 从低估 10 修正为真实 20（1000 行 / 50 值）；独立列对 `ndv(a,b)=ndv_a·ndv_b` 相关因子为 1，保持独立假设。抽样 ANALYZE 留空不二维外推；`SHOW COLUMN PAIR STATISTICS` 把 `pair_ndv` 与相关因子暴露为只读目录视图。页级 zone map 反哺冷启动基数估算（只减不增的选择率收紧 + 谓词下限与连接兜底解耦），oracle：`tests/unit/test_zone_cardinality_oracle.py`、`tests/unit/test_metis_pair_statistics_oracle.py`（含独立列负向对照、有界性、落盘重开、跨表/OR 不误用）与 `tests/unit/test_pair_statistics_view_oracle.py`。
 
+### 9. Workload what-if 索引净收益（已落地）
+- 依据：AutoIndexer（arXiv:2507.23084）与 Anytime/AutoAdmin 系索引选择把候选索引的读收益与写放大放在同一代价尺度上比较；"Breaking It Down"（PVLDB 17(12):2405-）要求对同一 workload 做 A/B 评估；UTune（arXiv:2601.18199）强调统计不确定时不自动调优。
+- LumenDB 映射：`SHOW INDEX BENEFIT [FOR table] USING '<workload>'` 不建真实 B+ 树，用绑定器 what-if 模拟虚拟索引在只读 workload 上的估计代价下降 `read_gain = before − after`，扣掉 `churn × 列数 × INDEX_WRITE_UNIT_COST`（与 `CostEstimate.total` 同量纲）得 `net_benefit`，只推荐净收益为正的候选；oracle `tests/unit/test_index_benefit_oracle.py`（高收益保留、留出集负收益、churn 只影响写惩罚、DML 拒绝、未 ANALYZE 跳过）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

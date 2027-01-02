@@ -101,6 +101,7 @@ from ..sql.ast import (
     ShowColumnPairStatistics,
     ShowQueryFeedback,
     ShowTuningHistory,
+    ShowIndexBenefit,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -120,6 +121,7 @@ from ..sql.ast import (
     render_expr,
 )
 from ..storage.btree import BPlusTree, KeyCodec
+from ..plan.cost import INDEX_WRITE_UNIT_COST
 from ..storage.bufferpool import BufferPoolManager
 from ..storage.heap import HeapFile, VACUUM_ONLINE_MAX_VERSIONS
 from ..storage.history import HistoryWindow
@@ -550,6 +552,8 @@ class Executor:
                 return self._show_query_feedback(stmt)
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
+            if isinstance(stmt, ShowIndexBenefit):
+                return self._show_index_benefit(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
@@ -6026,6 +6030,84 @@ class Executor:
                 ColumnMeta("rolled_back", TypeSpec(DataType.TEXT)),
             ],
             tag=f"TUNING HISTORY: {len(rows)} 条决策",
+        )
+
+    def _whatif_index_cost(
+        self, queries: list[tuple[str, Query]], table: TableDef, columns: tuple[str, ...]
+    ) -> float:
+        """绑定器 what-if 模拟：只在目录里短暂挂一个虚拟索引算代价，不建 B+ 树。
+
+        绑定器只读 ``IndexDef.columns`` 识别索引访问路径，因此 ``root_page``
+        留空即可；``finally`` 必定摘除，保证只读视图不留下目录副作用。
+        """
+        probe = "__whatif_index_probe__"
+        table.indexes[probe] = IndexDef(
+            name=probe, table=table.name, columns=columns
+        )
+        try:
+            return sum(self._workload_plan_cost(queries))
+        finally:
+            table.indexes.pop(probe, None)
+
+    def _show_index_benefit(self, stmt: ShowIndexBenefit) -> Result:
+        """``SHOW INDEX BENEFIT [FOR table] USING '<workload>'``：what-if 净收益。
+
+        AutoIndexer / Anytime 式代价感知索引选择：单纯按谓词频次打分会误建
+        读收益很小、写放大很大的索引。这里对候选索引逐个 what-if 模拟同一
+        只读 workload 的估计总代价，读收益 ``before − after`` 再扣掉
+        ``churn × 列数 × INDEX_WRITE_UNIT_COST``（与 CostEstimate.total 同量纲），
+        净收益 > 0 才值得建。统计未采集的表按 UTune 不确定性门槛跳过。
+        """
+        queries = self._load_readonly_workload(stmt.workload_path)
+        baseline = sum(self._workload_plan_cost(queries))
+        tables = (
+            [self._catalog.get_table(stmt.table)]
+            if stmt.table
+            else sorted(self._catalog.list_tables(), key=lambda t: t.name.lower())
+        )
+        rows: list[tuple] = []
+        for table in tables:
+            if table.stats_rows < 0:
+                continue
+            churn = max(0, table.rows_modified_since_analyze)
+            for columns, score, _counts, _sql, warning in self._index_suggestion_entries(
+                table
+            ):
+                if score < 3 or warning:
+                    continue
+                key = tuple(c.lower() for c in columns)
+                after = self._whatif_index_cost(queries, table, key)
+                read_gain = baseline - after
+                write_penalty = churn * len(key) * INDEX_WRITE_UNIT_COST
+                net = read_gain - write_penalty
+                rows.append(
+                    (
+                        table.name,
+                        "+".join(columns),
+                        score,
+                        f"{baseline:.2f}",
+                        f"{after:.2f}",
+                        f"{read_gain:.2f}",
+                        f"{write_penalty:.2f}",
+                        f"{net:.2f}",
+                        "建议建" if net > 0 else "不建议",
+                    )
+                )
+        rows.sort(key=lambda r: (-float(r[7]), r[0], r[1]))
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("columns", TypeSpec(DataType.TEXT)),
+                ColumnMeta("score", TypeSpec(DataType.INT)),
+                ColumnMeta("before_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("after_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("read_gain", TypeSpec(DataType.TEXT)),
+                ColumnMeta("write_penalty", TypeSpec(DataType.TEXT)),
+                ColumnMeta("net_benefit", TypeSpec(DataType.TEXT)),
+                ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"INDEX BENEFIT: {len(rows)} 个候选（净收益 > 0 建议建）",
         )
 
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
