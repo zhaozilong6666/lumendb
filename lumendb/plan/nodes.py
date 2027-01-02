@@ -611,6 +611,23 @@ class Sort(PlanNode):
 
 
 @dataclass
+class IncrementalSort(Sort):
+    """前缀已由索引/分组保证有序，只需在每个前缀分组内排序（Join&Sort DP）。
+
+    ``presorted_keys`` 是 ``keys`` 前几列已由子节点 ``delivered_ordering``
+    保证的升序前缀；执行器按前缀分组、逐组稳定排序，避免全表重排。
+    """
+
+    presorted_keys: int = 0
+
+    def describe(self) -> str:
+        return (
+            f"IncrementalSort (presorted={self.presorted_keys}, "
+            f"{len(self.keys)} keys) [order={self.presorted_keys}]"
+        )
+
+
+@dataclass
 class Window(PlanNode):
     """窗口函数求值节点。
 
@@ -734,6 +751,7 @@ __all__ = [
     "Aggregate",
     "Project",
     "Sort",
+    "IncrementalSort",
     "Limit",
     "Distinct",
 ]

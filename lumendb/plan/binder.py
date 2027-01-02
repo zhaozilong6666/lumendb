@@ -137,6 +137,7 @@ from .nodes import (
     IndexInLookup,
     IndexLookup,
     IndexRange,
+    IncrementalSort,
     Join,
     Limit,
     LateralJoin,
@@ -153,6 +154,7 @@ from .nodes import (
     WindowPass,
     UnnestSource,
 )
+from .nodes import match_ordering
 from .nodes import Values
 from .csvsource import load_csv
 
@@ -3141,6 +3143,7 @@ class Binder:
         # 堆分支：索引节点知道自己的键序方向，Aggregate 知道组序来自子节点
         # 行序，Project/Distinct/Filter/Window 知道它们只做逐行映射。
         ordered_prefix = 0
+        wanted = ()
         if select.distinct_on:
             ordered_prefix = len(sort_keys)
         elif sort_keys and all(c is not None for c in order_src_cols):
@@ -3153,14 +3156,32 @@ class Binder:
             ordered_prefix = node.request_ordering(wanted)
 
         if sort_keys and ordered_prefix < len(sort_keys):
-            node = Sort(
-                child=node,
-                keys=sort_keys,
-                columns=node.columns,
-                estimated=sort_estimate(
-                    self._node_estimate(node), keys=len(sort_keys)
-                ),
+            # Join&Sort DP 式增量排序：子节点已保证 ORDER BY 的升序前缀时，
+            # 只对每个前缀分组内部排序，不必对全量结果重排。
+            inc_prefix = (
+                match_ordering(node.delivered_ordering(), wanted)
+                if wanted
+                else 0
             )
+            if 0 < inc_prefix < len(sort_keys):
+                node = IncrementalSort(
+                    child=node,
+                    keys=sort_keys,
+                    columns=node.columns,
+                    estimated=sort_estimate(
+                        self._node_estimate(node), keys=len(sort_keys) - inc_prefix
+                    ),
+                    presorted_keys=inc_prefix,
+                )
+            else:
+                node = Sort(
+                    child=node,
+                    keys=sort_keys,
+                    columns=node.columns,
+                    estimated=sort_estimate(
+                        self._node_estimate(node), keys=len(sort_keys)
+                    ),
+                )
 
         limit_value = self._limit_value(select.limit, "LIMIT")
         offset_value = self._limit_value(select.offset, "OFFSET")

@@ -190,6 +190,7 @@ from ..plan.nodes import (
     IndexInLookup,
     IndexLookup,
     IndexRange,
+    IncrementalSort,
     Join,
     Limit,
     LateralJoin,
@@ -2254,6 +2255,61 @@ class Executor:
     def _sort(self, node: Sort, txn: Transaction) -> Iterator[tuple]:
         assert node.child is not None
         rows = list(self._execute(node.child, txn))
+
+        # 增量排序：前缀分组已有序时只在组内做稳定排序。先验证前缀确实单调
+        # （NULL 序可能与索引序不一致），不成立就退回全量排序保证结果正确。
+        if (
+            isinstance(node, IncrementalSort)
+            and node.top_n == 0
+            and 0 < node.presorted_keys < len(node.keys)
+        ):
+            prefix = node.keys[: node.presorted_keys]
+
+            def pkey(r: tuple) -> tuple:
+                return tuple(
+                    _sort_key(fn(EvalContext(r)), d, nf) for fn, d, nf in prefix
+                )
+
+            def pcmp(a: tuple, b: tuple) -> int:
+                for ka, kb in zip(a, b):
+                    if ka[0] != kb[0]:
+                        return -1 if ka[0] < kb[0] else 1
+                    if ka[1] is None or kb[1] is None:
+                        if ka[1] is None and kb[1] is None:
+                            continue
+                        return -1 if ka[1] is None else 1
+                    if ka[1] < kb[1]:
+                        return -1
+                    if ka[1] > kb[1]:
+                        return 1
+                return 0
+
+            prev = None
+            monotonic = True
+            for r in rows:
+                k = pkey(r)
+                if prev is not None and pcmp(k, prev) < 0:
+                    monotonic = False
+                    break
+                prev = k
+            if monotonic:
+                start = 0
+                while start < len(rows):
+                    group_key = pkey(rows[start])
+                    end = start + 1
+                    while end < len(rows) and pcmp(pkey(rows[end]), group_key) == 0:
+                        end += 1
+                    group = rows[start:end]
+                    for fn, descending, nulls_first in reversed(node.keys):
+                        group.sort(
+                            key=lambda r, f=fn, d=descending, n=nulls_first: _sort_key(
+                                f(EvalContext(r)), d, n
+                            ),
+                            reverse=descending,
+                        )
+                    yield from group
+                    start = end
+                return
 
         # LIMIT 下推：只需前 top_n 行时用大小为 top_n 的堆，避免全量排序。
         # 比较器逐列模拟原来的稳定排序语义（含 descending / nulls_first），

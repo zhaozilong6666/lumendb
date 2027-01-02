@@ -170,6 +170,10 @@
 - 依据：Metis（PVLDB 20(2):122-135, 2026）与 Saving Private Hash Join（PVLDB 18(8):2748-2760, 2025）——大 build 侧超内存时按连接键哈希分区落盘，按分区流式匹配，避免 OOM 与溢出抖动。
 - LumenDB 映射：`Executor._hash_spill_threshold` 默认 50000 行，`_GraceHashSpill` 以 16 个长度前缀 pickle 分区文件保存 build/probe 双侧；`_grace_hash_join` 覆盖 build-right（`INNER`/`LEFT`）与 build-left（`INNER`）及复合键、NULL 键语义，EXPLAIN ANALYZE 输出 `Spill: Grace hash join 分区=16`；oracle `tests/unit/test_grace_hash_join_spill_oracle.py`（内存路径与落盘路径逐行等价 + 报告行）。
 
+### 28. 增量排序（已落地）
+- 依据：Join&Sort DP / PostgreSQL Incremental Sort（VLDB J 34(3), 2025；PostgreSQL 13）——输入已按 ORDER BY 前缀有序时，仅在每个前缀分组内排序剩余键，代价从 O(N log N) 降到 O(N log(N/G))。
+- LumenDB 映射：新增 `IncrementalSort(Sort)` 计划节点，绑定器在 `ordered_prefix < len(sort_keys)` 时取 `match_ordering(node.delivered_ordering(), wanted)` 作为 `presorted_keys`；执行器先验证前缀单调（NULL 序不一致时回退全排序），再按前缀分段逐组稳定排序；方向不匹配仍走普通 `Sort`；oracle `tests/unit/test_incremental_sort_oracle.py`（presorted=2/1、结果等价全排序、方向不匹配回退）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
