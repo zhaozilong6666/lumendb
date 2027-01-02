@@ -146,6 +146,10 @@
 - 依据：AutoAdmin/DB2 自动索引设计的列序与索引合并/支配原则——等值前缀 + 范围/后缀列构成的复合索引覆盖其前缀单列索引的读收益，冗余前缀只增写放大。
 - LumenDB 映射：`BPlusTree._child_index` / `_leaf_bisect` / `scan_range` 支持短前缀边界，`_try_index_lookup` 在缺单列索引时以 `(value,)` 短边界 + `prefix_equal` 走 `IndexRange` 命中复合索引最左前缀；`_greedy_index_candidates` 每轮剪掉已被选中复合索引覆盖的前缀候选并在 notice 报告；oracle `tests/unit/test_index_dominance_pruning_oracle.py`（前缀剪枝与 notice、前缀查询复用复合索引且结果等价、非前缀候选不剪枝）。
 
+### 22. 最左前缀谓词族与短键路由（已落地）
+- 依据：B+ 树复合索引最左前缀原则（AutoAdmin/DB2 索引列序），把单列等值、IN 列表、范围、LIKE 前缀统一映射到复合索引首列，避免为同一前缀重复建单列索引。
+- LumenDB 映射：`Binder._index_for_leftmost` 按 schema 位置还原表列别名并回退首列匹配的复合索引，接入 `_try_index_lookup`/`_try_index_in`/`_try_index_range`/`_try_index_like`；`BPlusTree._child_index` 对短键改用 `bisect_left` 截前缀分隔符（修复首段同前缀行被跳过），执行器 `_index_in_lookup` 以短键 `scan_range` + 前缀复核、`_index_range` 按边界长度复核；oracle `tests/unit/test_leftmost_prefix_predicates_oracle.py`（IN/范围/LIKE 前缀 + 列别名，逐行比对无索引基线并核验计划走复合索引）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

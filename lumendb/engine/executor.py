@@ -1235,9 +1235,20 @@ class Executor:
             if node.order_by_prefix
             else node.keys
         )
+        prefix_width = len(index.columns) if index is not None else 1
         for key in probe_keys:
             key_list = list(key)
-            for rid in tree.lookup(txn, key_list):
+            if len(key_list) < prefix_width:
+                # 复合索引的最左前缀 IN 探测：短键先走前缀范围定位
+                candidates = (
+                    rid
+                    for _, rid in tree.scan_range(
+                        prefix_width, low=tuple(key_list), high=tuple(key_list)
+                    )
+                )
+            else:
+                candidates = tree.lookup(txn, key_list)
+            for rid in candidates:
                 if rid in seen:
                     continue
                 if entries is None:
@@ -1252,7 +1263,11 @@ class Executor:
                     )
                 if values is None:
                     continue
-                if self._key_for(table, index, values) != key_list:
+                actual_key = self._key_for(table, index, values)
+                if (
+                    actual_key is None
+                    or tuple(actual_key[: len(key_list)]) != tuple(key_list)
+                ):
                     continue
                 seen.add(rid)
                 yield tuple(values)
@@ -1302,7 +1317,8 @@ class Executor:
             if values is None:
                 continue
             row_key = self._key_for(table, index, values)
-            if row_key is None or tuple(row_key) != tuple(key[:prefix]):
+            bound = tuple(key[:prefix])
+            if row_key is None or tuple(row_key[: len(bound)]) != bound:
                 continue  # 陈旧索引项：这一行的目标键已不在该范围内
             if (
                 node.prefix_equal

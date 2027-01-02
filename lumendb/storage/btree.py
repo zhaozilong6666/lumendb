@@ -726,8 +726,11 @@ class BPlusTree:
 
     def _child_index(self, keys: list, key: tuple) -> int:
         width = len(key)
-        if keys and len(keys[0]) > width:
-            return bisect.bisect_right([k[:width] for k in keys], key)
+        if keys and width < len(keys[0]):
+            # 短前缀定位：内部键是左孩子的最大键，找第一个「上界前缀 ≥ key」
+            # 的孩子；不能用 bisect_right，否则分隔符前缀与 key 相等时会跳过
+            # 左半所有同前缀键（如 (k,v) 索引上查 (7,) 漏掉 v 较小的行）。
+            return bisect.bisect_left([k[:width] for k in keys], key)
         return bisect.bisect_right(keys, key)
 
     def _descend(self, key: tuple) -> Page:

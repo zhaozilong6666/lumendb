@@ -3590,6 +3590,30 @@ class Binder:
             return None, []
         return ref, values
 
+    @staticmethod
+    def _index_for_leftmost(table, schema: Schema, ref: ColumnRef):
+        """为 IN / 范围 / LIKE 前缀选择单列索引或复合索引的最左前缀。"""
+        try:
+            idx = schema.resolve(ref.table, ref.name)
+            col_name = schema.columns[idx].name.lower()
+            # 表列别名（AS x(code, ...)）下 SchemaColumn.name 是别名，
+            # 位置不变：按序号回到基表列名，避免拿别名去查 catalog。
+            if col_name not in table.column_names:
+                col_name = table.column_names[idx].lower()
+        except (BinderError, KeyError):
+            return None, ""
+        index = table.index_for_columns((col_name,))
+        if index is None:
+            index = next(
+                (
+                    idx
+                    for idx in table.indexes.values()
+                    if len(idx.columns) > 1 and idx.columns[0].lower() == col_name
+                ),
+                None,
+            )
+        return index, col_name
+
     def _try_index_in(
         self, where, schema: Schema, scan: PlanNode
     ) -> Optional[PlanNode]:
@@ -3625,10 +3649,10 @@ class Binder:
             return None
 
         table = self.catalog.get_table(scan.table)
-        index = table.index_for_columns((ref.name.lower(),))
-        if index is None or len(index.columns) != 1:
+        index, col_name = self._index_for_leftmost(table, schema, ref)
+        if index is None:
             return None
-        column = table.column(ref.name.lower())
+        column = table.column(col_name)
         if not all(_literal_type_matches_column(column.type, v) for v in raw_values):
             return None
         try:
@@ -3708,7 +3732,10 @@ class Binder:
         table = self.catalog.get_table(scan.table)
         try:
             # 列别名（如 SELECT x AS code FROM users x WHERE code=1）需还原基表列名
-            col_name = schema.columns[schema.resolve(left.table, left.name)].name.lower()
+            idx = schema.resolve(left.table, left.name)
+            col_name = schema.columns[idx].name.lower()
+            if col_name not in table.column_names:
+                col_name = table.column_names[idx].lower()
             column = table.column(col_name)
         except (BinderError, KeyError):
             return None
@@ -3921,10 +3948,10 @@ class Binder:
         table = self.catalog.get_table(scan.table)
         if not table.indexes:
             return None
-        index = table.index_for_columns((column_ref.name.lower(),))
-        if index is None or len(index.columns) != 1:
+        index, col_name = self._index_for_leftmost(table, schema, column_ref)
+        if index is None:
             return None
-        column = table.column(column_ref.name.lower())
+        column = table.column(col_name)
         try:
             low_key = (column.type.coerce(low),) if low is not None else None
             high_key = (column.type.coerce(high),) if high is not None else None
@@ -4020,10 +4047,10 @@ class Binder:
         table = self.catalog.get_table(scan.table)
         if not table.indexes:
             return None
-        index = table.index_for_columns((where.operand.name.lower(),))
-        if index is None or len(index.columns) != 1:
+        index, col_name = self._index_for_leftmost(table, schema, where.operand)
+        if index is None:
             return None
-        column = table.column(where.operand.name.lower())
+        column = table.column(col_name)
         if not column.type.is_string:
             return None
         try:
