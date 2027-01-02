@@ -675,13 +675,15 @@ SHOW PLAN REGRESSIONS [FOR table];
                          -- 索引被删都以"同一查询变慢"暴露；每条回归附诊断
                          -- （统计过期/未采集 → 建议 ANALYZE；其它 → 复查索引/
                          -- 聚集建议）；只读
-CAPTURE WORKLOAD TO '<path>' [HOLDOUT '<test_path>'];
+CAPTURE WORKLOAD TO '<path>' [HOLDOUT '<test_path>' [BY TEMPLATE]];
                          -- workload capture（索引顾问 A/B 评估方法论，VLDB 2024
                          -- advisor benchmark 范式）：执行期记录真实查询/DML
                          -- 语句文本（有界 1000 条，SHOW/EXPLAIN/事务控制噪声
                          -- 不进），落盘成 JSONL 后清空日志；HOLDOUT 按语句
-                         -- 文本 SHA-256 确定性 70/30 划出训练/留出集，
-                         -- 留出集可用于 TUNE VERIFY / REPLAY 的未见语句评估
+                          -- 文本 SHA-256 确定性 70/30 划出训练/留出集，
+                          -- 留出集可用于 TUNE VERIFY / REPLAY 的未见语句评估；
+                          -- BY TEMPLATE 按字面量归一化的 SQL 模板哈希划分，
+                          -- 同形状不同字面量不会跨集泄漏，评估未见查询形状
 REPLAY WORKLOAD FROM '<path>' [REPORT '<out>'] [BASELINE '<baseline>'];
                          -- 重放 workload 文件：逐条执行、每条计时，失败不
                          -- 中断（状态列报 ok/error）——调优前后 A/B 对比靠

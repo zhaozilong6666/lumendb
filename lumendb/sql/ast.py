@@ -1267,6 +1267,9 @@ class CaptureWorkload(Statement):
 
     path: str
     holdout_path: Optional[str] = None
+    #: ``HOLDOUT '<path>' BY TEMPLATE``：按 SQL 模板哈希划分，避免同形状
+    #: 不同字面量的语句跨训练/留出集泄漏，fitness 评估只测未见查询形状。
+    holdout_by_template: bool = False
 
 
 @dataclass

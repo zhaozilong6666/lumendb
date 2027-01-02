@@ -595,11 +595,20 @@ class Parser:
                 raise self._error("CAPTURE WORKLOAD TO 之后期望文件路径字符串")
             path = self._advance().value
             holdout_path = None
+            holdout_by_template = False
             if self._match_word("HOLDOUT"):
                 if self._cur.kind != "string":
                     raise self._error("HOLDOUT 之后期望留出集路径字符串")
                 holdout_path = self._advance().value
-            return CaptureWorkload(path=path, holdout_path=holdout_path)
+                if self._match_word("BY"):
+                    if not self._match_word("TEMPLATE"):
+                        raise self._error("BY 之后期望 TEMPLATE")
+                    holdout_by_template = True
+            return CaptureWorkload(
+                path=path,
+                holdout_path=holdout_path,
+                holdout_by_template=holdout_by_template,
+            )
         if kw == "REPLAY":
             self._advance()
             if not self._match_word("WORKLOAD"):

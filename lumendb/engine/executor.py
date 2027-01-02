@@ -6537,7 +6537,11 @@ class Executor:
         for sql in self._workload_log:
             if stmt.holdout_path is None:
                 train.append(sql)
-            elif hashlib.sha256(sql.encode("utf-8")).digest()[0] % 10 < 7:
+                continue
+            # BY TEMPLATE 按归一化 SQL 模板哈希划分：同形状的不同字面量
+            # 不会跨训练/留出集泄漏，留出集真正检验未见查询形状泛化能力。
+            key = self._sql_template(sql) if stmt.holdout_by_template else sql
+            if hashlib.sha256(key.encode("utf-8")).digest()[0] % 10 < 7:
                 train.append(sql)
             else:
                 test.append(sql)
@@ -6553,10 +6557,11 @@ class Executor:
                 for sql in test:
                     fh.write(json.dumps({"sql": sql}, ensure_ascii=False) + "\n")
             rows.append((stmt.holdout_path, len(test)))
-            tag = (
-                f"CAPTURE WORKLOAD: {count + len(test)} 条，"
-                f"训练 {count} → {stmt.path}，留出 {len(test)} → {stmt.holdout_path}"
-            )
+        tag = (
+            f"CAPTURE WORKLOAD: {count + len(test)} 条，"
+            f"训练 {count} → {stmt.path}，留出 {len(test)} → {stmt.holdout_path}"
+            + ("（按模板）" if stmt.holdout_by_template else "")
+        )
         self._workload_log = []
         return Result(
             rows=rows,

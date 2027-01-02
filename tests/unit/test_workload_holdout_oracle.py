@@ -119,3 +119,40 @@ def test_holdout_workload_evaluates_unseen_statements(tmp_path):
         assert all(row[1] == "ok" for row in after.rows)
     finally:
         db.close()
+
+
+def test_holdout_by_template_prevents_shape_leakage(tmp_path):
+    """BY TEMPLATE：同形状不同字面量不跨训练/留出集，评估未见查询形状。"""
+    queries = [f"SELECT * FROM t WHERE id = {i}" for i in range(30)]
+    queries += [f"SELECT * FROM t WHERE v = {i}" for i in range(30)]
+    db = _db_with_queries(tmp_path, queries)
+    try:
+        train, test = tmp_path / "train.jsonl", tmp_path / "test.jsonl"
+        res = db.execute_one(
+            f"CAPTURE WORKLOAD TO '{train}' HOLDOUT '{test}' BY TEMPLATE"
+        )
+        assert "按模板" in res.tag
+        a, b = _sqls(train), _sqls(test)
+        assert len(a) + len(b) == len(queries)
+        assert not (set(a) & set(b))
+        assert set(a) | set(b) == set(queries)
+        for tmpl in ("WHERE ID =", "WHERE V ="):
+            in_a = [s for s in a if tmpl in s.upper()]
+            in_b = [s for s in b if tmpl in s.upper()]
+            assert not (in_a and in_b), tmpl
+    finally:
+        db.close()
+
+
+def test_default_holdout_may_split_same_template(tmp_path):
+    """负向对照：默认按语句文本哈希时同模板的字面量会跨集（可能泄漏形状）。"""
+    queries = [f"SELECT * FROM t WHERE id = {i}" for i in range(30)]
+    db = _db_with_queries(tmp_path, queries)
+    try:
+        train, test = tmp_path / "train.jsonl", tmp_path / "test.jsonl"
+        res = db.execute_one(f"CAPTURE WORKLOAD TO '{train}' HOLDOUT '{test}'")
+        assert "按模板" not in res.tag
+        a, b = _sqls(train), _sqls(test)
+        assert a and b
+    finally:
+        db.close()
