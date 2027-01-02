@@ -665,7 +665,12 @@ TUNE INDEXES [FOR table];
                          -- 削掉统计窗口内从未命中的非约束索引（删索引的另一半，
                          -- 唯一/约束索引不动，本轮刚建的不删）；事务内拒绝
 TUNE CLUSTER [FOR table];
-                         -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
+                          -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
+TUNE STATISTICS [FOR table];
+                          -- 把"统计未采集/过期"诊断落成 ANALYZE：按与
+                          -- TUNE INDEXES 同一新鲜度门槛（churn ≥ max(50,
+                          -- 10%×stats_rows)）只重采过期表，新鲜表跳过；
+                          -- 全量重采顺带刷新 pair_ndv 列对统计；事务内拒绝
 CHECKPOINT [SHRINK];     -- 推进 checkpoint_lsn 并回收旧 WAL 段；配置了
                          -- --catalog-history-bytes 时顺手按预算裁剪目录历史，
                          -- notice 报“保留 N 版、回收 M 页、水位 F”

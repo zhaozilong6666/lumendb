@@ -1236,12 +1236,15 @@ class ReplayWorkload(Statement):
 
 @dataclass
 class Tune(Statement):
-    """``TUNE INDEXES [FOR table]``：workload 反馈驱动的自动建索引。
+    """``TUNE INDEXES / TUNE CLUSTER / TUNE STATISTICS [FOR table]``：自驱调优动作。
 
     AutoIndexer 式落地：``SHOW INDEX SUGGESTIONS`` 的建议不只是给人看的
     ——TUNE 把分值足够高（score ≥ 3，即至少一次等值命中或两次范围命中）
     且写放大可控（churn ≤ 行数 10%）的建议真正落成索引，已有索引的列
     不动，事务内拒绝。
+    ``TUNE STATISTICS`` 按同一新鲜度门槛只重采过期表的统计（UTune 式
+    不确定性感知），把 ``SHOW PLAN REGRESSIONS`` / ``TUNE INDEXES`` 的
+    "先 ANALYZE" 诊断落成动作。
     """
 
     kind: str = "indexes"

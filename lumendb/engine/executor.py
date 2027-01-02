@@ -6272,7 +6272,7 @@ class Executor:
         )
 
     def _tune(self, stmt: Tune, txn: Transaction) -> Result:
-        """``TUNE INDEXES [FOR table]`` / ``TUNE CLUSTER [FOR table]``：把
+        """``TUNE INDEXES / TUNE CLUSTER / TUNE STATISTICS [FOR table]``：把
         SHOW 建议真正落成动作（AutoIndexer 式自动索引落地的最小版本）。
 
         - TUNE INDEXES：统计新鲜（已 ANALYZE 且 churn < 自动统计阈值——UTune
@@ -6281,6 +6281,7 @@ class Executor:
           （信号已消费，避免重复建）；同时削掉统计窗口内从未命中的非约束
           索引（删索引的另一半，唯一/约束索引不动，本轮刚建的不删）；
         - TUNE CLUSTER：对 SHOW CLUSTER SUGGESTIONS 命中的列执行 CLUSTER；
+        - TUNE STATISTICS：把"统计未采集/过期"诊断落成ANALYZE，只重采过期表；
         - 事务块内拒绝（索引/页链结构变更无法按语句回滚，同 CLUSTER）。
         """
         if not txn.statement_scoped:
@@ -6291,6 +6292,8 @@ class Executor:
             )
         if stmt.kind == "cluster":
             return self._tune_cluster(stmt, txn)
+        if stmt.kind == "statistics":
+            return self._tune_statistics(stmt, txn)
         return self._tune_indexes(stmt, txn)
 
     def _tune_indexes(self, stmt: Tune, txn: Transaction) -> Result:
@@ -6359,6 +6362,56 @@ class Executor:
             tag=(
                 f"TUNE INDEXES: {len(applied)} 个索引已建，"
                 f"{len(skipped)} 个跳过，{len(dropped)} 个未用索引已删"
+            ),
+        )
+
+    def _tune_statistics(self, stmt: Tune, txn: Transaction) -> Result:
+        """``TUNE STATISTICS [FOR table]``：把过期诊断落成统计重采。
+
+        UTune 式不确定性感知的最后一环：``SHOW PLAN REGRESSIONS`` 与
+        ``TUNE INDEXES`` 都会指出"统计过期，先 ANALYZE"，此前需人工执行；
+        这里按同一新鲜度判据只重采未采集/过期的表，新鲜表跳过，避免全库
+        ANALYZE 的 IO 放大。重采顺带刷新 ``pair_ndv`` 列对统计。
+        """
+        tables = []
+        if stmt.table is not None:
+            tables = [self._catalog.get_table(stmt.table)]
+        else:
+            tables = sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        rows: list[tuple] = []
+        refreshed = 0
+        for table in tables:
+            # 与 _tune_indexes / _autostats_touch 同一新鲜度判据：
+            # 未采集，或自上次 ANALYZE 改动 ≥ max(50, 10%×统计行数)。
+            base = table.stats_rows
+            churn = table.rows_modified_since_analyze
+            if base < 0:
+                reason = "统计未采集"
+                stale = True
+            elif churn >= max(50, int(base * 0.10)):
+                reason = f"统计过期（churn {churn}/{base}）"
+                stale = True
+            else:
+                reason = "统计新鲜"
+                stale = False
+            if not stale:
+                rows.append((table.name, reason, "跳过"))
+                continue
+            self._analyze(Analyze(table.name), txn)
+            rows.append((table.name, reason, "已重采"))
+            refreshed += 1
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("reason", TypeSpec(DataType.TEXT)),
+                ColumnMeta("action", TypeSpec(DataType.TEXT)),
+            ],
+            tag=(
+                f"TUNE STATISTICS: {refreshed} 张表已重采，"
+                f"{len(tables) - refreshed} 张跳过"
             ),
         )
 

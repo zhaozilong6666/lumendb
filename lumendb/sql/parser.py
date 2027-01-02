@@ -667,8 +667,10 @@ class Parser:
                 kind = "indexes"
             elif self._match_word("CLUSTER"):
                 kind = "cluster"
+            elif self._match_word("STATISTICS"):
+                kind = "statistics"
             else:
-                raise self._error("TUNE 之后期望 INDEXES 或 CLUSTER")
+                raise self._error("TUNE 之后期望 INDEXES、CLUSTER 或 STATISTICS")
             table = None
             if self._match_kw("FOR") or self._match_word("FOR"):
                 table = self._parse_ident("表名")
