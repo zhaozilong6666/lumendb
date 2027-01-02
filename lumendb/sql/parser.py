@@ -558,7 +558,22 @@ class Parser:
             if self._cur.kind != "string":
                 raise self._error("REPLAY WORKLOAD FROM 之后期望文件路径字符串")
             path = self._advance().value
-            return ReplayWorkload(path=path)
+            report_path = None
+            baseline_path = None
+            while True:
+                if self._match_word("REPORT") is not None:
+                    if self._cur.kind != "string":
+                        raise self._error("REPORT 之后期望报告路径字符串")
+                    report_path = self._advance().value
+                elif self._match_word("BASELINE") is not None:
+                    if self._cur.kind != "string":
+                        raise self._error("BASELINE 之后期望基线报告路径字符串")
+                    baseline_path = self._advance().value
+                else:
+                    break
+            return ReplayWorkload(
+                path=path, report_path=report_path, baseline_path=baseline_path
+            )
         if kw == "REINDEX":
             self._advance()
             self._match_kw("TABLE")

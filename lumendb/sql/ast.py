@@ -1225,9 +1225,13 @@ class ReplayWorkload(Statement):
 
     逐条执行、每条计时，失败不中断（状态列报 ok/error）——调优前后的
     A/B 对比靠它：同一批语句、同一数据快照，只差物理设计。
+    ``REPORT '<path>'`` 把逐条耗时落成 JSONL（可作下一次的 ``BASELINE``）；
+    ``BASELINE '<path>'`` 与既有报告逐条对比，输出前后耗时与改善/回归判定。
     """
 
     path: str
+    report_path: Optional[str] = None
+    baseline_path: Optional[str] = None
 
 
 @dataclass

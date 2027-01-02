@@ -648,10 +648,13 @@ CAPTURE WORKLOAD TO '<path>';
                          -- advisor benchmark 范式）：执行期记录真实查询/DML
                          -- 语句文本（有界 1000 条，SHOW/EXPLAIN/事务控制噪声
                          -- 不进），落盘成 JSONL 后清空日志
-REPLAY WORKLOAD FROM '<path>';
+REPLAY WORKLOAD FROM '<path>' [REPORT '<out>'] [BASELINE '<baseline>'];
                          -- 重放 workload 文件：逐条执行、每条计时，失败不
                          -- 中断（状态列报 ok/error）——调优前后 A/B 对比靠
-                         -- 同一批语句、同一数据快照，只差物理设计
+                         -- 同一批语句、同一数据快照，只差物理设计；
+                         -- REPORT 落盘逐条耗时 JSONL（可作下一次 BASELINE）；
+                         -- BASELINE 逐条比对 SQL/状态与耗时，输出 before_ms/
+                         -- after_ms/speedup（1.2× 且 ≥0.05ms 判改善/回归）
 TUNE INDEXES [FOR table];
                          -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
                          -- （AutoIndexer 式自动索引落地）：先过不确定性门槛

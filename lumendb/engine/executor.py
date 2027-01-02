@@ -6064,14 +6064,26 @@ class Executor:
 
         逐条执行、每条计时；失败不中断（状态列报 ok/error）——调优前后
         的 A/B 对比靠同一批语句、同一数据快照，只差物理设计。
+        ``REPORT`` 落盘逐条耗时 JSONL；``BASELINE`` 与先前报告逐条比对，
+        按 1.2× 且 ≥0.05ms 的噪声门槛判改善/回归（"Breaking It Down"
+        PVLDB 17(12) 式 advisor A/B 评估：不只看总耗时，还要抓住变慢的语句）。
         """
         import json
         from pathlib import Path as _Path
 
+        baseline: list[dict] = []
+        if stmt.baseline_path is not None:
+            with _Path(stmt.baseline_path).open(encoding="utf-8") as fh:
+                baseline = [json.loads(line) for line in fh if line.strip()]
+
         rows: list[tuple] = []
+        report: list[dict] = []
         total_ms = 0.0
         ok = 0
         errors = 0
+        before_total = 0.0
+        improved = 0
+        regressed = 0
         with _Path(stmt.path).open(encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
@@ -6088,18 +6100,95 @@ class Executor:
                     errors += 1
                 elapsed = (time.perf_counter() - started) * 1000
                 total_ms += elapsed
-                rows.append((sql if len(sql) <= 60 else sql[:57] + "...", status, f"{elapsed:.2f}"))
-        return Result(
-            rows=rows[:100],
-            columns=[
+                short = sql if len(sql) <= 60 else sql[:57] + "..."
+                report.append(
+                    {"sql": sql, "status": status, "ms": round(elapsed, 4)}
+                )
+                if baseline:
+                    idx = len(report) - 1
+                    if idx >= len(baseline):
+                        raise NotSupportedError(
+                            "A/B 基线语句数少于当前 workload",
+                            detail=f"基线只有 {len(baseline)} 条，当前第 {idx + 1} 条无对照",
+                            hint="用同一 workload 文件重新生成 BASELINE 报告",
+                        )
+                    ref = baseline[idx]
+                    if ref["sql"] != sql or ref["status"] != status:
+                        raise NotSupportedError(
+                            "A/B 基线不匹配",
+                            detail=f"第 {idx + 1} 条语句的 SQL 或状态与基线不同",
+                            hint="在相同数据快照上以同一 workload 文件生成 BASELINE",
+                        )
+                    before = float(ref["ms"])
+                    before_total += before
+                    shown_after = round(elapsed, 2)
+                    if (
+                        before > shown_after + 0.05
+                        and before > shown_after * 1.2
+                    ):
+                        note = "改善"
+                        improved += 1
+                    elif (
+                        shown_after > before + 0.05
+                        and shown_after > before * 1.2
+                    ):
+                        note = "回归"
+                        regressed += 1
+                    else:
+                        note = "持平"
+                    speedup = (
+                        f"{before / shown_after:.2f}x" if shown_after > 0 else "∞"
+                    )
+                    rows.append(
+                        (
+                            short,
+                            status,
+                            f"{before:.2f}",
+                            f"{shown_after:.2f}",
+                            speedup,
+                            note,
+                        )
+                    )
+                else:
+                    rows.append((short, status, f"{elapsed:.2f}"))
+        if baseline and len(baseline) != len(report):
+            raise NotSupportedError(
+                "A/B 基线语句数多于当前 workload",
+                detail=f"基线 {len(baseline)} 条，当前 {len(report)} 条",
+                hint="用同一 workload 文件重新生成 BASELINE 报告",
+            )
+        if stmt.report_path is not None:
+            with _Path(stmt.report_path).open("w", encoding="utf-8") as fh:
+                for entry in report:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if baseline:
+            tag = (
+                f"REPLAY WORKLOAD: {len(report)} 条，ok {ok}，error {errors}，"
+                f"A/B 基线 {before_total:.1f} → {total_ms:.1f} ms，"
+                f"改善 {improved} / 回归 {regressed}"
+            )
+            columns = [
+                ColumnMeta("sql", TypeSpec(DataType.TEXT)),
+                ColumnMeta("status", TypeSpec(DataType.TEXT)),
+                ColumnMeta("before_ms", TypeSpec(DataType.TEXT)),
+                ColumnMeta("after_ms", TypeSpec(DataType.TEXT)),
+                ColumnMeta("speedup", TypeSpec(DataType.TEXT)),
+                ColumnMeta("note", TypeSpec(DataType.TEXT)),
+            ]
+        else:
+            tag = (
+                f"REPLAY WORKLOAD: {len(rows)} 条，ok {ok}，error {errors}，"
+                f"总耗时 {total_ms:.1f} ms"
+            )
+            columns = [
                 ColumnMeta("sql", TypeSpec(DataType.TEXT)),
                 ColumnMeta("status", TypeSpec(DataType.TEXT)),
                 ColumnMeta("ms", TypeSpec(DataType.TEXT)),
-            ],
-            tag=(
-                f"REPLAY WORKLOAD: {len(rows)} 条，ok {ok}，error {errors}，"
-                f"总耗时 {total_ms:.1f} ms"
-            ),
+            ]
+        return Result(
+            rows=rows[:100],
+            columns=columns,
+            tag=tag,
         )
 
     def _show_unused_indexes(self, stmt: ShowUnusedIndexes) -> Result:

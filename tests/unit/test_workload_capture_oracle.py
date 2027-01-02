@@ -18,7 +18,10 @@ import json
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from lumendb.engine.database import Database
+from lumendb.errors import NotSupportedError
 
 
 def _db() -> Database:
@@ -101,3 +104,107 @@ def test_ab_loop_capture_tune_replay():
     res = db.execute_one(f"REPLAY WORKLOAD FROM '{path}'")
     assert all(row[1] == "ok" for row in res.rows)
     assert "error 0" in res.tag
+
+
+def test_replay_report_writes_per_statement_timings():
+    """REPORT 落盘逐条耗时 JSONL，条目顺序与 workload 一致。"""
+    db = _db()
+    wl = Path(tempfile.mkdtemp()) / "wl.jsonl"
+    report = Path(tempfile.mkdtemp()) / "before.jsonl"
+    wl.write_text(
+        json.dumps({"sql": "SELECT count(*) FROM t"}) + "\n"
+        + json.dumps({"sql": "SELECT * FROM t WHERE id = 3"}) + "\n",
+        encoding="utf-8",
+    )
+    res = db.execute_one(f"REPLAY WORKLOAD FROM '{wl}' REPORT '{report}'")
+    assert res.rows[0][1] == "ok"
+    entries = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert [e["sql"] for e in entries] == [
+        "SELECT count(*) FROM t",
+        "SELECT * FROM t WHERE id = 3",
+    ]
+    assert all(e["status"] == "ok" and isinstance(e["ms"], float) for e in entries)
+
+
+def test_replay_baseline_computes_speedup_and_verdict():
+    """BASELINE 逐条对比：speedup = before/after，改善/回归判定按 1.2× 且 0.05ms 门槛。"""
+    db = _db()
+    wl = Path(tempfile.mkdtemp()) / "wl.jsonl"
+    baseline = Path(tempfile.mkdtemp()) / "before.jsonl"
+    sql = "SELECT * FROM t WHERE id = 7"
+    wl.write_text(json.dumps({"sql": sql}) + "\n", encoding="utf-8")
+    probe = db.execute_one(f"REPLAY WORKLOAD FROM '{wl}'")
+    after = float(probe.rows[0][2])
+    for before_ms, expected in (
+        (after * 5 + 10.0, "改善"),
+        (0.000001, "回归"),
+        (after, None),  # 处于噪声区，按显示耗时验判定一致性
+    ):
+        baseline.write_text(
+            json.dumps({"sql": sql, "status": "ok", "ms": before_ms}) + "\n",
+            encoding="utf-8",
+        )
+        res = db.execute_one(f"REPLAY WORKLOAD FROM '{wl}' BASELINE '{baseline}'")
+        assert [c.name for c in res.columns] == [
+            "sql", "status", "before_ms", "after_ms", "speedup", "note",
+        ]
+        before_s, after_s, speedup, note = res.rows[0][2:]
+        shown_after = float(after_s)
+        assert before_s == f"{before_ms:.2f}"
+        assert speedup == (f"{before_ms / shown_after:.2f}x" if shown_after > 0 else "∞")
+        exp = (
+            "改善" if before_ms > shown_after + 0.05 and before_ms > shown_after * 1.2
+            else "回归" if shown_after > before_ms + 0.05 and shown_after > before_ms * 1.2
+            else "持平"
+        )
+        assert note == exp
+        if expected is not None:
+            assert note == expected
+        assert f"改善 {1 if exp == '改善' else 0} / 回归 {1 if exp == '回归' else 0}" in res.tag
+
+
+def test_replay_baseline_rejects_mismatched_workload():
+    """基线 SQL / 状态 / 条数与当前 workload 不一致时拒绝比较，避免虚假收益。"""
+    db = _db()
+    wl = Path(tempfile.mkdtemp()) / "wl.jsonl"
+    baseline = Path(tempfile.mkdtemp()) / "before.jsonl"
+    wl.write_text(
+        json.dumps({"sql": "SELECT * FROM t WHERE id = 1"}) + "\n"
+        + json.dumps({"sql": "SELECT * FROM t WHERE id = 2"}) + "\n",
+        encoding="utf-8",
+    )
+    baseline.write_text(
+        json.dumps({"sql": "SELECT * FROM t WHERE id = 1", "status": "ok", "ms": 1.0}) + "\n"
+        + json.dumps({"sql": "SELECT * FROM t WHERE id = 999", "status": "ok", "ms": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NotSupportedError, match="基线不匹配"):
+        db.execute_one(f"REPLAY WORKLOAD FROM '{wl}' BASELINE '{baseline}'")
+    baseline.write_text(
+        json.dumps({"sql": "SELECT * FROM t WHERE id = 1", "status": "ok", "ms": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NotSupportedError, match="基线语句数少于"):
+        db.execute_one(f"REPLAY WORKLOAD FROM '{wl}' BASELINE '{baseline}'")
+
+
+def test_ab_loop_report_tune_baseline_compare():
+    """完整 A/B：REPORT 基线 → TUNE 建索引 → BASELINE 对比并写后测报告。"""
+    db = _db()
+    wl = Path(tempfile.mkdtemp()) / "wl.jsonl"
+    before = Path(tempfile.mkdtemp()) / "before.jsonl"
+    after = Path(tempfile.mkdtemp()) / "after.jsonl"
+    for _ in range(6):
+        db.execute_one("SELECT * FROM t WHERE id = 9")
+    db.execute_one(f"CAPTURE WORKLOAD TO '{wl}'")
+    db.execute_one(f"REPLAY WORKLOAD FROM '{wl}' REPORT '{before}'")
+    db.execute_one("ANALYZE t")
+    db.execute_one("TUNE INDEXES FOR t")
+    res = db.execute_one(
+        f"REPLAY WORKLOAD FROM '{wl}' BASELINE '{before}' REPORT '{after}'"
+    )
+    assert all(row[1] == "ok" for row in res.rows)
+    assert "A/B 基线" in res.tag
+    assert len(after.read_text(encoding="utf-8").splitlines()) == len(
+        before.read_text(encoding="utf-8").splitlines()
+    )
