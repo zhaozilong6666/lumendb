@@ -89,6 +89,7 @@ from .ast import (
     ShowNdvCalibration,
     ShowJoinFeedback,
     ShowCostCalibration,
+    FlushFeedback,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -415,6 +416,12 @@ class Parser:
                     break
             inner = self._parse_statement()
             return Explain(inner, analyze=analyze, robust=robust)
+        if kw == "FLUSH":
+            self._advance()
+            self._match_word("QUERY")
+            if not self._match_word("FEEDBACK"):
+                raise self._error("FLUSH 之后期望 [QUERY] FEEDBACK")
+            return FlushFeedback()
         if kw == "SHOW":
             self._advance()
             if self._match_kw("TABLES"):

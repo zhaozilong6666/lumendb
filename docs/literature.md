@@ -158,6 +158,10 @@
 - 依据：Hybrid Cost Modeling（TKDE 2025, doi:10.1109/TKDE.2024.3484954）——用实测延迟校正解析代价模型的算子系数。
 - LumenDB 映射：`FeedbackModel.record_op_cost` 按算子类名存 EMA(实测 ms / 估计 cost)，`op_cost_factor` 给相对全体均值的因子；`_record_cost_calibration` 在 `EXPLAIN ANALYZE` 采集，`_describe_plan` 附 `cal×` 标注，`SHOW COST CALIBRATION [FOR op]` 导出只读视图；oracle `tests/unit/test_hybrid_cost_calibration_oracle.py`（EMA α=0.3、相对因子、计划标注、视图过滤与结果不变）。
 
+### 25. 查询反馈的目录持久化（已落地）
+- 依据：Bespoke-Card（PVLDB 18(3):2024）与 ISOMER（ICDE 2006）要求工作负载反馈跨会话复用，否则冷启动仍回到均匀假设。
+- LumenDB 映射：`FeedbackModel.to_json/from_json` 有界序列化四类学习态（选择率桶、AdaNDV、连接反馈、算子代价），空模型不写目录字段保持旧目录字节完全兼容；`Catalog._encode_payload` 写入 `"feedback"`，`_load` 恢复并剔除已删表的幽灵条目；`FLUSH [QUERY] FEEDBACK` 显式调用 `_persist_catalog` 落盘（不隐式抬高 catalog_version）；oracle `tests/unit/test_feedback_durability_oracle.py`（JSON 往返/损坏兼容、重开后四种 SHOW 视图逐项相等、绑定器读到恢复因子）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

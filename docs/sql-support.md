@@ -656,6 +656,10 @@ SHOW JOIN FEEDBACK [FOR table];
                            -- （operator/ms_per_cost/observations/
                            -- relative_factor）：EXPLAIN ANALYZE 按实测耗时
                            -- 与估计代价 EMA 校准每类算子的系数
+ FLUSH [QUERY] FEEDBACK;
+                           -- 把内存查询反馈快照（选择率/NDV/连接/算子
+                           -- 代价校准）写入目录持久化，重开数据库后继续
+                           -- 生效；空反馈不写目录，旧目录向前兼容
 SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、

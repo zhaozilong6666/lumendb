@@ -248,6 +248,26 @@ class Catalog:
             for tdata in data.get("tables", []):
                 table = TableDef.from_json(tdata)
                 self.tables[table.name] = table
+            self.feedback = FeedbackModel.from_json(data.get("feedback"))
+            # 丢弃已删表的陈旧反馈条目，避免目录重开后残留幽灵统计
+            for (tname, _col) in list(self.feedback._ndv_factor):
+                if tname not in self.tables:
+                    self.feedback.invalidate_table(tname)
+            self.feedback._store = {
+                t: cols for t, cols in self.feedback._store.items() if t in self.tables
+            }
+            self.feedback._bounds = {
+                k: v for k, v in self.feedback._bounds.items() if k[0] in self.tables
+            }
+            live_join = {
+                k: v
+                for k, v in self.feedback._join_factor.items()
+                if all(t in self.tables for pair in k for t, _ in pair)
+            }
+            self.feedback._join_factor = live_join
+            self.feedback._join_observations = {
+                k: v for k, v in self.feedback._join_observations.items() if k in live_join
+            }
             for vdata in data.get("views", []):
                 name = vdata["name"].lower()
                 self.views[name] = [
@@ -396,6 +416,8 @@ class Catalog:
                 for name, tokens in self.views.items()
             ],
         }
+        if not self.feedback.empty():
+            payload_obj["feedback"] = self.feedback.to_json()
         payload = json.dumps(
             payload_obj,
             ensure_ascii=False,

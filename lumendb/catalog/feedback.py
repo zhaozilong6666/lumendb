@@ -259,3 +259,77 @@ class FeedbackModel:
                 rel = min(max(ratio / mean, 0.05), 20.0) if mean > 0 else 1.0
                 out.append((name, float(ratio), self._op_cost_observations.get(name, 0), rel))
             return out
+
+    def empty(self) -> bool:
+        """无学习观测时为真，目录序列化可省略该字段保持旧目录字节不变。"""
+        with self._lock:
+            return not (
+                self._store
+                or self._bounds
+                or self._ndv_factor
+                or self._join_factor
+                or self._op_cost
+            )
+
+    def to_json(self) -> dict:
+        """导出有界反馈快照（目录持久化用；空模型不写入目录）。"""
+        with self._lock:
+            return {
+                "store": {
+                    t: {
+                        c: {op: dict(cells) for op, cells in ops.items()}
+                        for c, ops in cols.items()
+                    }
+                    for t, cols in self._store.items()
+                },
+                "bounds": [[t, c, lo, hi] for (t, c), (lo, hi) in self._bounds.items()],
+                "ndv": [
+                    [t, c, f, self._ndv_observations.get((t, c), 0)]
+                    for (t, c), f in self._ndv_factor.items()
+                ],
+                "join": [
+                    [[[a, b] for a, b in pair] for pair in keys]
+                    + [float(f), self._join_observations.get(keys, 0)]
+                    for keys, f in sorted(self._join_factor.items())
+                ],
+                "op_cost": {
+                    op: [f, self._op_cost_observations.get(op, 0)]
+                    for op, f in self._op_cost.items()
+                },
+            }
+
+    @classmethod
+    def from_json(cls, data: Optional[dict]) -> "FeedbackModel":
+        """从目录快照恢复反馈模型；缺失/损坏字段按空模型兼容。"""
+        fb = cls()
+        if not isinstance(data, dict):
+            return fb
+        try:
+            for t, cols in list(data.get("store", {}).items())[:4000]:
+                for c, ops in list(cols.items())[:64]:
+                    for op, cells in list(ops.items())[:32]:
+                        for key, val in list(cells.items())[:64]:
+                            if isinstance(val, (int, float)) and 0.0 < val < 1.0:
+                                fb._store.setdefault(str(t), {}).setdefault(
+                                    str(c), {}
+                                ).setdefault(str(op), {})[str(key)] = float(val)
+            for row in list(data.get("bounds", []))[:1000]:
+                if len(row) == 4:
+                    fb._bounds[(str(row[0]), str(row[1]))] = (float(row[2]), float(row[3]))
+            for row in list(data.get("ndv", []))[:1000]:
+                if len(row) >= 3:
+                    k = (str(row[0]), str(row[1]))
+                    fb._ndv_factor[k] = float(row[2])
+                    fb._ndv_observations[k] = int(row[3]) if len(row) > 3 else 1
+            for row in list(data.get("join", []))[:500]:
+                if len(row) >= 2:
+                    keys = (tuple(tuple(str(x) for x in side) for side in row[0]),)
+                    fb._join_factor[keys] = float(row[1])
+                    fb._join_observations[keys] = int(row[2]) if len(row) > 2 else 1
+            for op, pair in list(data.get("op_cost", {}).items())[:200]:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 1:
+                    fb._op_cost[str(op)] = float(pair[0])
+                    fb._op_cost_observations[str(op)] = int(pair[1]) if len(pair) > 1 else 1
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            return cls()
+        return fb

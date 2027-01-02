@@ -1211,6 +1211,11 @@ class ShowCostCalibration(Statement):
 
 
 @dataclass
+class FlushFeedback(Statement):
+    """``FLUSH [QUERY] FEEDBACK``：把内存查询反馈快照持久化进目录。"""
+
+
+@dataclass
 class ShowTuningHistory(Statement):
     """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
 

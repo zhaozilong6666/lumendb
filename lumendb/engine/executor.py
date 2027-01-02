@@ -103,6 +103,7 @@ from ..sql.ast import (
     ShowNdvCalibration,
     ShowJoinFeedback,
     ShowCostCalibration,
+    FlushFeedback,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -566,6 +567,8 @@ class Executor:
                 return self._show_join_feedback(stmt)
             if isinstance(stmt, ShowCostCalibration):
                 return self._show_cost_calibration(stmt)
+            if isinstance(stmt, FlushFeedback):
+                return self._flush_feedback()
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
             if isinstance(stmt, ShowWorkloadDrift):
@@ -6280,6 +6283,16 @@ class Executor:
                 ColumnMeta("relative_factor", TypeSpec(DataType.TEXT)),
             ],
             tag=f"COST CALIBRATION: {len(entries)} 类算子已校准",
+        )
+
+    def _flush_feedback(self) -> Result:
+        """``FLUSH [QUERY] FEEDBACK``：把内存反馈快照写入目录持久化。"""
+        assert self._txn is not None
+        self._persist_catalog(self._txn)
+        return Result(
+            rows=[("flushed",)],
+            columns=[ColumnMeta("status", TypeSpec(DataType.TEXT))],
+            tag="QUERY FEEDBACK: 已持久化到目录",
         )
 
     def _record_cost_calibration(
