@@ -6915,12 +6915,15 @@ class Executor:
         queries: list[tuple[str, Query]],
         tables: list[TableDef],
         budget: int,
-    ) -> list[tuple[str, tuple[str, ...]]]:
+        tolerance: Optional[float] = None,
+    ) -> tuple[list[tuple[str, tuple[str, ...]]], Optional[str]]:
         """Anytime/AutoIndexer 式贪心 what-if 子集选择。
 
         每轮从剩余候选中挑边际估计代价下降最大的一个，至多 ``budget`` 个、
         且只保留边际收益 > 0 的候选；多次模拟共享同一只读 workload，不建真实
         B+ 树。这样避免"全量建议一把梭"造成的过度建索引。
+        ``tolerance``（Esc, VLDB 2025）：边际收益 ≤ 首轮收益 × tolerance 时
+        提前停止，避免收益递减段继续付写放大与 what-if 成本。
         """
         pool: list[tuple[str, tuple[str, ...]]] = []
         for table in tables:
@@ -6938,6 +6941,8 @@ class Executor:
         remaining = list(pool)
         specs: dict[str, list[tuple[str, ...]]] = {}
         current = sum(self._workload_plan_cost(queries))
+        first_gain: Optional[float] = None
+        early_notice = None
         for _ in range(budget):
             best: Optional[tuple[float, tuple[str, tuple[str, ...]]]] = None
             for item in remaining:
@@ -6953,12 +6958,26 @@ class Executor:
                     best = (gain, item)
             if best is None:
                 break
+            if (
+                tolerance is not None
+                and tolerance > 0
+                and first_gain is not None
+                and best[0] <= first_gain * tolerance
+            ):
+                early_notice = (
+                    f"Esc 早停：第 {len(chosen) + 1} 轮边际收益 {best[0]:.2f} "
+                    f"≤ tolerance={tolerance} × 首轮收益 {first_gain:.2f}"
+                    f"（预算 {budget}，后续 {len(remaining) - 1} 个候选不再评估）"
+                )
+                break
             chosen.append(best[1])
             tname, cols = best[1]
             specs.setdefault(tname, []).append(cols)
             current -= best[0]
             remaining.remove(best[1])
-        return chosen
+            if first_gain is None:
+                first_gain = best[0]
+        return chosen, early_notice
 
     def _tune_indexes_verified(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE INDEXES ... VERIFY '<workload>'``：代价 A/B 门控与回滚。
@@ -7000,6 +7019,7 @@ class Executor:
         before_cost = sum(before_list)
 
         selected = None
+        early_notice = None
         if stmt.budget is not None:
             tables = (
                 [self._catalog.get_table(stmt.table)]
@@ -7008,7 +7028,10 @@ class Executor:
                     self._catalog.list_tables(), key=lambda t: t.name.lower()
                 )
             )
-            selected = set(self._greedy_index_candidates(queries, tables, stmt.budget))
+            chosen, early_notice = self._greedy_index_candidates(
+                queries, tables, stmt.budget, stmt.tolerance
+            )
+            selected = set(chosen)
 
         # 只快照非约束索引：TUNE INDEXES 不碰 PRIMARY/UNIQUE 约束索引
         snapshot = {
@@ -7104,7 +7127,7 @@ class Executor:
                 f"{result.tag}；A/B 估计代价 {before_cost:.1f} → {after_cost:.1f}"
                 f"（{verdict}）"
             ),
-            notice=drift_notice,
+            notice="；".join(x for x in (drift_notice, early_notice) if x) or None,
         )
 
     def _load_readonly_workload(self, path: str) -> list[tuple[str, Query]]:

@@ -110,6 +110,10 @@
 - 依据：AutoAdmin/DB2 与 AutoIndexer 的复合索引列序原则——等值列在前、范围列在后，减少索引边界泄露；LumenDB 绑定器已有 `_try_composite_range` 支持该形状。
 - LumenDB 映射：`_tally_workload` 记录同 Scan 的 `(eq_col, rng_col)` 共现，`_index_suggestion_entries` 在共现 ≥3 时按有序 `[eq..., range]` 输出复合建议，`SHOW INDEX SUGGESTIONS` 显示 `eq-range=` 用量，`TUNE INDEXES ... VERIFY BUDGET` 用 what-if 选中并门控；oracle `tests/unit/test_eq_range_composite_advisor_oracle.py`（有序建议、执行计划与结果等价、纯范围负向对照、BUDGET 1 选中）。
 
+### 13. 预算感知早停校验（已落地）
+- 依据：Wang, Wu, Narasayya & Chaudhuri, *Esc: Early Stopping for Index Tuning*（VLDB 2025, arXiv:2505.02876）——what-if 收益递减，可按容忍度提前结束候选评估。
+- LumenDB 映射：`TUNE INDEXES ... VERIFY '<w>' BUDGET n TOLERANCE ε` 在贪心 what-if 循环中当下一轮边际代价下降 ≤ ε × 首轮收益时早停，不落地低收益候选并通过 `notice` 报告早停轮次；ε=0 跑满预算；oracle `tests/unit/test_tune_early_stop_oracle.py`。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

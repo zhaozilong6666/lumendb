@@ -1311,6 +1311,9 @@ class Tune(Statement):
     budget: Optional[int] = None
     #: ``STRICT DRIFT``：VERIFY workload 与当前 SELECT 窗口显著漂移时拒绝调优。
     strict_drift: bool = False
+    #: ``TOLERANCE ε``（Esc, VLDB 2025）：边际收益低于首轮收益的 ε 倍即早停，
+    #: 避免为低收益候选付写放大与 what-if 计算成本；0 表示跑满 BUDGET。
+    tolerance: Optional[float] = None
     #: ``TUNE STATISTICS [FOR t] INVALIDATE FEEDBACK``：重采统计后清空
     #: 该表的 Bespoke-Card EMA 反馈（数据分布大变时旧观测不再可信）。
     invalidate_feedback: bool = False

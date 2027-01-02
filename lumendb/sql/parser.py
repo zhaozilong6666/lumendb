@@ -749,6 +749,7 @@ class Parser:
             report_path = None
             budget = None
             strict_drift = False
+            tolerance = None
             if self._match_word("VERIFY"):
                 if self._cur.kind != "string":
                     raise self._error("VERIFY 之后期望 workload 文件路径字符串")
@@ -766,6 +767,16 @@ class Parser:
                         if not self._match_word("DRIFT"):
                             raise self._error("STRICT 之后期望 DRIFT")
                         strict_drift = True
+                    elif self._match_word("TOLERANCE") is not None:
+                        if self._cur.kind not in ("number", "int", "float"):
+                            raise self._error("TOLERANCE 之后期望非负小数")
+                        tok = self._advance()
+                        try:
+                            tolerance = float(tok.value)
+                        except ValueError as exc:
+                            raise self._error("TOLERANCE 之后期望非负小数") from exc
+                        if tolerance < 0:
+                            raise self._error("TOLERANCE 不能为负")
                     else:
                         break
             return Tune(
@@ -776,6 +787,7 @@ class Parser:
                 invalidate_feedback=invalidate_feedback,
                 budget=budget,
                 strict_drift=strict_drift,
+                tolerance=tolerance,
             )
         if kw == "TRUNCATE":
             self._advance()
