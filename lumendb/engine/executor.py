@@ -10,6 +10,10 @@ from __future__ import annotations
 from functools import cmp_to_key
 import heapq
 import math
+import os
+import pickle
+import struct
+import tempfile
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 import hashlib
@@ -202,6 +206,9 @@ from ..plan.nodes import (
     UnnestSource,
 )
 
+HASH_JOIN_SPILL_THRESHOLD = 50000
+HASH_JOIN_SPILL_PARTITIONS = 16
+
 
 #: 会改变 schema 形状（列、索引、视图、约束）的语句。执行前统一抬高
 #: ``Catalog.schema_version``，让所有已绑定计划失效。宁可让失败的 DDL 也
@@ -386,6 +393,9 @@ class Executor:
         #: 页级 zone map 剪枝跳过的页数（可观测）
         self._zone_pruned_pages = 0
         self.binder = self._new_binder()
+        #: Grace hash join 落盘阈值（可在测试里调小触发分区路径）
+        self._hash_spill_threshold = HASH_JOIN_SPILL_THRESHOLD
+        self._hash_spill_events = 0
 
     # ------------------------------------------------------------------
     # 公共入口
@@ -429,6 +439,7 @@ class Executor:
         # Binder 保存 CTE 作用域和参数；每条语句必须从干净的作用域开始，
         # 否则上一条 WITH 的 CTE 会泄漏到下一句（曾经确实泄漏过）。
         self.binder = self._new_binder()
+        self._hash_spill_events = 0
         self.binder.params = self._params
         # DDL 必须能真正撤回（TRUNCATE/DROP 会在原地清空堆页），所以在这条
         # schema 语句执行期间强制关闭"逻辑回滚"；DML 仍走逻辑路径。
@@ -2094,6 +2105,9 @@ class Executor:
             return
         right_rows = list(self._execute(node.right, txn))
         right_width = len(node.right.columns)
+        if len(right_rows) > self._hash_spill_threshold:
+            yield from self._grace_hash_join(node, txn, right_rows, build_left=False)
+            return
         left_keys = [pair[0] for pair in node.hash_keys]
         right_keys = [pair[1] for pair in node.hash_keys]
 
@@ -2123,6 +2137,9 @@ class Executor:
         """INNER 哈希连接的反向形态：左侧建表，右侧流式探测。"""
         assert node.left is not None and node.right is not None
         left_rows = list(self._execute(node.left, txn))
+        if len(left_rows) > self._hash_spill_threshold:
+            yield from self._grace_hash_join(node, txn, left_rows, build_left=True)
+            return
         left_keys = [pair[0] for pair in node.hash_keys]
         right_keys = [pair[1] for pair in node.hash_keys]
 
@@ -2140,6 +2157,53 @@ class Executor:
                 combined = left + tuple(right)
                 if node.on is None or _truthy(node.on(EvalContext(combined))):
                     yield combined
+
+    def _grace_hash_join(
+        self, node: Join, txn: Transaction, build_rows: list[tuple], *, build_left: bool
+    ) -> Iterator[tuple]:
+        """Grace 分区落盘哈希连接（Metis / Saving Private Hash Join）。
+
+        build 侧超过内存阈值时按连接键哈希写入临时分区文件，probe 侧同键分区，
+        逐分区载入 build 桶匹配；避免大连接把整张 build 表长期留在内存。
+        """
+        assert node.left is not None and node.right is not None
+        left_keys = [pair[0] for pair in node.hash_keys]
+        right_keys = [pair[1] for pair in node.hash_keys]
+        build_keys = left_keys if build_left else right_keys
+        probe_keys = right_keys if build_left else left_keys
+        right_width = len(node.right.columns)
+        spill = _GraceHashSpill(HASH_JOIN_SPILL_PARTITIONS)
+        self._hash_spill_events += 1
+        try:
+            for row in build_rows:
+                key = tuple(row[i] for i in build_keys)
+                if not any(v is None for v in key):
+                    spill.add_build(key, row)
+            probe_iter = (
+                self._execute(node.right, txn)
+                if build_left
+                else self._execute(node.left, txn)
+            )
+            for row in probe_iter:
+                key = tuple(row[i] for i in probe_keys)
+                if any(v is None for v in key):
+                    spill.add_probe(None, row)
+                else:
+                    spill.add_probe(key, row)
+            for pid in range(HASH_JOIN_SPILL_PARTITIONS):
+                buckets = spill.build_buckets(pid)
+                for key, probe_row in spill.probe_rows(pid):
+                    matches = () if key is None else buckets.get(key, ())
+                    matched = False
+                    for build_row in matches:
+                        combined = (build_row + probe_row) if build_left else (probe_row + build_row)
+                        if node.on is None or _truthy(node.on(EvalContext(combined))):
+                            matched = True
+                            yield combined
+                    if node.kind == "LEFT" and not matched:
+                        yield tuple(probe_row) + (None,) * right_width
+        finally:
+            spill.close()
 
     def _aggregate(self, node: Aggregate, txn: Transaction) -> Iterator[tuple]:
         assert node.child is not None
@@ -8172,6 +8236,11 @@ class Executor:
                 )
                 lines.extend(_plan_quality_warnings(plan, profile))
                 lines.extend(_plan_order_inversion_warnings(plan, profile))
+                if self._hash_spill_events:
+                    lines.append(
+                        f"Spill: Grace hash join 分区={HASH_JOIN_SPILL_PARTITIONS}"
+                        f"（落盘事件 {self._hash_spill_events}）"
+                    )
                 lines.append(
                     f"Execution: {elapsed:.2f} ms, {count} rows"
                 )
@@ -10419,6 +10488,70 @@ def _hbo_bucket(catalog, stmt) -> str:
     if where is not None:
         walk(where)
     return "|".join(sorted(parts))[:200]
+
+
+class _GraceHashSpill:
+    """长度前缀 pickle 分区文件；build/probe 双侧共用同一键哈希分区。"""
+
+    def __init__(self, partitions: int):
+        self._partitions = partitions
+        self._tmp = tempfile.TemporaryDirectory(prefix="lumendb-hjoin-")
+        root = self._tmp.name
+        self._build_files = [
+            open(os.path.join(root, f"b{i}.bin"), "w+b") for i in range(partitions)
+        ]
+        self._probe_files = [
+            open(os.path.join(root, f"p{i}.bin"), "w+b") for i in range(partitions)
+        ]
+        self._loaded: dict[int, dict[tuple, list[tuple]]] = {}
+
+    @staticmethod
+    def _write(fp, obj) -> None:
+        blob = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        fp.write(struct.pack("<I", len(blob)))
+        fp.write(blob)
+
+    @staticmethod
+    def _read_all(fp) -> list:
+        fp.seek(0)
+        data = fp.read()
+        out = []
+        pos = 0
+        size_total = len(data)
+        while pos + 4 <= size_total:
+            (size,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            out.append(pickle.loads(data[pos : pos + size]))
+            pos += size
+        return out
+
+    def _pid(self, key) -> int:
+        return 0 if key is None else hash(key) % self._partitions
+
+    def add_build(self, key, row) -> None:
+        self._write(self._build_files[self._pid(key)], (key, row))
+
+    def add_probe(self, key, row) -> None:
+        self._write(self._probe_files[self._pid(key)], (key, row))
+
+    def build_buckets(self, pid: int) -> dict[tuple, list[tuple]]:
+        if pid not in self._loaded:
+            buckets: dict[tuple, list[tuple]] = {}
+            for key, row in self._read_all(self._build_files[pid]):
+                buckets.setdefault(key, []).append(row)
+            self._loaded[pid] = buckets
+        return self._loaded[pid]
+
+    def probe_rows(self, pid: int) -> list:
+        return self._read_all(self._probe_files[pid])
+
+    def close(self) -> None:
+        for fp in self._build_files + self._probe_files:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        self._tmp.cleanup()
 
 
 def _plan_quality_warnings(

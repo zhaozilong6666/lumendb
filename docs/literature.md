@@ -166,6 +166,10 @@
 - 依据：Presto History-based Query Optimizer（PVLDB 17(12):4077-4089, 2024, doi:10.14778/3685800.3685828）——模板规范化 + 算子级实测基数 + TTL 失效，无需预训练模型即可覆盖 CBO 对复杂谓词的误估。
 - LumenDB 映射：`_ast_template` 把 AST 字面量换成 `?` 得模板指纹，`_hbo_bucket` 由列统计选择率档位与字面量量级构成参数桶，stats_sig 由各表 `stats_rows`/`n_distinct` 构成；`FeedbackModel.record_hbo/hbo_lookup` 记 EMA 节点行数（TTL 1800s，500 模板上限），`Binder._node_estimate` + `Executor._apply_hbo_to_plan` 用历史基数覆盖估计并标注「HBO 历史基数」，`SHOW PLAN HISTORY` 导出只读视图；oracle `tests/unit/test_hbo_plan_history_oracle.py`（TTL/桶/统计版本失效、EMA、热参数命中而冷参数不命中、ANALYZE 后失效）。
 
+### 27. 分区落盘哈希连接（已落地）
+- 依据：Metis（PVLDB 20(2):122-135, 2026）与 Saving Private Hash Join（PVLDB 18(8):2748-2760, 2025）——大 build 侧超内存时按连接键哈希分区落盘，按分区流式匹配，避免 OOM 与溢出抖动。
+- LumenDB 映射：`Executor._hash_spill_threshold` 默认 50000 行，`_GraceHashSpill` 以 16 个长度前缀 pickle 分区文件保存 build/probe 双侧；`_grace_hash_join` 覆盖 build-right（`INNER`/`LEFT`）与 build-left（`INNER`）及复合键、NULL 键语义，EXPLAIN ANALYZE 输出 `Spill: Grace hash join 分区=16`；oracle `tests/unit/test_grace_hash_join_spill_oracle.py`（内存路径与落盘路径逐行等价 + 报告行）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
