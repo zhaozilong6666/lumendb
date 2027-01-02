@@ -548,6 +548,10 @@ ROLLBACK TO [SAVEPOINT] name;  -- 撤销到保存点，事务继续
 RELEASE [SAVEPOINT] name;       -- 释放保存点及其之后建立的保存点
 EXPLAIN <query>;          -- 计划树每行带 rows≈ / cpu≈ / confidence 估算
 EXPLAIN ANALYZE <query>;  -- 真正执行，计划树每行带 actual time / rows / loops
+EXPLAIN ROBUST <query>;   -- PAR²QO 式选择率不确定性敏感性画像（只读，不执行）：
+                          -- 在 0.25/0.5/1/2/4 五个选择率扰动点重绑查询，输出
+                          -- 估计代价/计划形状/索引路径与最大代价遗憾比
+                          -- （>1.5 判"敏感"）；不能与 ANALYZE 同用
                          -- 输出末尾附「计划质量告警」：估计行数与实际偏差 >10×
                          -- 的节点告警（SWatcher+/QPR-detection 式反馈闭环），
                          -- 给出 ANALYZE / SHOW INDEX/CLUSTER SUGGESTIONS 下一步

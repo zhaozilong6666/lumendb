@@ -314,6 +314,12 @@ def _predicate_column(expr) -> Optional[tuple]:
 
 
 def _stats_range_selectivity(catalog, ref: ColumnRef, schema: Schema, low, high) -> Optional[float]:
+    def _scale(value: Optional[float]) -> Optional[float]:
+        scale = getattr(catalog, "_selectivity_scale", 1.0)
+        if value is None or scale == 1.0:
+            return value
+        return min(max(value * scale, 1e-6), 1.0)
+
     try:
         index = schema.resolve(ref.table, ref.name)
     except BinderError:
@@ -325,20 +331,26 @@ def _stats_range_selectivity(catalog, ref: ColumnRef, schema: Schema, low, high)
     # 均匀假设更贴近真实 workload（Bespoke-Card 式）
     feedback = catalog.feedback.lookup(source, ref.name.lower(), "range", low)
     if feedback is not None:
-        return feedback
+        return _scale(feedback)
     try:
         stats = catalog.get_table(source).column_stats.get(ref.name.lower())
     except Exception:
         return None
     if stats is None:
         return None
-    return stats.range_selectivity(low, high)
+    return _scale(stats.range_selectivity(low, high))
 
 
 def _stats_equality_selectivity(
     catalog, ref: ColumnRef, schema: Schema, literal_value=None
 ) -> Optional[float]:
     """查某列等值选择率：查询反馈模型优先，其次 ANALYZE 统计。"""
+    def _scale(value: Optional[float]) -> Optional[float]:
+        scale = getattr(catalog, "_selectivity_scale", 1.0)
+        if value is None or scale == 1.0:
+            return value
+        return min(max(value * scale, 1e-6), 1.0)
+
     try:
         index = schema.resolve(ref.table, ref.name)
     except BinderError:
@@ -349,7 +361,7 @@ def _stats_equality_selectivity(
     if literal_value is not None:
         feedback = catalog.feedback.lookup(source, ref.name.lower(), "=", literal_value)
         if feedback is not None:
-            return feedback
+            return _scale(feedback)
     try:
         table = catalog.get_table(source)
     except Exception:
@@ -363,8 +375,8 @@ def _stats_equality_selectivity(
     if hint is not None and literal_value is not None:
         refined = hint(source, ref.name.lower(), literal_value, base)
         if refined is not None:
-            return refined
-    return base
+            return _scale(refined)
+    return _scale(base)
 
 
 def _pair_equality_correction(

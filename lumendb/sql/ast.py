@@ -1024,8 +1024,15 @@ class SetConstraints(Statement):
 
 @dataclass
 class Explain(Statement):
+    """``EXPLAIN [ROBUST] [ANALYZE] <query>``。
+
+    ``ROBUST`` 为 PAR²QO 式选择率敏感性探测：在多个选择率扰动点上重绑同一
+    查询，报告估计代价、访问路径与最大代价遗憾比，只读、不执行查询。
+    """
+
     statement: Statement
     analyze: bool = False
+    robust: bool = False
 
 
 @dataclass

@@ -7798,7 +7798,76 @@ class Executor:
             ),
         )
 
+    @staticmethod
+    def _walk_plan(node: PlanNode):
+        yield node
+        for child in node.children():
+            yield from Executor._walk_plan(child)
+
+    def _explain_robust(self, stmt: Explain) -> Result:
+        """``EXPLAIN ROBUST <query>``：PAR²QO 式选择率敏感性画像（只读）。
+
+        在均衡探测点 ``[0.25, 0.5, 1, 2, 4]`` 缩放谓词选择率，重新绑定同一
+        查询并记录每点估计代价、计划形状与访问路径；最大代价遗憾比
+        ``max/min`` 超过 1.5 判"敏感"，提示该计划对统计误差不稳。只探测不执行。
+        """
+        if stmt.analyze:
+            raise NotSupportedError(
+                "EXPLAIN ROBUST 不能与 ANALYZE 同用",
+                hint="用 EXPLAIN ROBUST <SELECT ...> 做只读敏感性画像",
+            )
+        if not isinstance(stmt.statement, Query):
+            raise NotSupportedError(
+                "EXPLAIN ROBUST 只支持 SELECT 查询",
+                detail=f"遇到 {type(stmt.statement).__name__}",
+            )
+        points = (0.25, 0.5, 1.0, 2.0, 4.0)
+        rows: list[tuple] = []
+        try:
+            for scale in points:
+                self._catalog._selectivity_scale = scale
+                plan, _cols = self.binder.bind_query(stmt.statement)
+                nodes = list(self._walk_plan(plan))
+                shape = "->".join(type(n).__name__ for n in nodes)
+                indexes = sorted({
+                    str(getattr(n, "index_name", ""))
+                    for n in nodes
+                    if getattr(n, "index_name", None)
+                })
+                rows.append(
+                    (
+                        scale,
+                        f"{plan.estimated.total:.1f}",
+                        shape,
+                        ", ".join(indexes) or "-",
+                        "",
+                    )
+                )
+        finally:
+            self._catalog._selectivity_scale = 1.0
+        costs = [float(r[1]) for r in rows]
+        best, worst = min(costs), max(costs)
+        regret = worst / best if best > 0 else 1.0
+        verdict = "稳定" if regret <= 1.5 else "敏感"
+        rows = [(r[0], r[1], r[2], r[3], verdict) for r in rows]
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("scale", TypeSpec(DataType.FLOAT)),
+                ColumnMeta("estimated_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("plan_shape", TypeSpec(DataType.TEXT)),
+                ColumnMeta("indexes", TypeSpec(DataType.TEXT)),
+                ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+            ],
+            tag=(
+                f"EXPLAIN ROBUST: {len(points)} 个选择率探测点，"
+                f"代价 {best:.1f}~{worst:.1f}，遗憾比 {regret:.2f}x（{verdict}）"
+            ),
+        )
+
     def _explain(self, stmt: Explain) -> Result:
+        if stmt.robust:
+            return self._explain_robust(stmt)
         inner = stmt.statement
         if isinstance(inner, Query):
             plan, cols = self.binder.bind_query(inner)

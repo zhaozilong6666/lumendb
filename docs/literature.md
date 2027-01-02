@@ -126,6 +126,10 @@
 - 依据：Li et al., *TKHist: Non-Uniform Histograms for Cardinality Estimation*（CIKM 2025, arXiv:2510.15368, doi:10.1145/3746252.3761219）——放宽等宽桶内均匀分布假设。
 - LumenDB 映射：`ColumnStats.bucket_quantiles` 随 ANALYZE 记录每数值桶的 `(q1,q2,q3)` 等频四分位并持久化，`range_selectivity` 按 4 个等频子区间积分（退化子区间按点质量处理），空则兼容旧均匀插值；oracle `tests/unit/test_nonuniform_histogram_oracle.py`（重尾空区间高估消除、点质量不丢、落盘重开、均匀分布负向对照）。
 
+### 17. 选择率扰动下的计划鲁棒画像（已落地）
+- 依据：Xiu et al. (Duke), *PAR²QO: Parametric Penalty-Aware Robust Query Optimization*（PVLDB 18(11):4532–4545, doi:10.14778/3749646.3749711）——均衡探测点上的计划惩罚画像量化统计误差风险。
+- LumenDB 映射：`EXPLAIN ROBUST <SELECT>` 在 `[0.25,0.5,1,2,4]` 选择率缩放点重绑查询，只读输出代价/计划形状/索引路径与遗憾比（>1.5 判敏感），与 `TUNE REGRESSIONS` 从事后自愈与事前画像两侧夹击；oracle `tests/unit/test_explain_robust_oracle.py`（自连接代价随扰动放大、全表扫描稳定对照、scale 不泄漏、ANALYZE/DML 拒绝）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

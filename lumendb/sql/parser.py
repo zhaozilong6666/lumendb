@@ -402,9 +402,17 @@ class Parser:
             return self._parse_set_constraints()
         if kw == "EXPLAIN":
             self._advance()
-            analyze = self._match_kw("ANALYZE") is not None
+            analyze = False
+            robust = False
+            while True:
+                if self._match_kw("ANALYZE") is not None:
+                    analyze = True
+                elif self._match_word("ROBUST") is not None:
+                    robust = True
+                else:
+                    break
             inner = self._parse_statement()
-            return Explain(inner, analyze=analyze)
+            return Explain(inner, analyze=analyze, robust=robust)
         if kw == "SHOW":
             self._advance()
             if self._match_kw("TABLES"):
