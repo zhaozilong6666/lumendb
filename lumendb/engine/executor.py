@@ -6882,6 +6882,28 @@ class Executor:
         from pathlib import Path as _Path
 
         queries = self._load_readonly_workload(stmt.verify_path)
+        # UTune / workload-drift 不确定性提示：若 VERIFY 用的只读 workload 与
+        # 当前执行窗口观测到的查询模板显著漂移（JSD ≥ 0.30），这次 A/B 的
+        # 结论对真实负载代表性不足；STRICT DRIFT 下拒绝，否则给 notice 提醒。
+        verify_select = self._sql_template_distribution([sql for sql, _ in queries])
+        current_select = self._sql_template_distribution(
+            [sql for sql in self._workload_log if sql.lstrip().upper().startswith("SELECT")]
+        )
+        drift_notice = None
+        if verify_select and current_select:
+            drift = self._jensen_shannon(verify_select, current_select)
+            if drift >= 0.30:
+                detail = (
+                    f"SQL 模板分布 JSD={drift:.4f} ≥ 0.30，A/B 结论不代表真实负载"
+                )
+                hint = "先执行该 workload 的语句或重新 CAPTURE WORKLOAD，再运行 TUNE"
+                if stmt.strict_drift:
+                    raise NotSupportedError(
+                        "VERIFY workload 与当前执行窗口显著漂移",
+                        detail=detail,
+                        hint=hint,
+                    )
+                drift_notice = f"注意：VERIFY workload 与当前窗口显著漂移（{detail}）；{hint}"
         before_list = self._workload_plan_cost(queries)
         before_cost = sum(before_list)
 
@@ -6985,6 +7007,7 @@ class Executor:
                 f"{result.tag}；A/B 估计代价 {before_cost:.1f} → {after_cost:.1f}"
                 f"（{verdict}）"
             ),
+            notice=drift_notice,
         )
 
     def _load_readonly_workload(self, path: str) -> list[tuple[str, Query]]:

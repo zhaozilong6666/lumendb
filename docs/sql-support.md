@@ -686,7 +686,7 @@ REPLAY WORKLOAD FROM '<path>' [REPORT '<out>'] [BASELINE '<baseline>'];
                          -- REPORT 落盘逐条耗时 JSONL（可作下一次 BASELINE）；
                          -- BASELINE 逐条比对 SQL/状态与耗时，输出 before_ms/
                          -- after_ms/speedup（1.2× 且 ≥0.05ms 判改善/回归）
-TUNE INDEXES [FOR table] [VERIFY '<workload>' [BUDGET n] [REPORT '<out>']];
+TUNE INDEXES [FOR table] [VERIFY '<workload>' [BUDGET n] [STRICT DRIFT] [REPORT '<out>']];
                           -- 把 SHOW INDEX SUGGESTIONS 的建议真正落成索引
                          -- （AutoIndexer 式自动索引落地）：先过不确定性门槛
                          -- （UTune 式——统计未采集或已过期时收益估计不可靠，跳过
@@ -701,7 +701,9 @@ TUNE INDEXES [FOR table] [VERIFY '<workload>' [BUDGET n] [REPORT '<out>']];
                            -- BUDGET n：Anytime/AutoIndexer 式贪心 what-if 子集
                            -- 选择，至多选 n 个边际估计代价下降为正的候选落地，
                            -- 避免"全量建议一把梭"带来的写放大；REPORT 落盘逐条
-                           -- 前后代价
+                           -- 前后代价；STRICT DRIFT：VERIFY 的 SELECT 模板分布
+                           -- 与当前执行窗口 JSD ≥ 0.30 时拒绝调优（默认仅 notice
+                           -- 提醒，UTune / workload-drift 不确定性门控）
 TUNE CLUSTER [FOR table];
                           -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
 TUNE STATISTICS [FOR table] [INVALIDATE FEEDBACK];

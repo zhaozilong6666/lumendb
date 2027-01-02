@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from lumendb.engine.database import Database
+from lumendb.errors import NotSupportedError
 
 
 def _db(tmp_path) -> Database:
@@ -102,5 +105,36 @@ def test_drift_insufficient_samples(tmp_path):
         _write_workload(base, "SELECT * FROM t WHERE id = 1")
         row = db.execute_one(f"SHOW WORKLOAD DRIFT USING '{base}'").rows[0]
         assert row[6] == "样本不足" and float(row[2]) == 0.0
+    finally:
+        db.close()
+
+
+def test_tune_verify_strict_drift_refuses_drifted_workload(tmp_path):
+    """STRICT DRIFT 下 A/B 门控拒绝显著漂移的 VERIFY workload（UTune 式）。"""
+    db = _db(tmp_path)
+    try:
+        wl = tmp_path / "old.jsonl"
+        _write_workload(wl, "SELECT * FROM t WHERE id = 1")
+        db.execute_one("SELECT * FROM t WHERE v = 9")
+        db.execute_one("ANALYZE t")
+        with pytest.raises(NotSupportedError, match="显著漂移"):
+            db.execute_one(f"TUNE INDEXES FOR t VERIFY '{wl}' STRICT DRIFT")
+        # 非严格模式只给 notice 提醒，不阻断既有调优路径
+        res = db.execute_one(f"TUNE INDEXES FOR t VERIFY '{wl}'")
+        assert res.notice and "显著漂移" in res.notice
+    finally:
+        db.close()
+
+
+def test_tune_verify_accepts_matching_workload(tmp_path):
+    """模板一致时不误拒，正常走代价 A/B 门控。"""
+    db = _db(tmp_path)
+    try:
+        wl = tmp_path / "match.jsonl"
+        _write_workload(wl, "SELECT * FROM t WHERE id = 7")
+        db.execute_one("SELECT * FROM t WHERE id = 7")
+        db.execute_one("ANALYZE t")
+        res = db.execute_one(f"TUNE INDEXES FOR t VERIFY '{wl}'")
+        assert "保留" in res.tag
     finally:
         db.close()

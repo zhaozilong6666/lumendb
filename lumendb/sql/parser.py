@@ -735,6 +735,7 @@ class Parser:
             verify_path = None
             report_path = None
             budget = None
+            strict_drift = False
             if self._match_word("VERIFY"):
                 if self._cur.kind != "string":
                     raise self._error("VERIFY 之后期望 workload 文件路径字符串")
@@ -748,6 +749,10 @@ class Parser:
                         budget = self._expect_int()
                         if budget < 1:
                             raise self._error("BUDGET 必须为正整数")
+                    elif self._match_word("STRICT") is not None:
+                        if not self._match_word("DRIFT"):
+                            raise self._error("STRICT 之后期望 DRIFT")
+                        strict_drift = True
                     else:
                         break
             return Tune(
@@ -757,6 +762,7 @@ class Parser:
                 report_path=report_path,
                 invalidate_feedback=invalidate_feedback,
                 budget=budget,
+                strict_drift=strict_drift,
             )
         if kw == "TRUNCATE":
             self._advance()
