@@ -100,6 +100,10 @@
 - 依据：*Are Learned DBMS Components Robust to Workload Drift?*（PACMMOD 2026, doi:10.1145/3802014）与 GenIA（TKDE 2026, doi:10.1109/tkde.2026.3698793）指出动态负载下旧反馈/索引决策会失效，需要先识别分布变化再动作。
 - LumenDB 映射：`SHOW WORKLOAD DRIFT USING '<baseline>' [FOR table]` 把基线 workload JSONL 与当前执行窗口归约为 SQL 模板分布，计算 Jensen-Shannon 散度与 L1 距离，输出新增/消失模板数与稳定/轻度漂移/显著漂移判定；oracle `tests/unit/test_workload_drift_oracle.py`（字面量归一化稳定、新模板显著漂移、FOR table 跨表隔离、样本不足）。
 
+### 11. 数值桶化查询反馈（已落地）
+- 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 Bespoke-Card 指出查询反馈应按值域分桶泛化到未见谓词，而非只记精确字面量。
+- LumenDB 映射：`_record_feedback` 以 ANALYZE 的 `min_value/max_value` 作数值边界，把等值/范围观测按 64 桶写入 `FeedbackModel`（越界夹边界桶、保留旧 `None` 键兼容），绑定器按桶查 EMA 选择率；oracle `tests/unit/test_bucketed_feedback_oracle.py`（同桶泛化与远桶隔离、等值双键、越界夹取、失效清空）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

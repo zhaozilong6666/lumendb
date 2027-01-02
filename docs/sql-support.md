@@ -620,10 +620,12 @@ SHOW COLUMN PAIR STATISTICS [FOR table];
                          -- corr=ndv_a·ndv_b/ndv(a,b) + 强相关/相关/独立
                          -- 判定；抽样 ANALYZE 不留列对统计
 SHOW QUERY FEEDBACK [FOR table];
-                         -- Bespoke-Card 式 EMA 选择率反馈的只读观测视图
-                         -- （table/column/op/value_bucket/selectivity）；
-                         -- EXPLAIN ANALYZE 写入，ANALYZE 保留，
-                         -- TRUNCATE/CLUSTER 等表大改清空
+                          -- Bespoke-Card 式 EMA 选择率反馈的只读观测视图
+                          -- （table/column/op/value_bucket/selectivity）；
+                          -- 数值列按 ANALYZE 值域分 64 桶（同桶邻近常量
+                          -- 共享观测，越界夹边界桶），等值保留 None 兼容键；
+                          -- EXPLAIN ANALYZE 写入，ANALYZE 保留，
+                          -- TRUNCATE/CLUSTER 等表大改清空
 SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、

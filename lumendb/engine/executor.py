@@ -1337,13 +1337,53 @@ class Executor:
                             return
                         sel = out[2] / denominator
                         if 0.0 < sel < 1.0:
+                            try:
+                                stats_map = self._catalog.get_table(child.table).column_stats
+                            except Exception:
+                                stats_map = {}
+                            eq_values = {
+                                c.lower(): v
+                                for c, op, v in child.range_hints
+                                if op == "="
+                                and isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                            }
+
+                            def _numeric_bounds(column: str):
+                                stats = stats_map.get(column.lower())
+                                if stats is None:
+                                    return None
+                                lo, hi = stats.min_value, stats.max_value
+                                if (
+                                    isinstance(lo, (int, float))
+                                    and isinstance(hi, (int, float))
+                                    and not isinstance(lo, bool)
+                                    and not isinstance(hi, bool)
+                                    and hi > lo
+                                ):
+                                    return (float(lo), float(hi))
+                                return None
+
                             for column in child.eq_hints:
                                 self._catalog.feedback.record(
                                     table, column, "=", None, sel
                                 )
+                                eq_value = eq_values.get(column.lower())
+                                if eq_value is not None:
+                                    self._catalog.feedback.record(
+                                        table, column, "=", eq_value, sel,
+                                        numeric_bounds=_numeric_bounds(column),
+                                    )
                             for column, op, value in child.range_hints:
+                                bounds = (
+                                    _numeric_bounds(column)
+                                    if isinstance(value, (int, float))
+                                    and not isinstance(value, bool)
+                                    else None
+                                )
                                 self._catalog.feedback.record(
-                                    table, column, op, value, sel
+                                    table, column, op, value, sel,
+                                    numeric_bounds=bounds,
                                 )
             for child in node.children():
                 walk(child)
