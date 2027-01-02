@@ -280,6 +280,10 @@ class TableDef:
     stats_rows: int = -1
     #: ANALYZE 实际参与列统计的样本行数；0 表示全量扫描。
     stats_sample_rows: int = 0
+    #: 全量 ANALYZE 采到的高频列对联合 NDV（key 为排序后的 "a|b"）。
+    #: 用于相关列的等值合取选择率修正（Metis 式 workload 驱动多维统计），
+    #: 有界（每表最多 4 对），随目录落盘；空表示无可用列对统计。
+    pair_ndv: dict[str, int] = field(default_factory=dict)
     #: 自上次 ANALYZE 以来被 DML 改动的行数（内存账，不落盘）：自动统计
     #: 触发阈值用它判断。显式事务里不触发，统计等事务外的下一条自动提交语句。
     rows_modified_since_analyze: int = 0
@@ -357,6 +361,7 @@ class TableDef:
             "column_stats": {k: v.to_json() for k, v in self.column_stats.items()},
             "stats_rows": self.stats_rows,
             "stats_sample_rows": self.stats_sample_rows,
+            "pair_ndv": dict(self.pair_ndv),
             "indexes": {k: v.to_json() for k, v in self.indexes.items()},
             "checks": {k: v.to_json() for k, v in self.checks.items()},
             "foreign_keys": {
@@ -378,6 +383,10 @@ class TableDef:
             },
             stats_rows=int(data.get("stats_rows", -1)),
             stats_sample_rows=int(data.get("stats_sample_rows", 0)),
+            pair_ndv={
+                str(k): int(v)
+                for k, v in data.get("pair_ndv", {}).items()
+            },
             indexes={
                 k: IndexDef.from_json(v) for k, v in data.get("indexes", {}).items()
             },

@@ -841,6 +841,11 @@ PostgreSQL `compute_scalar_stats` 分三种情形外推：样本里没有任何�
 等值谓词
 （`col = 常量`）不再固定使用 0.1，而是优先用
 `(1 - null_frac) / n_distinct`；没有 ANALYZE 统计时仍回退默认选择率。
+全量 `ANALYZE` 另对 workload 热列对（每表有界 top-4，复合索引列补充）
+采集精确联合 NDV `pair_ndv`，随目录持久化；同表两列等值合取的独立性假设
+乘相关因子 `ndv_a·ndv_b / ndv(a,b)`（夹在 `[1, min(ndv_a, ndv_b)]`）：
+独立列退化为原估算，函数依赖 `a = b` 时不再把整表低估成极少行。
+抽样 ANALYZE 不采二维统计，避免不可靠外推。
 
 数值列记录 `min_value` / `max_value` 和一个 16 桶等宽直方图；字符串列记录
 首尾值和 16 桶等频直方图（桶边界取排序后的实际值）。范围谓词

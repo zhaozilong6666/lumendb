@@ -360,6 +360,60 @@ def _stats_equality_selectivity(
     return stats.equality_selectivity
 
 
+def _pair_equality_correction(
+    catalog, schema: Schema, left_expr, right_expr, left_sel: float, right_sel: float
+) -> Optional[float]:
+    """列对联合 NDV 修正两个不同列上的等值合取（Metis 式多维统计）。
+
+    独立假设给出 ``s_a · s_b = 1/(ndv_a · ndv_b)``；用全量 ANALYZE 采到的
+    联合 NDV ``ndv(a,b)`` 得相关因子 ``corr = ndv_a·ndv_b / ndv(a,b)``
+    （夹在 ``[1, min(ndv_a, ndv_b)]``），修正后 ``s_a·s_b·corr``：
+    - 独立列 ``ndv(a,b) ≈ ndv_a·ndv_b`` → corr≈1，退回独立假设；
+    - 函数依赖 ``a = b`` → ``ndv(a,b) = ndv_a = ndv_b`` → corr=ndv_a，
+      估算回到 ``1/ndv_a``，不再把 1000 行估成 1 行。
+    只用于同表两列等值合取；OR/范围/跨表保持原语义。
+    """
+    if schema is None:
+        return None
+    if not (
+        isinstance(left_expr, BinaryOp)
+        and left_expr.op == "="
+        and isinstance(right_expr, BinaryOp)
+        and right_expr.op == "="
+    ):
+        return None
+    lref, _ = _column_literal_pair(left_expr)
+    rref, _ = _column_literal_pair(right_expr)
+    if lref is None or rref is None or lref.name.lower() == rref.name.lower():
+        return None
+    try:
+        li = schema.resolve(lref.table, lref.name)
+        ri = schema.resolve(rref.table, rref.name)
+    except BinderError:
+        return None
+    lsource = schema.columns[li].source_table
+    rsource = schema.columns[ri].source_table
+    if lsource is None or lsource != rsource:
+        return None
+    try:
+        table = catalog.get_table(lsource)
+    except Exception:
+        return None
+    la = table.column_stats.get(lref.name.lower())
+    rb = table.column_stats.get(rref.name.lower())
+    if la is None or rb is None or la.n_distinct <= 0 or rb.n_distinct <= 0:
+        return None
+    key = "|".join(sorted((lref.name.lower(), rref.name.lower())))
+    pair_ndv = table.pair_ndv.get(key)
+    if not pair_ndv or pair_ndv <= 0:
+        return None
+    corr = min(
+        max((la.n_distinct * rb.n_distinct) / pair_ndv, 1.0),
+        float(min(la.n_distinct, rb.n_distinct)),
+    )
+    return min(1.0, left_sel * right_sel * corr)
+
+
 class Schema:
     """一行数据的列布局，用于把名字解析成下标。"""
 
@@ -4045,6 +4099,11 @@ class Binder:
                 lc, rc = _predicate_column(expr.left), _predicate_column(expr.right)
                 if lc is not None and lc == rc:
                     return min(left, right)
+                adjusted = _pair_equality_correction(
+                    self.catalog, schema, expr.left, expr.right, left, right
+                )
+                if adjusted is not None:
+                    return adjusted
                 return left * right
             if expr.op == "OR":
                 left = self._predicate_selectivity(expr.left, schema)

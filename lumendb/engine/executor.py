@@ -4961,6 +4961,7 @@ class Executor:
                             )
                 table.column_stats[column.name] = stats
                 analyzed_columns += 1
+            table.pair_ndv = self._collect_pair_ndv(table, rows) if stmt.sample is None else {}
         self._persist_catalog(txn)
         return Result(
             affected=total_rows,
@@ -4988,6 +4989,40 @@ class Executor:
                 + "统计只影响估算，不改变结果"
             ),
         )
+
+    def _collect_pair_ndv(self, table: TableDef, rows: list[list]) -> dict[str, int]:
+        """全量 ANALYZE 时采集 workload 热列对的联合 NDV（Metis 式多维统计）。
+
+        列对来自真实 workload 中同一 Scan 的等值共现（``_workload_pairs``），
+        复合索引列作补充；有界 top-4，避免目录膨胀。联合 NDV 让相关列上的
+        等值合取不再被独立性假设低估（如 ``a = b`` 时 ndv(a,b)=ndv(a)）。
+        抽样 ANALYZE 不采：样本 singletons 外推到二维不可靠，宁可留空。
+        """
+        name_by_lower = {c.name.lower(): c.name for c in table.columns}
+        candidates: list[tuple[int, tuple[str, str]]] = []
+        for pair, count in self._workload_pairs.get(table.name.lower(), {}).items():
+            if len(pair) == 2 and all(c in name_by_lower for c in pair):
+                candidates.append((-count, pair))
+        for idx in table.indexes.values():
+            if len(idx.columns) >= 2:
+                pair = tuple(sorted(c.lower() for c in idx.columns[:2]))
+                if all(c in name_by_lower for c in pair):
+                    candidates.append((0, pair))
+        result: dict[str, int] = {}
+        for _neg, pair in sorted(candidates, key=lambda item: (item[0], item[1]))[:4]:
+            left, right = (name_by_lower[c] for c in pair)
+            li, ri = table.column_index(left), table.column_index(right)
+            seen: set[object] = set()
+            for values in rows:
+                a, b = values[li], values[ri]
+                if a is None or b is None:
+                    continue
+                try:
+                    seen.add((a, b))
+                except TypeError:
+                    seen.add((repr(a), repr(b)))
+            result[f"{left.lower()}|{right.lower()}"] = len(seen)
+        return result
 
     def _reindex(self, stmt: Reindex, txn: Transaction) -> Result:
         """按堆表当前内容重建索引：只保留当前可见的版本，回收稀疏页。"""
