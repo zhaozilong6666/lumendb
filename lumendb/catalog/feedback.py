@@ -27,6 +27,10 @@ class FeedbackModel:
         self._ndv_factor: dict[tuple[str, str], float] = {}
         #: 每列 NDV 观测次数
         self._ndv_observations: dict[tuple[str, str], int] = {}
+        #: 等值连接键集合级校准：canonical ((table, col), ...) -> EMA(实际/估计)
+        self._join_factor: dict[tuple[tuple[str, str], ...], float] = {}
+        #: 每个连接键集合的观测次数
+        self._join_observations: dict[tuple[tuple[str, str], ...], int] = {}
 
     def record(
         self,
@@ -93,6 +97,12 @@ class FeedbackModel:
                 self._ndv_factor.pop(key, None)
             for key in [k for k in self._ndv_observations if k[0] == table.lower()]:
                 self._ndv_observations.pop(key, None)
+            for key in [
+                k for k in self._join_factor
+                if any(any(t == table.lower() for t, _ in pair) for pair in k)
+            ]:
+                self._join_factor.pop(key, None)
+                self._join_observations.pop(key, None)
 
     def record_ndv(
         self,
@@ -136,6 +146,60 @@ class FeedbackModel:
                         self._ndv_observations.get((tname, col), 0),
                     )
                 )
+            return out
+
+    @staticmethod
+    def canonical_join_keys(
+        keys,
+    ) -> tuple[tuple[str, str], ...]:
+        """把等值连接键对规范化为与左右顺序无关的唯一键。"""
+        return tuple(
+            sorted(
+                {
+                    tuple(sorted(((ta.lower(), ca.lower()), (tb.lower(), cb.lower()))))
+                    for ((ta, ca), (tb, cb)) in keys
+                }
+            )
+        )
+
+    def record_join(
+        self, keys, *, actual: float, estimated: float
+    ) -> None:
+        """用 EXPLAIN ANALYZE 的真实连接输出行数校准连接基数（ISOMER 式反馈）。"""
+        canonical = self.canonical_join_keys(keys)
+        if not canonical or actual <= 0 or estimated <= 0:
+            return
+        ratio = min(max(actual / estimated, 0.05), 20.0)
+        with self._lock:
+            self._join_observations[canonical] = (
+                self._join_observations.get(canonical, 0) + 1
+            )
+            prev = self._join_factor.get(canonical)
+            self._join_factor[canonical] = (
+                ratio if prev is None else 0.4 * ratio + 0.6 * prev
+            )
+
+    def join_factor(self, keys) -> float:
+        """返回等值连接键集合的乘性校正因子；无观测时为 1.0。"""
+        canonical = self.canonical_join_keys(keys)
+        with self._lock:
+            return self._join_factor.get(canonical, 1.0)
+
+    def join_entries(
+        self, table: Optional[str] = None
+    ) -> list[tuple[str, float, int]]:
+        """只读导出连接反馈视图 ``(join_keys, factor, observations)``。"""
+        with self._lock:
+            out: list[tuple[str, float, int]] = []
+            for keys, factor in sorted(self._join_factor.items()):
+                if table is not None and not any(
+                    any(t == table.lower() for t, _ in pair) for pair in keys
+                ):
+                    continue
+                label = ", ".join(
+                    f"{a}.{b} = {c}.{d}" for (a, b), (c, d) in keys
+                )
+                out.append((label, float(factor), self._join_observations.get(keys, 0)))
             return out
 
     def entries(

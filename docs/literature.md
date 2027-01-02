@@ -134,6 +134,10 @@
 - 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 AdaNDV（VLDB 2025, arXiv:2502.16190）——连接基数应来自列级 NDV 与查询反馈，而非固定选择率常量。
 - LumenDB 映射：`cost.join_equality_selectivity` 在 ANALYZE 列统计齐备时按 `∏ 1/max(ndv_l, ndv_r)` 估（夹 `[1e-6, 1]`），绑定器 `_join_ndv_pairs` 叠加 AdaNDV 校准系数并接入 4 处主连接估算；未 ANALYZE 回退旧式（0.1/键，下限 0.01）；EXPLAIN 标注「NDV 感知选择率」；xBound 下界裁剪 oracle 用 `catalog._ndv_join_estimation=False` 隔离测试；oracle `tests/unit/test_ndv_join_cardinality_oracle.py`（唯一键不 10× 高估、低 NDV 不 20× 低估、未统计回退、校准因子生效）。
 
+### 19. 等值连接基数反馈闭环（已落地）
+- 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 LEO（SIGMOD 2003, doi:10.1145/872757.872770）——连接基数误差来自列间相关与偏斜，应由真实执行反馈按连接键集合校准。
+- LumenDB 映射：`EXPLAIN ANALYZE` 经 `_record_join_feedback` 对 INNER 哈希连接按规范化 `(table,col)` 键集合 EMA 记 `实际输出/估计输出`（夹 `[0.05, 20]`），`Scan.alias` 还原别名；`SHOW JOIN FEEDBACK [FOR table]` 只读暴露；绑定器 `_ndv_join_estimate` 将该因子乘入 `join_estimate(selectivity_scale=...)`；oracle `tests/unit/test_join_feedback_oracle.py`（相关双键 10× 低估经一次观测校准到真值、别名/方向归一化、EMA 与清空）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

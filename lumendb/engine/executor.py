@@ -101,6 +101,7 @@ from ..sql.ast import (
     ShowColumnPairStatistics,
     ShowQueryFeedback,
     ShowNdvCalibration,
+    ShowJoinFeedback,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -560,6 +561,8 @@ class Executor:
                 return self._show_query_feedback(stmt)
             if isinstance(stmt, ShowNdvCalibration):
                 return self._show_ndv_calibration(stmt)
+            if isinstance(stmt, ShowJoinFeedback):
+                return self._show_join_feedback(stmt)
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
             if isinstance(stmt, ShowWorkloadDrift):
@@ -1436,6 +1439,57 @@ class Executor:
                             col,
                             actual=float(out[2]),
                             estimated=stats.n_distinct if stats else None,
+                        )
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+
+    def _record_join_feedback(self, plan: PlanNode, profile: dict[int, list]) -> None:
+        """EXPLAIN ANALYZE 对内连接键集合记录真实输出行数 / 估计行数（ISOMER 式）。
+
+        只记 INNER + 等值哈希键 + 两侧都能追溯到基表的连接；别名通过子树的
+        ``Scan.alias`` 还原。反馈按规范化键集合作乘性因子纠正列间相关性/
+        数据偏斜带来的残余基数误差，``SHOW JOIN FEEDBACK`` 只读暴露。
+        """
+        def _scan_map(node: PlanNode) -> dict[str, str]:
+            out: dict[str, str] = {}
+
+            def walk(n: PlanNode) -> None:
+                if isinstance(n, Scan) and n.table:
+                    table = n.table.lower()
+                    out[table] = table
+                    if n.alias:
+                        out[n.alias.lower()] = table
+                for child in n.children():
+                    walk(child)
+
+            walk(node)
+            return out
+
+        def walk(node: PlanNode) -> None:
+            if (
+                isinstance(node, Join)
+                and node.kind == "INNER"
+                and node.hash_keys
+                and node.join_eqs
+            ):
+                out = profile.get(id(node))
+                est = node.estimated.rows if node.estimated else 0.0
+                if out is not None and out[2] > 0 and est > 0:
+                    alias_map = _scan_map(node)
+                    bases = set(alias_map.values())
+                    pairs = []
+                    for (ta, ca), (tb, cb) in node.join_eqs:
+                        ba = alias_map.get(ta.lower())
+                        bb = alias_map.get(tb.lower())
+                        if ba is None or bb is None or ba not in bases or bb not in bases:
+                            pairs = []
+                            break
+                        pairs.append(((ba, ca.lower()), (bb, cb.lower())))
+                    if pairs:
+                        self._catalog.feedback.record_join(
+                            pairs, actual=float(out[2]), estimated=float(est)
                         )
             for child in node.children():
                 walk(child)
@@ -6179,6 +6233,19 @@ class Executor:
             tag=f"NDV CALIBRATION: {len(entries)} 列已校准",
         )
 
+    def _show_join_feedback(self, stmt: ShowJoinFeedback) -> Result:
+        """``SHOW JOIN FEEDBACK [FOR table]``：连接基数 EMA 校正只读视图。"""
+        entries = self._catalog.feedback.join_entries(stmt.table)
+        return Result(
+            rows=[(label, f"{f:.4f}", n) for label, f, n in entries],
+            columns=[
+                ColumnMeta("join_keys", TypeSpec(DataType.TEXT)),
+                ColumnMeta("factor", TypeSpec(DataType.TEXT)),
+                ColumnMeta("observations", TypeSpec(DataType.INT)),
+            ],
+            tag=f"JOIN FEEDBACK: {len(entries)} 组连接键已校准",
+        )
+
     def _show_tuning_history(self, stmt: ShowTuningHistory) -> Result:
         """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
         rows = [
@@ -7916,6 +7983,7 @@ class Executor:
                     elapsed = (time.perf_counter() - started) * 1000
                     self._record_feedback(plan, profile)
                     self._record_ndv_feedback(plan, profile)
+                    self._record_join_feedback(plan, profile)
                     # 计划回归检测（QPR-detection 式）：按计划形状记执行样本
                     self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))

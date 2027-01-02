@@ -445,12 +445,39 @@ def _ndv_join_estimate(
         return join_estimate(
             left, right, equi_keys=len(keys), build_side=build_side
         )
+    canonical: Optional[tuple[tuple[tuple[str, str], tuple[str, str]], ...]] = None
+    if keys:
+        pairs = []
+        for li, ri in keys:
+            if li >= len(left_schema.columns) or ri >= len(right_schema.columns):
+                pairs = []
+                break
+            lcol, rcol = left_schema.columns[li], right_schema.columns[ri]
+            if not lcol.source_table or not rcol.source_table:
+                pairs = []
+                break
+            pairs.append(
+                (
+                    (lcol.source_table.lower(), lcol.name.lower()),
+                    (rcol.source_table.lower(), rcol.name.lower()),
+                )
+            )
+        if pairs:
+            canonical = tuple(sorted({tuple(sorted(p)) for p in pairs}))
+    feedback = getattr(catalog, "feedback", None)
+    scale = 1.0
+    if canonical is not None and feedback is not None and hasattr(feedback, "join_factor"):
+        try:
+            scale = feedback.join_factor(canonical)
+        except Exception:
+            scale = 1.0
     return join_estimate(
         left,
         right,
         equi_keys=len(keys),
         build_side=build_side,
         ndv_pairs=_join_ndv_pairs(catalog, left_schema, right_schema, keys),
+        selectivity_scale=scale,
     )
 
 

@@ -1197,6 +1197,13 @@ class ShowNdvCalibration(Statement):
 
 
 @dataclass
+class ShowJoinFeedback(Statement):
+    """``SHOW JOIN FEEDBACK [FOR table]``：等值连接基数反馈只读视图。"""
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowTuningHistory(Statement):
     """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
 

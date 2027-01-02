@@ -636,6 +636,12 @@ SHOW NDV CALIBRATION [FOR table];
                           -- 执行无过滤单列 GROUP BY 时以精确输出行数作真值，
                           -- EMA 记 实际/估计；抽样 ANALYZE 与零成本 NDV
                           -- 刷新按因子缩放，全量 ANALYZE 真值不受影响；只读
+SHOW JOIN FEEDBACK [FOR table];
+                          -- ISOMER 式等值连接基数反馈只读视图（join_keys/
+                          -- factor/observations）：EXPLAIN ANALYZE 对 INNER
+                          -- 哈希连接按规范化连接键集合 EMA 记 实际/估计；
+                          -- 别名还原到基表名，后续 EXPLAIN 用该因子纠正
+                          -- 列间相关与数据偏斜；只读
 SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、

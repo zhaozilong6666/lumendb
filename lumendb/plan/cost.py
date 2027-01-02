@@ -252,6 +252,7 @@ def join_estimate(
     equi_keys: int = 0,
     build_side: str = "right",
     ndv_pairs: Optional[Sequence[tuple[int, int]]] = None,
+    selectivity_scale: float = 1.0,
 ) -> CostEstimate:
     """连接估算。
 
@@ -261,14 +262,17 @@ def join_estimate(
     为什么没有走嵌套循环、build 又是哪一侧。
     """
     if equi_keys > 0:
-        rows = _positive(
-            left.rows * right.rows * join_equality_selectivity(equi_keys, ndv_pairs)
-        )
+        sel = join_equality_selectivity(equi_keys, ndv_pairs)
+        if selectivity_scale != 1.0:
+            sel = max(MIN_JOIN_SELECTIVITY, min(1.0, sel * selectivity_scale))
+        rows = _positive(left.rows * right.rows * sel)
         cpu = left.cpu + right.cpu + left.rows + right.rows
         algorithm = "hash"
         reason = f"哈希连接：{equi_keys} 个等值键；build={build_side}"
         if ndv_pairs:
             reason += "；NDV 感知选择率"
+        if selectivity_scale != 1.0:
+            reason += f"；连接反馈×{selectivity_scale:.2f}"
     else:
         rows = _positive(left.rows * right.rows)
         cpu = left.cpu + right.cpu + left.rows * right.rows
