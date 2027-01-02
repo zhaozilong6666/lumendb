@@ -330,12 +330,13 @@ class BPlusTree:
         return key, rid, pos + LEAF_RID_SIZE
 
     def _leaf_bisect(self, page: Page, key: tuple) -> int:
-        """页内二分：返回第一个 ``>= key`` 的槽位下标。"""
+        """页内二分：返回第一个 ``>= key`` 的槽位下标（短键按前缀比较）。"""
         lo, hi = 0, self._nkeys(page)
+        width = len(key)
         while lo < hi:
             mid = (lo + hi) // 2
             k, _, _ = self._leaf_key_at(page, mid)
-            if k < key:
+            if k[:width] < key:
                 lo = mid + 1
             else:
                 hi = mid
@@ -724,6 +725,9 @@ class BPlusTree:
     # ------------------------------------------------------------------
 
     def _child_index(self, keys: list, key: tuple) -> int:
+        width = len(key)
+        if keys and len(keys[0]) > width:
+            return bisect.bisect_right([k[:width] for k in keys], key)
         return bisect.bisect_right(keys, key)
 
     def _descend(self, key: tuple) -> Page:
@@ -1821,14 +1825,16 @@ class BPlusTree:
                 for k, rid in zip(keys, rids):
                     prefix = k[:width]
                     if low is not None:
-                        if prefix < low:
+                        # 边界允许比完整索引列短：用于复合索引的最左前缀等值，
+                        # 如 (a,b) 上的 low=high=(7,) 命中所有 (7,*) 键。
+                        if prefix[: len(low)] < low:
                             continue
-                        if not low_inclusive and prefix == low:
+                        if not low_inclusive and prefix[: len(low)] == low:
                             continue
                     if high is not None:
-                        if prefix > high:
+                        if prefix[: len(high)] > high:
                             return
-                        if not high_inclusive and prefix == high:
+                        if not high_inclusive and prefix[: len(high)] == high:
                             return
                     last_key = k
                     yield k, rid

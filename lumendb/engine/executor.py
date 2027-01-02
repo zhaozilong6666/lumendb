@@ -7152,6 +7152,8 @@ class Executor:
         B+ 树。这样避免"全量建议一把梭"造成的过度建索引。
         ``tolerance``（Esc, VLDB 2025）：边际收益 ≤ 首轮收益 × tolerance 时
         提前停止，避免收益递减段继续付写放大与 what-if 成本。
+        ``prefix dominance``（AutoAdmin/DB2 索引合并）：已选复合索引
+        ``(a,b)`` 覆盖其前缀 ``(a)`` 的读收益，剔除被支配候选以省预算。
         """
         pool: list[tuple[str, tuple[str, ...]]] = []
         for table in tables:
@@ -7171,7 +7173,23 @@ class Executor:
         current = sum(self._workload_plan_cost(queries))
         first_gain: Optional[float] = None
         early_notice = None
+        prune_notices: list[str] = []
         for _ in range(budget):
+            # 复合索引覆盖前缀候选：剪掉被支配项，避免浪费预算与额外写放大
+            before = len(remaining)
+            remaining = [
+                item for item in remaining
+                if not any(
+                    ct == item[0]
+                    and len(cc) > len(item[1])
+                    and cc[: len(item[1])] == item[1]
+                    for ct, cc in chosen
+                )
+            ]
+            if len(remaining) < before:
+                prune_notices.append(
+                    f"前缀支配剪枝：剔除 {before - len(remaining)} 个被复合索引覆盖的候选"
+                )
             best: Optional[tuple[float, tuple[str, tuple[str, ...]]]] = None
             for item in remaining:
                 tname, cols = item
@@ -7214,7 +7232,8 @@ class Executor:
             remaining.remove(best[1])
             if first_gain is None:
                 first_gain = best[0]
-        return chosen, early_notice
+        notices = prune_notices + ([early_notice] if early_notice else [])
+        return chosen, "；".join(notices) or None
 
     def _tune_indexes_verified(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE INDEXES ... VERIFY '<workload>'``：代价 A/B 门控与回滚。

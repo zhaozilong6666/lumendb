@@ -731,11 +731,13 @@ TUNE INDEXES [FOR table] [VERIFY '<workload>' [BUDGET n [TOLERANCE ε]] [STRICT 
                            -- BUDGET n：Anytime/AutoIndexer 式贪心 what-if 子集
                            -- 选择，至多选 n 个边际估计代价下降为正的候选落地，
                            -- 避免"全量建议一把梭"带来的写放大；TOLERANCE ε
-                           -- （Esc, VLDB 2025）：边际收益 ≤ ε×首轮收益时早停
-                           -- 并在 notice 报告，ε=0 跑满预算；REPORT 落盘逐条
-                           -- 前后代价；STRICT DRIFT：VERIFY 的 SELECT 模板分布
-                           -- 与当前执行窗口 JSD ≥ 0.30 时拒绝调优（默认仅 notice
-                           -- 提醒，UTune / workload-drift 不确定性门控）
+                            -- （Esc, VLDB 2025）：边际收益 ≤ ε×首轮收益时早停
+                            -- 并在 notice 报告，ε=0 跑满预算；REPORT 落盘逐条
+                            -- 前后代价；STRICT DRIFT：VERIFY 的 SELECT 模板分布
+                            -- 与当前执行窗口 JSD ≥ 0.30 时拒绝调优（默认仅 notice
+                            -- 提醒，UTune / workload-drift 不确定性门控）；
+                            -- 前缀支配剪枝：已选复合索引覆盖的前缀候选自动剔除
+                            -- 并在 notice 报告（复合索引支持最左前缀等值查找）
 TUNE CLUSTER [FOR table];
                           -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
 TUNE REGRESSIONS [FOR table];

@@ -3706,11 +3706,13 @@ class Binder:
             return None
 
         table = self.catalog.get_table(scan.table)
-        index = table.index_for_columns((left.name.lower(),))
-        if index is None:
+        try:
+            # 列别名（如 SELECT x AS code FROM users x WHERE code=1）需还原基表列名
+            col_name = schema.columns[schema.resolve(left.table, left.name)].name.lower()
+            column = table.column(col_name)
+        except (BinderError, KeyError):
             return None
-
-        column = table.column(left.name.lower())
+        index = table.index_for_columns((col_name,))
         if not _literal_type_matches_column(column.type, right.value):
             return None
         try:
@@ -3724,6 +3726,49 @@ class Binder:
             or EQ_SELECTIVITY
         )
         seq_estimate = filter_estimate(base, selectivity)
+        if index is None:
+            # B+ 树最左前缀：复合索引 (k, v) 也能服务单列 k = 常量，
+            # 用短边界 (value,) 扫出所有 (value, *) 键，执行器按 prefix_equal 复核。
+            index = next(
+                (
+                    idx for idx in table.indexes.values()
+                    if len(idx.columns) > 1 and idx.columns[0].lower() == col_name
+                ),
+                None,
+            )
+            if index is None:
+                return None
+            estimate = index_access_estimate(
+                base, selectivity, algorithm="index_range"
+            )
+            if self._index_subtree_total(estimate) >= seq_estimate.total:
+                self._note_index_rejected(scan, "等值前缀", estimate, seq_estimate)
+                return None
+            return IndexRange(
+                columns=scan.columns,
+                table=scan.table,
+                alias=scan.alias,
+                index_name=index.name,
+                index_columns=index.columns,
+                low=(value,),
+                high=(value,),
+                low_inclusive=True,
+                high_inclusive=True,
+                prefix_equal=(value,),
+                as_of_lsn=scan.as_of_lsn,
+                as_of_time=scan.as_of_time,
+                estimated=CostEstimate(
+                    rows=estimate.rows,
+                    cpu=estimate.cpu,
+                    confidence=estimate.confidence,
+                    algorithm=estimate.algorithm,
+                    reason=(
+                        f"等值谓词命中复合索引最左前缀；SeqScan≈{base.rows:.0f} → "
+                        f"IndexRange≈{estimate.rows:.0f}"
+                        f"；代价 index≈{self._index_subtree_total(estimate):.0f} < seq≈{seq_estimate.total:.0f}"
+                    ),
+                ),
+            )
         estimate = index_access_estimate(
             base, selectivity, algorithm="index_lookup"
         )

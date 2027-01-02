@@ -142,6 +142,10 @@
 - 依据：Moerkotte, Neumann & Steidl, *Preventing Bad Plans by Bounding the Impact of Cardinality Estimation Errors*（VLDB 2009, doi:10.14778/1687627.1687674）——q-error 沿计划树向上传播，最深层首个超阈值算子即误差源头。
 - LumenDB 映射：`_plan_quality_warnings` 按树深度收集偏差 >10× 的节点，把最深的标为「【误差源头】」、其余标为「（上游级联）」，保留 ANALYZE / 索引建议动作；oracle `tests/unit/test_cardinality_error_attribution_oracle.py`（Filter→Project 级联、ANALYZE 负向对照、单偏差与多分支最深根因）。
 
+### 21. B+ 树最左前缀与索引前缀支配剪枝（已落地）
+- 依据：AutoAdmin/DB2 自动索引设计的列序与索引合并/支配原则——等值前缀 + 范围/后缀列构成的复合索引覆盖其前缀单列索引的读收益，冗余前缀只增写放大。
+- LumenDB 映射：`BPlusTree._child_index` / `_leaf_bisect` / `scan_range` 支持短前缀边界，`_try_index_lookup` 在缺单列索引时以 `(value,)` 短边界 + `prefix_equal` 走 `IndexRange` 命中复合索引最左前缀；`_greedy_index_candidates` 每轮剪掉已被选中复合索引覆盖的前缀候选并在 notice 报告；oracle `tests/unit/test_index_dominance_pruning_oracle.py`（前缀剪枝与 notice、前缀查询复用复合索引且结果等价、非前缀候选不剪枝）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |
