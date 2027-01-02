@@ -6378,7 +6378,11 @@ class Executor:
             if median <= 0:
                 continue
             if latest > median * 2:
-                if table is not None and table.lower() not in str(fingerprint).lower():
+                # 按计划指纹里的真实表名精确过滤：直接对 str(fingerprint) 做子串
+                # 匹配会让 "t" 命中 "Aggregate"/"Filter"，把别的表误算进来。
+                if table is not None and table.lower() not in {
+                    name.lower() for name in self._fingerprint_tables(fingerprint)
+                }:
                     continue
                 out.append((fingerprint, latest, median, latest / median))
         out.sort(key=lambda item: -item[3])
@@ -6706,6 +6710,52 @@ class Executor:
             ],
         )
 
+    def _tune_regressions(self, stmt: Tune, txn: Transaction) -> Result:
+        """``TUNE REGRESSIONS [FOR table]``：回归诊断驱动的统计自愈。
+
+        QPR-detection 哨兵发现"同一计划突然变慢"后，诊断若指向统计未采集/
+        过期，直接对受影响表 ``ANALYZE``，并清掉该计划的旧样本——避免旧慢
+        样本让哨兵在统计已刷新后继续重复报警。其它归因（数据增长/索引变化）
+        不盲目重采，明确列出待复查建议。
+        """
+        regressions = self._plan_regressions(stmt.table)
+        rows: list[tuple] = []
+        refreshed: set[str] = set()
+        fixed_shapes = 0
+        manual = 0
+        for fingerprint, latest, median, ratio in regressions:
+            diagnosis = self._regression_diagnosis(fingerprint)
+            if "建议 ANALYZE" in diagnosis:
+                fixed_shapes += 1
+                names = self._fingerprint_tables(fingerprint)
+                targets = [
+                    name for name in names
+                    if self._catalog.get_table(name) is not None
+                    and name.lower() not in refreshed
+                ]
+                if not targets:
+                    continue
+                for name in targets:
+                    self._analyze(Analyze(name), txn=txn)
+                    refreshed.add(name.lower())
+                    rows.append((name, diagnosis, "已 ANALYZE"))
+                self._plan_history.pop(fingerprint, None)
+            else:
+                manual += 1
+                rows.append(("-", diagnosis, "需人工复查"))
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("diagnosis", TypeSpec(DataType.TEXT)),
+                ColumnMeta("action", TypeSpec(DataType.TEXT)),
+            ],
+            tag=(
+                f"TUNE REGRESSIONS: {len(refreshed)} 张表统计已重采，"
+                f"{fixed_shapes} 个回归形状已清除，{manual} 条需人工复查"
+            ),
+        )
+
     def _tune(self, stmt: Tune, txn: Transaction) -> Result:
         """``TUNE INDEXES / TUNE CLUSTER / TUNE STATISTICS [FOR table]``：把
         SHOW 建议真正落成动作（AutoIndexer 式自动索引落地的最小版本）。
@@ -6733,6 +6783,8 @@ class Executor:
                     hint="用 TUNE INDEXES ... VERIFY '<workload>'",
                 )
             return self._tune_indexes_verified(stmt, txn)
+        if stmt.kind == "regressions":
+            return self._tune_regressions(stmt, txn)
         if stmt.kind == "cluster":
             return self._tune_cluster(stmt, txn)
         if stmt.kind == "statistics":

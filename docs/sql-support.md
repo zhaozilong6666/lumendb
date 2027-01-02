@@ -706,6 +706,13 @@ TUNE INDEXES [FOR table] [VERIFY '<workload>' [BUDGET n] [STRICT DRIFT] [REPORT 
                            -- 提醒，UTune / workload-drift 不确定性门控）
 TUNE CLUSTER [FOR table];
                           -- 把聚集建议落成 CLUSTER 重排（同上，事务内拒绝）
+TUNE REGRESSIONS [FOR table];
+                          -- 回归诊断驱动的统计自愈（QPR-detection 闭环）：
+                          -- 对 SHOW PLAN REGRESSIONS 中"统计未采集/过期 →
+                          -- 建议 ANALYZE"的受影响表直接重采统计，并清掉在
+                          -- 旧统计下采集的慢样本防重复报警；其它归因（数据
+                          -- 增长/索引变化）只列"需人工复查"不盲目重采；
+                          -- FOR table 按计划指纹真实表名精确过滤；事务内拒绝
 TUNE STATISTICS [FOR table] [INVALIDATE FEEDBACK];
                           -- 把"统计未采集/过期"诊断落成 ANALYZE：按与
                           -- TUNE INDEXES 同一新鲜度门槛（churn ≥ max(50,
