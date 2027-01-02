@@ -11,7 +11,8 @@ from functools import cmp_to_key
 import heapq
 import math
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+import hashlib
 from datetime import datetime, timezone
 import random
 import re
@@ -102,7 +103,9 @@ from ..sql.ast import (
     ShowQueryFeedback,
     ShowNdvCalibration,
     ShowJoinFeedback,
+    ShowPlanHistory,
     ShowCostCalibration,
+    ShowPlanHistory,
     FlushFeedback,
     ShowTuningHistory,
     ShowWorkloadDrift,
@@ -172,6 +175,7 @@ from ..plan.binder import (
     _Accumulator,
 )
 from ..sql.parser import parse_sql
+from ..plan.binder import _hbo_node_label
 from ..plan.nodes import (
     _CURRENT_OUTER,
     Aggregate,
@@ -565,6 +569,8 @@ class Executor:
                 return self._show_ndv_calibration(stmt)
             if isinstance(stmt, ShowJoinFeedback):
                 return self._show_join_feedback(stmt)
+            if isinstance(stmt, ShowPlanHistory):
+                return self._show_plan_history(stmt)
             if isinstance(stmt, ShowCostCalibration):
                 return self._show_cost_calibration(stmt)
             if isinstance(stmt, FlushFeedback):
@@ -821,13 +827,59 @@ class Executor:
         finally:
             self._txn = None
 
+    def _hbo_context_for(self, stmt) -> tuple[str, str, str]:
+        key = hashlib.sha256(_ast_template(stmt).encode("utf-8")).hexdigest()
+        stats = []
+        for tname, table in sorted(self._catalog.tables.items()):
+            cs = {
+                c: int(s.n_distinct)
+                for c, s in sorted(table.column_stats.items())
+                if s.n_distinct > 0
+            }
+            stats.append((tname, int(table.stats_rows), tuple(cs.items())))
+        stats_sig = hashlib.sha256(repr(stats).encode("utf-8")).hexdigest()[:16]
+        return key, stats_sig, _hbo_bucket(self._catalog, stmt)
+
+    def _apply_hbo_to_plan(
+        self, plan: PlanNode, hbo: Optional[dict[str, float]]
+    ) -> None:
+        """把命中的 HBO 历史行数写回计划节点的 estimated，供 EXPLAIN/代价展示。"""
+        if not hbo:
+            return
+
+        def walk(node: PlanNode) -> None:
+            est = getattr(node, "estimated", None)
+            actual = hbo.get(_hbo_node_label(node))
+            if est is not None and actual is not None and actual >= 0 and est.rows > 0:
+                scale = min(max(actual / est.rows, 0.05), 20.0)
+                node.estimated = replace(
+                    est,
+                    rows=max(1.0, actual),
+                    cpu=est.cpu * scale,
+                    reason=(
+                        (est.reason + "；HBO 历史基数")
+                        if est.reason
+                        else "HBO 历史基数"
+                    ),
+                )
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+
     def _select(self, stmt: Query, txn: Transaction) -> Result:
         cached = self._plan_from_cache(stmt)
         if cached is None:
-            plan, out_cols = self.binder.bind_query(stmt)
-            ctes = dict(self.binder.ctes)
-            if not self._params:
-                self._remember_plan(stmt, plan, out_cols, ctes)
+            context = self._hbo_context_for(stmt)
+            self._catalog.feedback.set_hbo_context(*context)
+            try:
+                plan, out_cols = self.binder.bind_query(stmt)
+                self._apply_hbo_to_plan(plan, self._catalog.feedback.hbo_lookup())
+                ctes = dict(self.binder.ctes)
+                if not self._params:
+                    self._remember_plan(stmt, plan, out_cols, ctes)
+            finally:
+                self._catalog.feedback.clear_hbo_context()
         else:
             plan, out_cols, ctes = cached
         width = len(out_cols)
@@ -6285,6 +6337,19 @@ class Executor:
             tag=f"COST CALIBRATION: {len(entries)} 类算子已校准",
         )
 
+    def _show_plan_history(self, stmt: ShowPlanHistory) -> Result:
+        """``SHOW PLAN HISTORY``：HBO 参数敏感执行历史只读视图。"""
+        entries = self._catalog.feedback.hbo_entries()
+        return Result(
+            rows=[(k, n, s) for k, n, s in entries],
+            columns=[
+                ColumnMeta("template", TypeSpec(DataType.TEXT)),
+                ColumnMeta("nodes", TypeSpec(DataType.INT)),
+                ColumnMeta("samples", TypeSpec(DataType.INT)),
+            ],
+            tag=f"PLAN HISTORY: {len(entries)} 个查询模板已采集",
+        )
+
     def _flush_feedback(self) -> Result:
         """``FLUSH [QUERY] FEEDBACK``：把内存反馈快照写入目录持久化。"""
         assert self._txn is not None
@@ -6313,6 +6378,23 @@ class Executor:
                 walk(child)
 
         walk(plan)
+
+    def _record_hbo(
+        self, context: tuple[str, str, str], plan: PlanNode, profile: dict[int, list]
+    ) -> None:
+        """Presto HBO：记录每个计划节点的真实输出行数到参数敏感历史桶。"""
+        node_rows: dict[str, float] = {}
+
+        def walk(node: PlanNode) -> None:
+            entry = profile.get(id(node))
+            if entry is not None and entry[1] > 0:
+                label = _hbo_node_label(node)
+                node_rows[label] = float(entry[2]) / float(entry[1])
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+        self._catalog.feedback.record_hbo(*context, node_rows)
 
     def _show_tuning_history(self, stmt: ShowTuningHistory) -> Result:
         """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
@@ -8050,7 +8132,13 @@ class Executor:
             return self._explain_robust(stmt)
         inner = stmt.statement
         if isinstance(inner, Query):
-            plan, cols = self.binder.bind_query(inner)
+            context = self._hbo_context_for(inner)
+            self._catalog.feedback.set_hbo_context(*context)
+            try:
+                plan, cols = self.binder.bind_query(inner)
+                self._apply_hbo_to_plan(plan, self._catalog.feedback.hbo_lookup())
+            finally:
+                self._catalog.feedback.clear_hbo_context()
             if stmt.analyze:
                 assert self._txn is not None
                 profile: dict[int, list] = {}
@@ -8072,6 +8160,7 @@ class Executor:
                     self._record_ndv_feedback(plan, profile)
                     self._record_join_feedback(plan, profile)
                     self._record_cost_calibration(plan, profile)
+                    self._record_hbo(context, plan, profile)
                     # 计划回归检测（QPR-detection 式）：按计划形状记执行样本
                     self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
                 cal = {
@@ -10262,6 +10351,74 @@ def _plan_node_names(plan: PlanNode) -> list[str]:
 
     walk(plan)
     return out
+
+
+def _ast_template(obj) -> str:
+    """把 AST 中的字面量替换成 ``?``，得到与参数无关的查询模板指纹。"""
+    if isinstance(obj, Literal):
+        return "?"
+    if is_dataclass(obj) and not isinstance(obj, type):
+        parts = []
+        for f in fields(obj):
+            if f.name in ("line", "col"):
+                continue
+            parts.append(f"{f.name}={_ast_template(getattr(obj, f.name))}")
+        return f"{type(obj).__name__}({','.join(parts)})"
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_ast_template(x) for x in obj) + "]"
+    if isinstance(obj, dict):
+        return "{" + ",".join(f"{k}={_ast_template(v)}" for k, v in sorted(obj.items())) + "}"
+    if isinstance(obj, set):
+        return "{" + ",".join(sorted(_ast_template(x) for x in obj)) + "}"
+    return str(obj)
+
+
+def _hbo_bucket(catalog, stmt) -> str:
+    """参数敏感桶：按 WHERE 中谓词列的实际/估计选择率对数分桶。"""
+    parts: list[str] = []
+
+    def walk(expr) -> None:
+        if isinstance(expr, BinaryOp):
+            if expr.op in ("=", "<", "<=", ">", ">=", "LIKE") and isinstance(
+                expr.left, ColumnRef
+            ) and isinstance(expr.right, Literal):
+                col = expr.left.name.lower()
+                val = expr.right.value
+                tname = getattr(expr.left, "table", "")
+                table = None
+                if tname:
+                    try:
+                        table = catalog.get_table(tname)
+                    except Exception:
+                        # CTE / 派生表别名不是基表，参数桶退化为字面量量级
+                        table = None
+                if table is None:
+                    matches = [t for t in catalog.tables.values() if col in t.column_names]
+                    table = matches[0] if len(matches) == 1 else None
+                sel = None
+                if table is not None:
+                    cs = table.column_stats.get(col)
+                    if cs is not None and cs.n_distinct > 0 and expr.op == "=":
+                        sel = min(1.0, 1.0 / cs.n_distinct)
+                tier = int(-math.log10(max(sel, 1e-6))) if sel is not None else -1
+                lit_tier = (
+                    int(math.log10(abs(val) + 1))
+                    if isinstance(val, (int, float)) and not isinstance(val, bool)
+                    else len(str(val)) % 8
+                )
+                parts.append(
+                    f"{(table.name if table else tname)}.{col}{expr.op}:{tier}#{lit_tier}"
+                )
+            else:
+                walk(expr.left)
+                walk(expr.right)
+
+    where = getattr(stmt, "where", None)
+    if where is None:
+        where = getattr(getattr(stmt, "select", None), "where", None)
+    if where is not None:
+        walk(where)
+    return "|".join(sorted(parts))[:200]
 
 
 def _plan_quality_warnings(

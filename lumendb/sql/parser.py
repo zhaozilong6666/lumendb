@@ -89,6 +89,7 @@ from .ast import (
     ShowNdvCalibration,
     ShowJoinFeedback,
     ShowCostCalibration,
+    ShowPlanHistory,
     FlushFeedback,
     ShowTuningHistory,
     ShowWorkloadDrift,
@@ -608,6 +609,8 @@ class Parser:
                     table = self._parse_ident("表名")
                 return ShowClusterSuggestion(table=table)
             if self._match_word("PLAN"):
+                if self._match_word("HISTORY"):
+                    return ShowPlanHistory()
                 if not self._match_word("REGRESSIONS"):
                     raise self._error("SHOW PLAN 之后期望 REGRESSIONS")
                 table = None

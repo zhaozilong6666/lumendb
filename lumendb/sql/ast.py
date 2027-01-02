@@ -1211,6 +1211,11 @@ class ShowCostCalibration(Statement):
 
 
 @dataclass
+class ShowPlanHistory(Statement):
+    """``SHOW PLAN HISTORY``：HBO 模板执行历史只读视图。"""
+
+
+@dataclass
 class FlushFeedback(Statement):
     """``FLUSH [QUERY] FEEDBACK``：把内存查询反馈快照持久化进目录。"""
 

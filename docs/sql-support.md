@@ -656,6 +656,11 @@ SHOW JOIN FEEDBACK [FOR table];
                            -- （operator/ms_per_cost/observations/
                            -- relative_factor）：EXPLAIN ANALYZE 按实测耗时
                            -- 与估计代价 EMA 校准每类算子的系数
+ SHOW PLAN HISTORY;
+                           -- Presto HBO 式参数敏感执行历史只读视图
+                           -- （template/nodes/samples）：EXPLAIN ANALYZE
+                           -- 按查询模板+统计版本+参数桶记算子真实行数，
+                           -- 同桶后续 EXPLAIN 用历史基数覆盖估计（TTL 1800s）
  FLUSH [QUERY] FEEDBACK;
                            -- 把内存查询反馈快照（选择率/NDV/连接/算子
                            -- 代价校准）写入目录持久化，重开数据库后继续

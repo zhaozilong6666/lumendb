@@ -12,6 +12,7 @@ EXPLAIN ANALYZE 执行时对 Filter 节点记录「谓词实际选择率」（�
 from __future__ import annotations
 
 import threading
+import time
 from typing import Optional
 
 
@@ -34,6 +35,9 @@ class FeedbackModel:
         #: Hybrid Cost Modeling 式算子延迟校准：算子类名 -> EMA(实际 ms / 估计 cost)
         self._op_cost: dict[str, float] = {}
         self._op_cost_observations: dict[str, int] = {}
+        #: Presto HBO 式算子级执行历史：template_key -> 历史记录
+        self._hbo: dict[str, dict] = {}
+        self._hbo_context: Optional[tuple[str, str, str]] = None
 
     def record(
         self,
@@ -106,6 +110,7 @@ class FeedbackModel:
             ]:
                 self._join_factor.pop(key, None)
                 self._join_observations.pop(key, None)
+            self._hbo.clear()
 
     def record_ndv(
         self,
@@ -260,6 +265,70 @@ class FeedbackModel:
                 out.append((name, float(ratio), self._op_cost_observations.get(name, 0), rel))
             return out
 
+    # ---- Presto HBO 式参数敏感执行历史（TTL + 统计版本失效） ----
+
+    HBO_TTL_SECONDS = 1800.0
+
+    def set_hbo_context(
+        self, template_key: str, stats_sig: str, bucket_sig: str
+    ) -> None:
+        with self._lock:
+            self._hbo_context = (template_key, stats_sig, bucket_sig)
+
+    def clear_hbo_context(self) -> None:
+        with self._lock:
+            self._hbo_context = None
+
+    def hbo_lookup(self, now: Optional[float] = None) -> Optional[dict[str, float]]:
+        """当前模板/统计版本/参数桶命中且未过期时返回 ``节点标签 -> EMA 行数``。"""
+        with self._lock:
+            if self._hbo_context is None:
+                return None
+            key, stats_sig, bucket_sig = self._hbo_context
+            rec = self._hbo.get(key)
+            if rec is None or rec["stats"] != stats_sig or rec["bucket"] != bucket_sig:
+                return None
+            ts = float(rec.get("ts", 0.0))
+            if ts <= 0 or (now or time.time()) - ts > self.HBO_TTL_SECONDS:
+                return None
+            return dict(rec["nodes"])
+
+    def record_hbo(
+        self,
+        template_key: str,
+        stats_sig: str,
+        bucket_sig: str,
+        node_rows: dict[str, float],
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        """把 EXPLAIN ANALYZE 的真实节点行数记入执行历史（EMA α=0.4）。"""
+        if not node_rows or not template_key:
+            return
+        with self._lock:
+            rec = self._hbo.get(template_key)
+            if rec is None or rec["stats"] != stats_sig or rec["bucket"] != bucket_sig:
+                rec = {"stats": stats_sig, "bucket": bucket_sig, "nodes": {}, "samples": 0}
+                self._hbo[template_key] = rec
+            for label, rows in node_rows.items():
+                if rows < 0:
+                    continue
+                prev = rec["nodes"].get(label)
+                rec["nodes"][label] = rows if prev is None else 0.4 * rows + 0.6 * prev
+            rec["ts"] = now or time.time()
+            rec["samples"] += 1
+            if len(self._hbo) > 500:
+                oldest = min(self._hbo, key=lambda k: float(self._hbo[k].get("ts", 0.0)))
+                del self._hbo[oldest]
+
+    def hbo_entries(self) -> list[tuple[str, int, int]]:
+        """只读导出 ``(template_key, node_count, samples)``。"""
+        with self._lock:
+            return [
+                (k[:16], len(v["nodes"]), v.get("samples", 0))
+                for k, v in sorted(self._hbo.items())
+            ]
+
     def empty(self) -> bool:
         """无学习观测时为真，目录序列化可省略该字段保持旧目录字节不变。"""
         with self._lock:
@@ -269,6 +338,7 @@ class FeedbackModel:
                 or self._ndv_factor
                 or self._join_factor
                 or self._op_cost
+                or self._hbo
             )
 
     def to_json(self) -> dict:
@@ -296,6 +366,10 @@ class FeedbackModel:
                     op: [f, self._op_cost_observations.get(op, 0)]
                     for op, f in self._op_cost.items()
                 },
+                "hbo": [
+                    [k, v["stats"], v["bucket"], v.get("ts", 0.0), v["nodes"]]
+                    for k, v in sorted(self._hbo.items())
+                ],
             }
 
     @classmethod
@@ -330,6 +404,20 @@ class FeedbackModel:
                 if isinstance(pair, (list, tuple)) and len(pair) >= 1:
                     fb._op_cost[str(op)] = float(pair[0])
                     fb._op_cost_observations[str(op)] = int(pair[1]) if len(pair) > 1 else 1
+            for row in list(data.get("hbo", []))[:500]:
+                if len(row) >= 5 and isinstance(row[4], dict):
+                    # 历史记录跨重开默认按过期处理（ts=0），需要重新执行采集
+                    fb._hbo[str(row[0])] = {
+                        "stats": str(row[1]),
+                        "bucket": str(row[2]),
+                        "ts": 0.0,
+                        "nodes": {
+                            str(k): float(v)
+                            for k, v in list(row[4].items())[:100]
+                            if isinstance(v, (int, float)) and v >= 0
+                        },
+                        "samples": 0,
+                    }
         except (TypeError, ValueError, KeyError, IndexError, AttributeError):
             return cls()
         return fb

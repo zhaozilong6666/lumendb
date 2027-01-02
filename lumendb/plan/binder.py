@@ -4278,7 +4278,22 @@ class Binder:
         return tuple(keys), tuple(labels)
 
     def _node_estimate(self, node: PlanNode):
-        return node.estimated or unknown_estimate()
+        est = node.estimated or unknown_estimate()
+        hbo = self.catalog.feedback.hbo_lookup()
+        if hbo is not None:
+            label = _hbo_node_label(node)
+            actual = hbo.get(label)
+            if actual is not None and actual >= 0 and est.rows > 0:
+                scale = min(max(actual / est.rows, 0.05), 20.0)
+                return replace(
+                    est,
+                    rows=max(1.0, actual),
+                    cpu=est.cpu * scale,
+                    reason=(est.reason + "；HBO 历史基数") if est.reason else "HBO 历史基数",
+                )
+        return est
+
+
 
     def _predicate_selectivity(self, expr, schema: Optional[Schema] = None) -> float:
         """给常见谓词选择率；有 ANALYZE 统计时优先用列级 n_distinct。"""
@@ -8695,3 +8710,9 @@ def _describe_window_call(call: WindowCall) -> str:
     if call.kind == "NTH_VALUE":
         return f"{kind}(?, {call.offset})"
     return f"{kind}({'distinct ' if call.distinct else ''}?)"
+
+
+def _hbo_node_label(node: PlanNode) -> str:
+    """计划节点稳定标签：算子形状 + 表名/连接键，剥离 hash build 方向。"""
+    desc = node.describe().split(" [build=")[0].split(" [sort=")[0]
+    return desc[:160]
