@@ -31,6 +31,9 @@ class FeedbackModel:
         self._join_factor: dict[tuple[tuple[str, str], ...], float] = {}
         #: 每个连接键集合的观测次数
         self._join_observations: dict[tuple[tuple[str, str], ...], int] = {}
+        #: Hybrid Cost Modeling 式算子延迟校准：算子类名 -> EMA(实际 ms / 估计 cost)
+        self._op_cost: dict[str, float] = {}
+        self._op_cost_observations: dict[str, int] = {}
 
     def record(
         self,
@@ -215,4 +218,44 @@ class FeedbackModel:
                     for op, cells in sorted(ops.items()):
                         for key, value in sorted(cells.items()):
                             out.append((tname, col, op, key, float(value)))
+            return out
+
+    def record_op_cost(
+        self, op: str, *, actual_ms: float, estimated_cost: float
+    ) -> None:
+        """用 EXPLAIN ANALYZE 的算子耗时校准代价模型系数（Hybrid Cost Modeling）。"""
+        if actual_ms < 0 or estimated_cost <= 0:
+            return
+        ratio = min(max(actual_ms / max(1.0, estimated_cost), 0.001), 1000.0)
+        name = op.lower()
+        with self._lock:
+            self._op_cost_observations[name] = (
+                self._op_cost_observations.get(name, 0) + 1
+            )
+            prev = self._op_cost.get(name)
+            self._op_cost[name] = ratio if prev is None else 0.3 * ratio + 0.7 * prev
+
+    def op_cost_factor(self, op: str) -> float:
+        """算子相对延迟因子（相对全体算子均值）；无观测时为 1.0。"""
+        name = op.lower()
+        with self._lock:
+            if name not in self._op_cost or not self._op_cost:
+                return 1.0
+            mean = sum(self._op_cost.values()) / len(self._op_cost)
+            return min(max(self._op_cost[name] / mean, 0.05), 20.0) if mean > 0 else 1.0
+
+    def op_cost_entries(self, op: Optional[str] = None) -> list[tuple[str, float, int, float]]:
+        """只读导出 ``(算子, ms/cost, 观测次数, 相对因子)``。"""
+        with self._lock:
+            mean = (
+                sum(self._op_cost.values()) / len(self._op_cost)
+                if self._op_cost
+                else 0.0
+            )
+            out: list[tuple[str, float, int, float]] = []
+            for name, ratio in sorted(self._op_cost.items()):
+                if op is not None and name != op.lower():
+                    continue
+                rel = min(max(ratio / mean, 0.05), 20.0) if mean > 0 else 1.0
+                out.append((name, float(ratio), self._op_cost_observations.get(name, 0), rel))
             return out

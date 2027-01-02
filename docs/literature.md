@@ -154,6 +154,10 @@
 - 依据：PLANSIEVE（arXiv:2501.16544）——按估计/真值下子计划的相对次序修正代理基数，在单算子 q-error 尚未越阈值时即可识别次优计划。
 - LumenDB 映射：`_plan_order_inversion_warnings` 在 `EXPLAIN ANALYZE` 中比较兄弟子计划的估计与实际行数次序，两侧估计与实际都拉开 ≥2× 且次序相反时告警「子计划次序翻转」，提示 ANALYZE；oracle `tests/unit/test_plansieve_order_inversion_oracle.py`（未 ANALYZE 的偏斜派生表支路低估 20× 触发告警、ANALYZE 后消失、准确统计负向对照，结果逐行一致）。
 
+### 24. 算子级混合代价校准（已落地）
+- 依据：Hybrid Cost Modeling（TKDE 2025, doi:10.1109/TKDE.2024.3484954）——用实测延迟校正解析代价模型的算子系数。
+- LumenDB 映射：`FeedbackModel.record_op_cost` 按算子类名存 EMA(实测 ms / 估计 cost)，`op_cost_factor` 给相对全体均值的因子；`_record_cost_calibration` 在 `EXPLAIN ANALYZE` 采集，`_describe_plan` 附 `cal×` 标注，`SHOW COST CALIBRATION [FOR op]` 导出只读视图；oracle `tests/unit/test_hybrid_cost_calibration_oracle.py`（EMA α=0.3、相对因子、计划标注、视图过滤与结果不变）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

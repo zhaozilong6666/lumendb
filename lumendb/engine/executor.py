@@ -102,6 +102,7 @@ from ..sql.ast import (
     ShowQueryFeedback,
     ShowNdvCalibration,
     ShowJoinFeedback,
+    ShowCostCalibration,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -563,6 +564,8 @@ class Executor:
                 return self._show_ndv_calibration(stmt)
             if isinstance(stmt, ShowJoinFeedback):
                 return self._show_join_feedback(stmt)
+            if isinstance(stmt, ShowCostCalibration):
+                return self._show_cost_calibration(stmt)
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
             if isinstance(stmt, ShowWorkloadDrift):
@@ -6262,6 +6265,42 @@ class Executor:
             tag=f"JOIN FEEDBACK: {len(entries)} 组连接键已校准",
         )
 
+    def _show_cost_calibration(self, stmt: ShowCostCalibration) -> Result:
+        """``SHOW COST CALIBRATION [FOR op]``：算子 ms/cost 校准只读视图。"""
+        entries = self._catalog.feedback.op_cost_entries(stmt.op)
+        return Result(
+            rows=[
+                (op, f"{ratio:.6f}", n, f"{rel:.4f}")
+                for op, ratio, n, rel in entries
+            ],
+            columns=[
+                ColumnMeta("operator", TypeSpec(DataType.TEXT)),
+                ColumnMeta("ms_per_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("observations", TypeSpec(DataType.INT)),
+                ColumnMeta("relative_factor", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"COST CALIBRATION: {len(entries)} 类算子已校准",
+        )
+
+    def _record_cost_calibration(
+        self, plan: PlanNode, profile: dict[int, list]
+    ) -> None:
+        """Hybrid Cost Modeling：按 EXPLAIN ANALYZE 实测算子耗时校准代价系数。"""
+
+        def walk(node: PlanNode) -> None:
+            entry = profile.get(id(node))
+            est = getattr(node, "estimated", None)
+            if entry is not None and est is not None and est.total > 0 and entry[1] > 0:
+                self._catalog.feedback.record_op_cost(
+                    type(node).__name__,
+                    actual_ms=(entry[0] / entry[1]) * 1000.0,
+                    estimated_cost=est.total,
+                )
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+
     def _show_tuning_history(self, stmt: ShowTuningHistory) -> Result:
         """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
         rows = [
@@ -8019,9 +8058,16 @@ class Executor:
                     self._record_feedback(plan, profile)
                     self._record_ndv_feedback(plan, profile)
                     self._record_join_feedback(plan, profile)
+                    self._record_cost_calibration(plan, profile)
                     # 计划回归检测（QPR-detection 式）：按计划形状记执行样本
                     self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
-                lines = list(_describe_plan(plan, profile=profile, pruned=pruned))
+                cal = {
+                    name: self._catalog.feedback.op_cost_factor(name)
+                    for name in _plan_node_names(plan)
+                }
+                lines = list(
+                    _describe_plan(plan, profile=profile, pruned=pruned, calibration=cal)
+                )
                 lines.extend(_plan_quality_warnings(plan, profile))
                 lines.extend(_plan_order_inversion_warnings(plan, profile))
                 lines.append(
@@ -10150,6 +10196,7 @@ def _describe_plan(
     depth: int = 0,
     profile: Optional[dict[int, list]] = None,
     pruned: Optional[dict[int, int]] = None,
+    calibration: Optional[dict[str, float]] = None,
 ) -> Iterator[str]:
     prefix = "  " * depth
     line = prefix + node.describe()
@@ -10176,11 +10223,32 @@ def _describe_plan(
         skipped = pruned.get(id(node))
         if skipped:
             line += f" pages_pruned={skipped}"
+    if calibration:
+        rel = calibration.get(type(node).__name__, 1.0)
+        if abs(rel - 1.0) > 0.01:
+            line += f" (cal×{rel:.2f})"
     yield line
     for detail in node.explain_details():
         yield "  " * depth + "  " + detail
     for child in node.children():
-        yield from _describe_plan(child, depth + 1, profile, pruned)
+        yield from _describe_plan(child, depth + 1, profile, pruned, calibration)
+
+
+def _plan_node_names(plan: PlanNode) -> list[str]:
+    """先序收集计划树中的算子类名（去重）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: PlanNode) -> None:
+        name = type(node).__name__
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+        for child in node.children():
+            walk(child)
+
+    walk(plan)
+    return out
 
 
 def _plan_quality_warnings(

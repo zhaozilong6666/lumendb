@@ -1204,6 +1204,13 @@ class ShowJoinFeedback(Statement):
 
 
 @dataclass
+class ShowCostCalibration(Statement):
+    """``SHOW COST CALIBRATION [FOR op]``：算子延迟代价校准只读视图。"""
+
+    op: Optional[str] = None
+
+
+@dataclass
 class ShowTuningHistory(Statement):
     """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
 

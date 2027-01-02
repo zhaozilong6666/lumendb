@@ -560,6 +560,9 @@ EXPLAIN ROBUST <query>;   -- PAR²QO 式选择率不确定性敏感性画像（�
                            -- 另附「子计划次序翻转」告警（PLANSIEVE）：兄弟
                            -- 子计划估计与实际行数大小次序相反且两侧均拉开
                            -- ≥2× 时提示构建侧/访问路径可能次优
+                           -- 计划行附 cal× 相对算子校准（Hybrid Cost
+                           -- Modeling）：EXPLAIN ANALYZE 按实测耗时 EMA
+                           -- 校准每类算子的 ms/cost
                           -- 同时把 Filter 节点的实际选择率记入查询反馈模型
                           -- （Bespoke-Card 式）：优化器估计谓词选择率时优先用
                           -- 观测值，ANALYZE 的均匀假设只做 fallback；
@@ -647,7 +650,12 @@ SHOW JOIN FEEDBACK [FOR table];
                           -- factor/observations）：EXPLAIN ANALYZE 对 INNER
                           -- 哈希连接按规范化连接键集合 EMA 记 实际/估计；
                           -- 别名还原到基表名，后续 EXPLAIN 用该因子纠正
-                          -- 列间相关与数据偏斜；只读
+                           -- 列间相关与数据偏斜；只读
+ SHOW COST CALIBRATION [FOR op];
+                           -- Hybrid Cost Modeling 式算子延迟校准只读视图
+                           -- （operator/ms_per_cost/observations/
+                           -- relative_factor）：EXPLAIN ANALYZE 按实测耗时
+                           -- 与估计代价 EMA 校准每类算子的系数
 SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、

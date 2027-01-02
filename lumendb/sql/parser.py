@@ -88,6 +88,7 @@ from .ast import (
     ShowQueryFeedback,
     ShowNdvCalibration,
     ShowJoinFeedback,
+    ShowCostCalibration,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -520,6 +521,13 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowJoinFeedback(table=table)
+            if self._match_word("COST"):
+                if not self._match_word("CALIBRATION"):
+                    raise self._error("SHOW COST 之后期望 CALIBRATION")
+                op = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    op = self._parse_ident("算子类名")
+                return ShowCostCalibration(op=op)
             if self._match_word("TUNING"):
                 if not self._match_word("HISTORY"):
                     raise self._error("SHOW TUNING 之后期望 HISTORY")
