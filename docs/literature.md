@@ -90,7 +90,7 @@
 
 ### 8. Workload 驱动多维列对统计（已落地）
 - Huang, X., Xiang, X., Hu, Z., Pan, Z., Weng, S., Zhang, R., Yang, C., Zhou, X., Xu, Q., Yang, C. (2026). *Metis: Workload-Aware Multi-Dimensional Histograms for Cardinality Estimation*. PVLDB 20(2):122–135. doi:10.14778/3849423.3849428；参照实现 `github.com/DBHammer/Metis`。核心：从训练 workload 选高频列组合建多维统计，在可部署成本下估计未见谓词。
-- LumenDB 映射：全量 `ANALYZE` 从 `CAPTURE/执行期` 的 `eq_hints` 列对共现信号取有界 top-4 列对，记录精确联合 NDV（`TableDef.pair_ndv`，随目录落盘）；`_pair_equality_correction` 对同表两列等值合取乘相关因子 `ndv_a·ndv_b / ndv(a,b)`（夹在 `[1, min(ndv_a, ndv_b)]`）。函数依赖 `a = b` 时 `rows≈` 从低估 10 修正为真实 20（1000 行 / 50 值）；独立列对 `ndv(a,b)=ndv_a·ndv_b` 相关因子为 1，保持独立假设。抽样 ANALYZE 留空不二维外推。oracle：`tests/unit/test_metis_pair_statistics_oracle.py`（含独立列负向对照、有界性、落盘重开、跨表/OR 不误用）。
+- LumenDB 映射：全量 `ANALYZE` 从 `CAPTURE/执行期` 的 `eq_hints` 列对共现信号取有界 top-4 列对，记录精确联合 NDV（`TableDef.pair_ndv`，随目录落盘）；`_pair_equality_correction` 对同表两列等值合取乘相关因子 `ndv_a·ndv_b / ndv(a,b)`（夹在 `[1, min(ndv_a, ndv_b)]`）。函数依赖 `a = b` 时 `rows≈` 从低估 10 修正为真实 20（1000 行 / 50 值）；独立列对 `ndv(a,b)=ndv_a·ndv_b` 相关因子为 1，保持独立假设。抽样 ANALYZE 留空不二维外推；`SHOW COLUMN PAIR STATISTICS` 把 `pair_ndv` 与相关因子暴露为只读目录视图。oracle：`tests/unit/test_metis_pair_statistics_oracle.py`（含独立列负向对照、有界性、落盘重开、跨表/OR 不误用）与 `tests/unit/test_pair_statistics_view_oracle.py`。
 
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 

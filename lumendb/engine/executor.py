@@ -98,6 +98,7 @@ from ..sql.ast import (
     ShowCatalogDiff,
     ShowCatalogVersions,
     ShowColumns,
+    ShowColumnPairStatistics,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -533,6 +534,8 @@ class Executor:
                 return self._show_storage(stmt)
             if isinstance(stmt, ShowStatistics):
                 return self._show_statistics(stmt)
+            if isinstance(stmt, ShowColumnPairStatistics):
+                return self._show_column_pair_statistics(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
@@ -5870,6 +5873,57 @@ class Executor:
                 )
             entries.append((columns, score, counts, sql, warning))
         return entries
+
+    def _show_column_pair_statistics(
+        self, stmt: ShowColumnPairStatistics
+    ) -> Result:
+        """``SHOW COLUMN PAIR STATISTICS [FOR table]``：列对相关度只读视图。
+
+        把全量 ANALYZE 采到的 ``pair_ndv`` 与单列 NDV 换算成相关因子
+        ``corr = ndv_a·ndv_b / ndv(a,b)``，让规划器用它做的选择率修
+        正可观测（与 Metis 式多维统计对应），只读、不改变执行计划。
+        """
+        tables = (
+            [self._catalog.get_table(stmt.table)]
+            if stmt.table
+            else sorted(
+                self._catalog.list_tables(), key=lambda t: t.name.lower()
+            )
+        )
+        rows: list[tuple] = []
+        for table in tables:
+            for key, joint in sorted(table.pair_ndv.items()):
+                if "|" not in key or joint <= 0:
+                    continue
+                a, b = key.split("|", 1)
+                sa = table.column_stats.get(a)
+                sb = table.column_stats.get(b)
+                na = sa.n_distinct if sa else 0
+                nb = sb.n_distinct if sb else 0
+                corr = (
+                    min(
+                        max((na * nb) / joint, 1.0),
+                        float(min(na, nb)),
+                    )
+                    if na > 0 and nb > 0
+                    else 1.0
+                )
+                relation = (
+                    "强相关" if corr >= 2.0 else "独立" if corr <= 1.05 else "相关"
+                )
+                rows.append((table.name, a, b, joint, f"{corr:.2f}", relation))
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("col_a", TypeSpec(DataType.TEXT)),
+                ColumnMeta("col_b", TypeSpec(DataType.TEXT)),
+                ColumnMeta("pair_ndv", TypeSpec(DataType.BIGINT)),
+                ColumnMeta("corr", TypeSpec(DataType.TEXT)),
+                ColumnMeta("relation", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"COLUMN PAIR STATISTICS: {len(rows)} 个列对",
+        )
 
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
         """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动。

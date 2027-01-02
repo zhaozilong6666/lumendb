@@ -1169,6 +1169,13 @@ class ShowStatistics(Statement):
 
 
 @dataclass
+class ShowColumnPairStatistics(Statement):
+    """``SHOW COLUMN PAIR STATISTICS [FOR table]``：列对联合 NDV 只读视图。"""
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowIndexSuggestion(Statement):
     """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
 

@@ -66,14 +66,17 @@ def test_independent_pair_keeps_independence_assumption(tmp_path):
     try:
         db.execute_one("CREATE TABLE t (a INT, b INT, c INT)")
         for i in range(1000):
-            db.execute_one(f"INSERT INTO t VALUES ({i % 50}, {i % 20}, {i % 10})")
+            # 1000 行恰好把 (i%10, (i//10)%10) 的 100 个组合各重复 10 次：
+            # 真正的独立分布，ndv(a)=ndv(b)=10，ndv(a,b)=100。
+            db.execute_one(
+                f"INSERT INTO t VALUES ({i % 10}, {(i // 10) % 10}, {i % 10})"
+            )
         for _ in range(4):
             db.execute_one("SELECT * FROM t WHERE a = 7 AND b = 7")
         db.execute_one("ANALYZE t")
         table = db.catalog.get_table("t")
-        # lcm(50, 20) = 100 个不同 (a,b) 组合 = 50 × 20，完全独立
         assert table.pair_ndv == {"a|b": 100}
-        expected = 1000 * (1 / 50) * (1 / 20)
+        expected = 1000 * (1 / 10) * (1 / 10)
         # 独立假设未变（结果仍受 MIN_SELECTIVITY=0.01 下界保护）
         assert _rows_estimate(db, "SELECT * FROM t WHERE a = 7 AND b = 7") == max(
             10.0, expected

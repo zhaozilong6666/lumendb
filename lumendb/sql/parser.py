@@ -84,6 +84,7 @@ from .ast import (
     ShowCatalogDiff,
     ShowCatalogVersions,
     ShowColumns,
+    ShowColumnPairStatistics,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -476,6 +477,13 @@ class Parser:
                         catalog_time=timestamp,
                     )
                 return ShowColumns(table=table)
+            if self._match_word("COLUMN"):
+                if not self._match_word("PAIR") or not self._match_word("STATISTICS"):
+                    raise self._error("SHOW COLUMN 之后期望 PAIR STATISTICS")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowColumnPairStatistics(table=table)
             if self._match_word("STORAGE"):
                 table = None
                 if self._match_kw("FROM") or self._match_word("FROM"):

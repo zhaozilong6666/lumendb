@@ -614,6 +614,11 @@ SHOW STATISTICS [FROM table] [AT CATALOG VERSION n | AT TIME '...'];
                          -- 表/列/行数/n_distinct/null_frac/min/max/桶数/sample_rows；只读
                          -- sample_rows=0 表示全量统计，>0 表示抽样统计
                          -- AT 读取该目录版本的列统计，不代表旧数据页当前内容
+SHOW COLUMN PAIR STATISTICS [FOR table];
+                         -- Metis 式列对联合 NDV 只读视图：全量 ANALYZE
+                         -- 采集的 workload 热列对 pair_ndv + 相关因子
+                         -- corr=ndv_a·ndv_b/ndv(a,b) + 强相关/相关/独立
+                         -- 判定；抽样 ANALYZE 不留列对统计
 SHOW INDEX SUGGESTIONS [FOR table];
                          -- workload 反馈驱动的索引建议（AIM/AutoIndexer 式）：
                          -- 执行期累计每表每列被等值/范围/IN 谓词命中的次数
