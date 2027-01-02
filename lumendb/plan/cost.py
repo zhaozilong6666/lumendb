@@ -35,6 +35,8 @@ OTHER_SELECTIVITY = 0.5
 #: 索引回堆在大表上的随机 IO 惩罚上限（相对顺序读的倍数）；小表按表规模
 #: 缩放。命中行数占大比例时索引会输给全表扫描，这时优化器应当选顺序扫描。
 INDEX_FETCH_FACTOR = 4.0
+#: 等值连接选择率下限（ANALYZE 得到的高 NDV 连接键不该被 0.01 兜底截断）。
+MIN_JOIN_SELECTIVITY = 1e-6
 #: 索引维护写放大的单列单位代价（与 ``scan_estimate`` 的索引扫描 CPU 系数
 #: 一致）：给定 ``churn`` 行修改与 ``k`` 列索引键，what-if 索引收益估算按
 #: ``churn × k × INDEX_WRITE_UNIT_COST`` 扣减写放大，与 plan.total 同量纲。
@@ -145,6 +147,25 @@ def equality_selectivity(keys: int) -> float:
     return max(MIN_SELECTIVITY, EQ_SELECTIVITY**keys)
 
 
+def join_equality_selectivity(
+    keys: int, ndv_pairs: Optional[Sequence[tuple[int, int]]] = None
+) -> float:
+    """等值连接选择率：有 ANALYZE 列统计时按 ``1/max(ndv_l, ndv_r)`` 估。
+
+    固定 0.1/键 + 0.01 下限对唯一连接键高估 10×（假告警/错选连接顺序），
+    对低 NDV 连接键又低估 20×。有列统计时按标准包含假设用两侧较大 NDV
+    取倒数，多键连乘并夹在 ``[MIN_JOIN_SELECTIVITY, 1]``；无统计时退回旧式。
+    """
+    if keys <= 0:
+        return 1.0
+    if not ndv_pairs:
+        return equality_selectivity(keys)
+    sel = 1.0
+    for left_ndv, right_ndv in ndv_pairs:
+        sel /= max(1.0, float(max(left_ndv, right_ndv)))
+    return max(MIN_JOIN_SELECTIVITY, min(1.0, sel))
+
+
 def project_estimate(child: CostEstimate, *, width: int = 1) -> CostEstimate:
     """投影/表达式求值估算；行数不变，CPU 按输出宽度增加。"""
     return CostEstimate(
@@ -230,6 +251,7 @@ def join_estimate(
     *,
     equi_keys: int = 0,
     build_side: str = "right",
+    ndv_pairs: Optional[Sequence[tuple[int, int]]] = None,
 ) -> CostEstimate:
     """连接估算。
 
@@ -239,10 +261,14 @@ def join_estimate(
     为什么没有走嵌套循环、build 又是哪一侧。
     """
     if equi_keys > 0:
-        rows = _positive(left.rows * right.rows * equality_selectivity(equi_keys))
+        rows = _positive(
+            left.rows * right.rows * join_equality_selectivity(equi_keys, ndv_pairs)
+        )
         cpu = left.cpu + right.cpu + left.rows + right.rows
         algorithm = "hash"
         reason = f"哈希连接：{equi_keys} 个等值键；build={build_side}"
+        if ndv_pairs:
+            reason += "；NDV 感知选择率"
     else:
         rows = _positive(left.rows * right.rows)
         cpu = left.cpu + right.cpu + left.rows * right.rows

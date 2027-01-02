@@ -379,6 +379,81 @@ def _stats_equality_selectivity(
     return _scale(base)
 
 
+def _join_ndv_pairs(
+    catalog,
+    left_schema: Schema,
+    right_schema: Schema,
+    keys: tuple[tuple[int, int], ...],
+) -> Optional[list[tuple[int, int]]]:
+    """按 ANALYZE 统计与 AdaNDV 校准系数取等值连接键两侧的 NDV。
+
+    只有键两侧都有列统计时才返回（否则 ``join_estimate`` 沿用旧式估计），
+    并以 ``ndv_factor`` 纠正采样偏差；NDV 不超过表的实际行数。
+    """
+    if not keys:
+        return None
+
+    def _ndv(schema: Schema, index: int) -> Optional[int]:
+        if index < 0 or index >= len(schema.columns):
+            return None
+        col = schema.columns[index]
+        source = col.source_table
+        if source is None:
+            return None
+        try:
+            table = catalog.get_table(source)
+        except Exception:
+            return None
+        stats = table.column_stats.get(col.name.lower())
+        if stats is None or stats.n_distinct <= 0:
+            return None
+        feedback = getattr(catalog, "feedback", None)
+        factor = 1.0
+        if feedback is not None and hasattr(feedback, "ndv_factor"):
+            try:
+                factor = feedback.ndv_factor(source, col.name.lower())
+            except Exception:
+                factor = 1.0
+        ndv = max(1.0, stats.n_distinct * max(0.05, min(20.0, factor)))
+        rows = getattr(table, "stats_rows", None)
+        if rows is not None and rows > 0:
+            ndv = min(ndv, float(rows))
+        return int(round(ndv))
+
+    pairs: list[tuple[int, int]] = []
+    for li, ri in keys:
+        ln = _ndv(left_schema, li)
+        rn = _ndv(right_schema, ri)
+        if ln is None or rn is None:
+            return None
+        pairs.append((ln, rn))
+    return pairs or None
+
+
+def _ndv_join_estimate(
+    catalog,
+    left: CostEstimate,
+    right: CostEstimate,
+    *,
+    left_schema: Schema,
+    right_schema: Schema,
+    keys: tuple[tuple[int, int], ...],
+    build_side: str = "right",
+) -> CostEstimate:
+    """带 ANALYZE/NDV 校准的等值连接估算；无统计时退回默认估计。"""
+    if getattr(catalog, "_ndv_join_estimation", True) is False:
+        return join_estimate(
+            left, right, equi_keys=len(keys), build_side=build_side
+        )
+    return join_estimate(
+        left,
+        right,
+        equi_keys=len(keys),
+        build_side=build_side,
+        ndv_pairs=_join_ndv_pairs(catalog, left_schema, right_schema, keys),
+    )
+
+
 def _pair_equality_correction(
     catalog, schema: Schema, left_expr, right_expr, left_sel: float, right_sel: float
 ) -> Optional[float]:
@@ -4340,10 +4415,13 @@ class Binder:
                         on_expr, merged, len(prev_schema)
                     )
                 right_est = self._node_estimate(bindings[last][0])
-                est = join_estimate(
+                est = _ndv_join_estimate(
+                    self.catalog,
                     prev_est,
                     right_est,
-                    equi_keys=len(keys),
+                    left_schema=prev_schema,
+                    right_schema=right_schema,
+                    keys=keys,
                     build_side=choose_build_side(prev_est, right_est),
                 )
                 if mask == (1 << n) - 1:
@@ -4473,10 +4551,13 @@ class Binder:
             if on_expr is not None:
                 keys, _labels = self._equi_keys(on_expr, merged, len(prev_schema))
             right_est = self._node_estimate(bindings[last][0])
-            est = join_estimate(
+            est = _ndv_join_estimate(
+                self.catalog,
                 prev_est,
                 right_est,
-                equi_keys=len(keys),
+                left_schema=prev_schema,
+                right_schema=right_schema,
+                keys=keys,
                 build_side=choose_build_side(prev_est, right_est),
             )
             est = _clip_join_estimate(est, lower_bound, upper_bound)
@@ -4682,10 +4763,13 @@ class Binder:
                     else ()
                 ),
                 estimated=_clip_join_estimate(
-                    join_estimate(
+                    _ndv_join_estimate(
+                        self.catalog,
                         left_est,
                         right_est,
-                        equi_keys=len(hash_keys),
+                        left_schema=schema,
+                        right_schema=sub_schema,
+                        keys=hash_keys,
                         build_side="left" if build_left else "right",
                     ),
                     outer_lb if index == order[-1] else 0,
@@ -5643,10 +5727,13 @@ class Binder:
                 hash_labels=hash_labels,
                 build_left=build_left,
                 join_eqs=join_eqs,
-                estimated=join_estimate(
+                estimated=_ndv_join_estimate(
+                    self.catalog,
                     left_est,
                     right_est,
-                    equi_keys=len(hash_keys),
+                    left_schema=schema,
+                    right_schema=right_schema,
+                    keys=hash_keys,
                     build_side="left" if build_left else "right",
                 ),
             )

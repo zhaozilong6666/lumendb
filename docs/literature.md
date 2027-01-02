@@ -130,6 +130,10 @@
 - 依据：Xiu et al. (Duke), *PAR²QO: Parametric Penalty-Aware Robust Query Optimization*（PVLDB 18(11):4532–4545, doi:10.14778/3749646.3749711）——均衡探测点上的计划惩罚画像量化统计误差风险。
 - LumenDB 映射：`EXPLAIN ROBUST <SELECT>` 在 `[0.25,0.5,1,2,4]` 选择率缩放点重绑查询，只读输出代价/计划形状/索引路径与遗憾比（>1.5 判敏感），与 `TUNE REGRESSIONS` 从事后自愈与事前画像两侧夹击；oracle `tests/unit/test_explain_robust_oracle.py`（自连接代价随扰动放大、全表扫描稳定对照、scale 不泄漏、ANALYZE/DML 拒绝）。
 
+### 18. ANALYZE/NDV 感知的等值连接基数（已落地）
+- 依据：ISOMER（ICDE 2006, doi:10.1109/icde.2006.84）与 AdaNDV（VLDB 2025, arXiv:2502.16190）——连接基数应来自列级 NDV 与查询反馈，而非固定选择率常量。
+- LumenDB 映射：`cost.join_equality_selectivity` 在 ANALYZE 列统计齐备时按 `∏ 1/max(ndv_l, ndv_r)` 估（夹 `[1e-6, 1]`），绑定器 `_join_ndv_pairs` 叠加 AdaNDV 校准系数并接入 4 处主连接估算；未 ANALYZE 回退旧式（0.1/键，下限 0.01）；EXPLAIN 标注「NDV 感知选择率」；xBound 下界裁剪 oracle 用 `catalog._ndv_join_estimation=False` 隔离测试；oracle `tests/unit/test_ndv_join_cardinality_oracle.py`（唯一键不 10× 高估、低 NDV 不 20× 低估、未统计回退、校准因子生效）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

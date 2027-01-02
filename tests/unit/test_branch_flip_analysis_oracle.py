@@ -95,6 +95,8 @@ def test_flipping_off_enabled_optimization_is_not_better(db, monkeypatch, flip_n
 
 def test_xbound_branch_reduces_q_error_under_underestimation(db, monkeypatch):
     """xBound 分支翻转：关闭下界裁剪会放大极端低估的 q-error。"""
+    # 隔离 xBound：NDV 感知连接估计本身已消除此处的低估
+    db.catalog._ndv_join_estimation = False
     sql = QUERIES[0]
     actual = db.execute_one(sql).rows[0][0]
     _, on_cost, on_lines = _run(db, sql)

@@ -68,6 +68,8 @@ def test_clipping_corrects_extreme_underestimation(tmp_path):
         for i in range(n):
             db.execute_one(f"INSERT INTO {t} VALUES ({i}, {i % 2})")
     db.execute_one("ANALYZE")
+    # 隔离 xBound：NDV 感知连接估计本身已消除此处的低估
+    db.catalog._ndv_join_estimation = False
     lb = join_size_lower_bound(_collect_stats(db))
     actual = db.execute_one(QUERY).rows[0][0]
     lines, clipped = _explain_rows(db)
