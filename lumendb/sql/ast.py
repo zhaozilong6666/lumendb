@@ -1183,6 +1183,13 @@ class ShowQueryFeedback(Statement):
 
 
 @dataclass
+class ShowNdvCalibration(Statement):
+    """``SHOW NDV CALIBRATION [FOR table]``：AdaNDV 式 NDV 校正因子只读视图。"""
+
+    table: Optional[str] = None
+
+
+@dataclass
 class ShowTuningHistory(Statement):
     """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
 

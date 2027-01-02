@@ -100,6 +100,7 @@ from ..sql.ast import (
     ShowColumns,
     ShowColumnPairStatistics,
     ShowQueryFeedback,
+    ShowNdvCalibration,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -554,6 +555,8 @@ class Executor:
                 return self._show_column_pair_statistics(stmt)
             if isinstance(stmt, ShowQueryFeedback):
                 return self._show_query_feedback(stmt)
+            if isinstance(stmt, ShowNdvCalibration):
+                return self._show_ndv_calibration(stmt)
             if isinstance(stmt, ShowTuningHistory):
                 return self._show_tuning_history(stmt)
             if isinstance(stmt, ShowWorkloadDrift):
@@ -1388,6 +1391,47 @@ class Executor:
                                     table, column, op, value, sel,
                                     numeric_bounds=bounds,
                                 )
+            for child in node.children():
+                walk(child)
+
+        walk(plan)
+
+    def _record_ndv_feedback(self, plan: PlanNode, profile: dict[int, list]) -> None:
+        """EXPLAIN ANALYZE 对无过滤单列 GROUP BY 的精确 NDV 观测（AdaNDV 式）。
+
+        ``SELECT a FROM t GROUP BY a`` 的输出行数就是列 a 的精确非 NULL NDV；
+        把它与当前 ``column_stats.n_distinct`` 比较，按 EMA 记下
+        ``实际 / 估计`` 乘性校正因子，供零成本 NDV 刷新与抽样 ANALYZE 使用。
+        带 WHERE / JOIN / LIMIT 的分组不记——那些输出行数不是列 NDV。
+        """
+        def _plain_scan(node: Optional[PlanNode]) -> Optional[Scan]:
+            while isinstance(node, Project):
+                node = node.children()[0] if node.children() else None
+            return node if isinstance(node, Scan) else None
+
+        def walk(node: PlanNode) -> None:
+            if (
+                isinstance(node, Aggregate)
+                and node.grouping_sets is None
+                and not node.aggs
+                and len(node.group_columns) == 1
+            ):
+                scan = _plain_scan(node.child)
+                if scan is not None and scan.table:
+                    out = profile.get(id(node))
+                    if out is not None and out[2] > 0:
+                        table = scan.table.lower()
+                        col = node.group_columns[0].lower()
+                        try:
+                            stats = self._catalog.get_table(table).column_stats.get(col)
+                        except Exception:
+                            stats = None
+                        self._catalog.feedback.record_ndv(
+                            table,
+                            col,
+                            actual=float(out[2]),
+                            estimated=stats.n_distinct if stats else None,
+                        )
             for child in node.children():
                 walk(child)
 
@@ -3342,7 +3386,11 @@ class Executor:
             if stats is None:
                 stats = ColumnStats()
                 table.column_stats[key] = stats
-            stats.n_distinct = est.ndv
+            # AdaNDV 式乘性校正：用 EXPLAIN ANALYZE 的真值 NDV 观测修正
+            # 零成本估计器的系统性高估/低估，仍夹在 [1, 非 NULL 行数]。
+            factor = self._catalog.feedback.ndv_factor(table.name, key)
+            cap = max(1, seg.total_rows - seg.total_nulls)
+            stats.n_distinct = max(1, min(int(round(est.ndv * factor)), cap))
             stats.null_frac = (
                 est.total_nulls / est.total_rows if est.total_rows else 0.0
             )
@@ -5007,6 +5055,16 @@ class Executor:
                     sampled=len(rows) - nulls,
                     total=max(0, int(round(exact_rows * (1.0 - null_frac)))),
                 )
+                if stmt.sample is not None:
+                    # 全量 ANALYZE 是精确真值，不校正；抽样估计乘反馈因子
+                    factor = self._catalog.feedback.ndv_factor(
+                        table.name, column.name
+                    )
+                    cap = max(1, int(round(exact_rows * (1.0 - null_frac))))
+                    n_distinct = max(
+                        1,
+                        min(int(round(n_distinct * factor)), cap),
+                    )
                 stats = ColumnStats(
                     n_distinct=n_distinct,
                     null_frac=null_frac,
@@ -6073,6 +6131,20 @@ class Executor:
                 ColumnMeta("selectivity", TypeSpec(DataType.FLOAT)),
             ],
             tag=f"QUERY FEEDBACK: {len(entries)} 条观测",
+        )
+
+    def _show_ndv_calibration(self, stmt: ShowNdvCalibration) -> Result:
+        """``SHOW NDV CALIBRATION [FOR table]``：AdaNDV 式 NDV 校正因子只读视图。"""
+        entries = self._catalog.feedback.ndv_entries(stmt.table)
+        return Result(
+            rows=[(t, c, f"{f:.4f}", n) for t, c, f, n in entries],
+            columns=[
+                ColumnMeta("table", TypeSpec(DataType.TEXT)),
+                ColumnMeta("column", TypeSpec(DataType.TEXT)),
+                ColumnMeta("factor", TypeSpec(DataType.TEXT)),
+                ColumnMeta("observations", TypeSpec(DataType.INT)),
+            ],
+            tag=f"NDV CALIBRATION: {len(entries)} 列已校准",
         )
 
     def _show_tuning_history(self, stmt: ShowTuningHistory) -> Result:
@@ -7676,6 +7748,7 @@ class Executor:
                     self._active_ctes = {}
                     elapsed = (time.perf_counter() - started) * 1000
                     self._record_feedback(plan, profile)
+                    self._record_ndv_feedback(plan, profile)
                     # 计划回归检测（QPR-detection 式）：按计划形状记执行样本
                     self._note_plan_sample(self._plan_fingerprint(plan), elapsed)
                 lines = list(_describe_plan(plan, profile=profile, pruned=pruned))

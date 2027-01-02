@@ -86,6 +86,7 @@ from .ast import (
     ShowColumns,
     ShowColumnPairStatistics,
     ShowQueryFeedback,
+    ShowNdvCalibration,
     ShowTuningHistory,
     ShowWorkloadDrift,
     ShowIndexBenefit,
@@ -495,6 +496,13 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowQueryFeedback(table=table)
+            if self._match_word("NDV"):
+                if not self._match_word("CALIBRATION"):
+                    raise self._error("SHOW NDV 之后期望 CALIBRATION")
+                table = None
+                if self._match_kw("FOR") or self._match_word("FOR"):
+                    table = self._parse_ident("表名")
+                return ShowNdvCalibration(table=table)
             if self._match_word("TUNING"):
                 if not self._match_word("HISTORY"):
                     raise self._error("SHOW TUNING 之后期望 HISTORY")

@@ -114,6 +114,10 @@
 - 依据：Wang, Wu, Narasayya & Chaudhuri, *Esc: Early Stopping for Index Tuning*（VLDB 2025, arXiv:2505.02876）——what-if 收益递减，可按容忍度提前结束候选评估。
 - LumenDB 映射：`TUNE INDEXES ... VERIFY '<w>' BUDGET n TOLERANCE ε` 在贪心 what-if 循环中当下一轮边际代价下降 ≤ ε × 首轮收益时早停，不落地低收益候选并通过 `notice` 报告早停轮次；ε=0 跑满预算；oracle `tests/unit/test_tune_early_stop_oracle.py`。
 
+### 14. AdaNDV 式 NDV 反馈校正（已落地）
+- 依据：Xu et al. (ByteDance), *AdaNDV: Adaptive Distinct Value Estimation with Feedback*, VLDB 2025（arXiv:2502.16190）——用查询反馈真值识别估计器系统性偏差并校准。
+- LumenDB 映射：`EXPLAIN ANALYZE SELECT a FROM t GROUP BY a` 的精确输出行数作 NDV 真值，按 EMA 记 `实际/估计` 乘性因子（夹 [0.05, 20]）于 `FeedbackModel`，`SHOW NDV CALIBRATION` 只读暴露；抽样 ANALYZE 与零成本分段 NDV 刷新按因子缩放，全量 ANALYZE 保留精确真值；oracle `tests/unit/test_adandv_calibration_oracle.py`（因子与 EMA、抽样缩放差分、全量真值、失效清空、带 WHERE 负向对照）。
+
 ## 跨论文归纳：两类缺口与 LumenDB 创新坐标
 
 | 维度 | 论文主流做法 | LumenDB 现状 | 可执行增量 |

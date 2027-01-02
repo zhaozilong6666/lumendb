@@ -626,6 +626,12 @@ SHOW QUERY FEEDBACK [FOR table];
                           -- 共享观测，越界夹边界桶），等值保留 None 兼容键；
                           -- EXPLAIN ANALYZE 写入，ANALYZE 保留，
                           -- TRUNCATE/CLUSTER 等表大改清空
+SHOW NDV CALIBRATION [FOR table];
+                          -- AdaNDV 式 NDV 乘性校正因子只读视图（table/
+                          -- column/factor/observations）：EXPLAIN ANALYZE
+                          -- 执行无过滤单列 GROUP BY 时以精确输出行数作真值，
+                          -- EMA 记 实际/估计；抽样 ANALYZE 与零成本 NDV
+                          -- 刷新按因子缩放，全量 ANALYZE 真值不受影响；只读
 SHOW TUNING HISTORY;
                           -- 代价门控调优决策的只读审计日志（有界 100 条）：
                           -- 每次 TUNE INDEXES ... VERIFY 的前后估计代价、

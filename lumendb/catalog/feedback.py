@@ -23,6 +23,10 @@ class FeedbackModel:
         self._store: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
         #: 每列已见过的值域边界（数值桶化用）
         self._bounds: dict[tuple[str, str], tuple[float, float]] = {}
+        #: AdaNDV 式 NDV 校正因子：table -> column -> EMA(实际 NDV / 估计 NDV)
+        self._ndv_factor: dict[tuple[str, str], float] = {}
+        #: 每列 NDV 观测次数
+        self._ndv_observations: dict[tuple[str, str], int] = {}
 
     def record(
         self,
@@ -85,6 +89,54 @@ class FeedbackModel:
             self._store.pop(table.lower(), None)
             for key in [k for k in self._bounds if k[0] == table.lower()]:
                 self._bounds.pop(key, None)
+            for key in [k for k in self._ndv_factor if k[0] == table.lower()]:
+                self._ndv_factor.pop(key, None)
+            for key in [k for k in self._ndv_observations if k[0] == table.lower()]:
+                self._ndv_observations.pop(key, None)
+
+    def record_ndv(
+        self,
+        table: str,
+        column: str,
+        *,
+        actual: float,
+        estimated: Optional[float] = None,
+    ) -> None:
+        """用精确 GROUP BY 观测校准列的 NDV 估计（AdaNDV 式反馈）。"""
+        if actual <= 0:
+            return
+        key = (table.lower(), column.lower())
+        with self._lock:
+            self._ndv_observations[key] = self._ndv_observations.get(key, 0) + 1
+            if estimated is None or estimated <= 0:
+                return
+            ratio = min(max(actual / estimated, 0.05), 20.0)
+            prev = self._ndv_factor.get(key)
+            self._ndv_factor[key] = ratio if prev is None else 0.4 * ratio + 0.6 * prev
+
+    def ndv_factor(self, table: str, column: str) -> float:
+        """返回列的 NDV 乘性校正因子；无观测时为 1.0。"""
+        with self._lock:
+            return self._ndv_factor.get((table.lower(), column.lower()), 1.0)
+
+    def ndv_entries(
+        self, table: Optional[str] = None
+    ) -> list[tuple[str, str, float, int]]:
+        """只读导出 NDV 校正视图 ``(table, column, factor, observations)``。"""
+        with self._lock:
+            out: list[tuple[str, str, float, int]] = []
+            for tname, col in sorted(self._ndv_factor):
+                if table is not None and tname != table.lower():
+                    continue
+                out.append(
+                    (
+                        tname,
+                        col,
+                        float(self._ndv_factor[(tname, col)]),
+                        self._ndv_observations.get((tname, col), 0),
+                    )
+                )
+            return out
 
     def entries(
         self, table: Optional[str] = None
