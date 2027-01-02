@@ -1183,6 +1183,11 @@ class ShowQueryFeedback(Statement):
 
 
 @dataclass
+class ShowTuningHistory(Statement):
+    """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
+
+
+@dataclass
 class ShowIndexSuggestion(Statement):
     """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动的索引建议。
 

@@ -86,6 +86,7 @@ from .ast import (
     ShowColumns,
     ShowColumnPairStatistics,
     ShowQueryFeedback,
+    ShowTuningHistory,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -492,6 +493,10 @@ class Parser:
                 if self._match_kw("FOR") or self._match_word("FOR"):
                     table = self._parse_ident("表名")
                 return ShowQueryFeedback(table=table)
+            if self._match_word("TUNING"):
+                if not self._match_word("HISTORY"):
+                    raise self._error("SHOW TUNING 之后期望 HISTORY")
+                return ShowTuningHistory()
             if self._match_word("STORAGE"):
                 table = None
                 if self._match_kw("FROM") or self._match_word("FROM"):

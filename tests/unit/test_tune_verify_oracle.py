@@ -119,3 +119,32 @@ def test_verify_no_change_keeps_without_false_rollback(tmp_path):
         assert db.catalog.get_table("t").indexes == {}
     finally:
         db.close()
+
+
+def test_tuning_history_audits_verify_decisions(tmp_path):
+    """SHOW TUNING HISTORY 逐条审计代价门控决策（保留 / 回滚），只读。"""
+    db = _db(tmp_path)
+    try:
+        wl_good, wl_bad = tmp_path / "good.jsonl", tmp_path / "bad.jsonl"
+        _write_workload(wl_good, "SELECT * FROM t WHERE id = 7")
+        _write_workload(wl_bad, "SELECT * FROM t WHERE v = 1999")
+        for _ in range(5):
+            db.execute_one("SELECT * FROM t WHERE id = 7")
+        db.execute_one("ANALYZE t")
+        db.execute_one(f"TUNE INDEXES FOR t VERIFY '{wl_good}'")
+        db.execute_one("CREATE INDEX ix_t_v ON t(v)")
+        db.execute_one("ANALYZE t")  # 清零 idx_scan 统计窗口
+        db.execute_one(f"TUNE INDEXES FOR t VERIFY '{wl_bad}'")
+        res = db.execute_one("SHOW TUNING HISTORY")
+        assert [c.name for c in res.columns] == [
+            "seq", "workload", "before_cost", "after_cost",
+            "verdict", "applied", "rolled_back",
+        ]
+        assert len(res.rows) == 2
+        assert res.rows[0][4] == "保留"
+        assert float(res.rows[0][2]) > float(res.rows[0][3])
+        assert "回滚" in res.rows[1][4]
+        assert "ix_t_v" in res.rows[1][6]
+        assert db.execute_one("SHOW TUNING HISTORY").rows == res.rows
+    finally:
+        db.close()

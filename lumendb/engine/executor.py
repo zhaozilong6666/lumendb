@@ -100,6 +100,7 @@ from ..sql.ast import (
     ShowColumns,
     ShowColumnPairStatistics,
     ShowQueryFeedback,
+    ShowTuningHistory,
     ShowCommitLog,
     ShowHistoryWindow,
     ShowIndexSuggestion,
@@ -361,6 +362,8 @@ class Executor:
         #: 写入路径虚拟分段元数据（零成本 NDV，arXiv:2603.24606）：
         #: table -> {"valid": bool, "columns": [ColumnSegments]}
         self._ndv_stats: dict[str, dict] = {}
+        #: 代价门控调优决策的只读审计日志（有界 100 条，不落盘）。
+        self._tuning_history: list[dict] = []
         #: LIKE 页级指纹剪枝跳过的页数（可观测）
         self._fp_pruned_pages = 0
         #: 页级 zone map 剪枝跳过的页数（可观测）
@@ -545,6 +548,8 @@ class Executor:
                 return self._show_column_pair_statistics(stmt)
             if isinstance(stmt, ShowQueryFeedback):
                 return self._show_query_feedback(stmt)
+            if isinstance(stmt, ShowTuningHistory):
+                return self._show_tuning_history(stmt)
             if isinstance(stmt, ShowIndexSuggestion):
                 return self._show_index_suggestions(stmt)
             if isinstance(stmt, ShowClusterSuggestion):
@@ -5995,6 +6000,34 @@ class Executor:
             tag=f"QUERY FEEDBACK: {len(entries)} 条观测",
         )
 
+    def _show_tuning_history(self, stmt: ShowTuningHistory) -> Result:
+        """``SHOW TUNING HISTORY``：代价门控调优决策的只读审计日志。"""
+        rows = [
+            (
+                i,
+                e["workload"],
+                f"{e['before']:.1f}",
+                f"{e['after']:.1f}",
+                e["verdict"],
+                e["applied"],
+                e["rolled_back"],
+            )
+            for i, e in enumerate(self._tuning_history, 1)
+        ]
+        return Result(
+            rows=rows,
+            columns=[
+                ColumnMeta("seq", TypeSpec(DataType.INT)),
+                ColumnMeta("workload", TypeSpec(DataType.TEXT)),
+                ColumnMeta("before_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("after_cost", TypeSpec(DataType.TEXT)),
+                ColumnMeta("verdict", TypeSpec(DataType.TEXT)),
+                ColumnMeta("applied", TypeSpec(DataType.TEXT)),
+                ColumnMeta("rolled_back", TypeSpec(DataType.TEXT)),
+            ],
+            tag=f"TUNING HISTORY: {len(rows)} 条决策",
+        )
+
     def _show_index_suggestions(self, stmt: ShowIndexSuggestion) -> Result:
         """``SHOW INDEX SUGGESTIONS [FOR table]``：workload 反馈驱动。
 
@@ -6598,6 +6631,22 @@ class Executor:
             if regressed
             else "保留"
         )
+        self._tuning_history.append(
+            {
+                "workload": stmt.verify_path or "",
+                "before": before_cost,
+                "after": after_cost,
+                "verdict": verdict,
+                "applied": ", ".join(
+                    str(r[0])
+                    for r in result.rows
+                    if not str(r[0]).startswith(("跳过：", "删除："))
+                ),
+                "rolled_back": ", ".join(rolled_back),
+            }
+        )
+        if len(self._tuning_history) > 100:
+            del self._tuning_history[0]
         return Result(
             rows=rows,
             columns=result.columns,
